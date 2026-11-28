@@ -35,10 +35,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 import random
+import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -111,7 +114,7 @@ DEFAULT_COHORT_CHECKSUMS_PATH = (
     / "brats_gli_2024_cohort_checksums_v1.json"
 )
 EXPECTED_COHORT_CHECKSUMS_SHA256 = (
-    "64c2ecea4bfef71f3cb321cb7fa439abe2a968fe954f94c2dc52813f534cd451"
+    "c2e7719e5147cbb3b0fe833673bc409ca98cf1497691a68be48a314d0f4b819a"
 )
 SELECTION_METRIC_NAME = "primary_macro_4.dice_all.patient_averaged.mean"
 RESUME_GRANULARITY_POLICY = "epoch_boundary_only"
@@ -119,6 +122,13 @@ PARTIAL_EPOCH_RESTART_NOTE = (
     "Checkpoints are written atomically at epoch boundaries only. Interrupted "
     "partial-epoch work is discarded and restarts cleanly from the start of the "
     "epoch following the last completed checkpoint (last.pt)."
+)
+HARMLESS_RESUME_RUNTIME_KEYS: Tuple[str, ...] = (
+    "num_workers",
+    "pin_memory",
+    "cache_mode",
+    "val_n_bootstrap",
+    "run_training",
 )
 
 
@@ -334,17 +344,84 @@ def _configure_kaggle_credentials_from_platform_secrets() -> str:
     )
 
 
+def _redact_secrets(text: str) -> str:
+    """Strip any active Kaggle secret values from diagnostic text so credentials are never disclosed."""
+    out = str(text)
+    for var in ("KAGGLE_KEY", "KAGGLE_USERNAME"):
+        val = os.environ.get(var)
+        if val and len(val) >= 4:
+            out = out.replace(val, f"<REDACTED_{var}>")
+    return out
+
+
+def ensure_kaggle_download_dependency_v2(
+    *,
+    prefer_kagglehub: bool = True,
+    auto_install: bool = False,
+) -> Dict[str, Any]:
+    """
+    Check (and optionally install) the required Kaggle download dependency
+    BEFORE attempting any dataset download, raising actionable errors with zero
+    credential disclosure.
+    """
+    has_kagglehub = importlib.util.find_spec("kagglehub") is not None
+    has_kaggle_pkg = importlib.util.find_spec("kaggle") is not None
+    has_kaggle_cli = shutil.which("kaggle") is not None
+
+    installed_now: List[str] = []
+    if not ((prefer_kagglehub and has_kagglehub) or has_kaggle_pkg or has_kaggle_cli):
+        if auto_install:
+            pkgs = ["kagglehub", "kaggle"] if prefer_kagglehub else ["kaggle"]
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-q", *pkgs],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Automatic installation of Kaggle download dependencies ({pkgs}) failed: "
+                    f"{_redact_secrets(str(exc))}. Install manually with: pip install kagglehub kaggle"
+                ) from exc
+            installed_now = pkgs
+            has_kagglehub = importlib.util.find_spec("kagglehub") is not None
+            has_kaggle_pkg = importlib.util.find_spec("kaggle") is not None
+            has_kaggle_cli = shutil.which("kaggle") is not None
+
+    if not ((prefer_kagglehub and has_kagglehub) or has_kaggle_pkg or has_kaggle_cli):
+        raise RuntimeError(
+            "Missing required Kaggle download dependency ('kagglehub' and 'kaggle' are not installed). "
+            "Install them before downloading with: pip install kagglehub kaggle "
+            "(or pass auto_install_deps=True in the notebook). "
+            "No credentials were accessed or disclosed."
+        )
+
+    return {
+        "kagglehub_available": has_kagglehub,
+        "kaggle_pkg_available": has_kaggle_pkg,
+        "kaggle_cli_available": has_kaggle_cli,
+        "installed_now": installed_now,
+    }
+
+
 def download_kaggle_dataset_v2(
     *,
     dataset_slug: str = KAGGLE_DATASET_SLUG,
     target_dir: Path,
     prefer_kagglehub: bool = True,
+    auto_install_deps: bool = False,
 ) -> Dict[str, Any]:
     """
-    Download the user-reported Kaggle dataset using platform secrets ONLY,
-    capture available Kaggle dataset version metadata without fabricating it,
-    and return the resolved directory containing the BraTS-GLI case folders.
+    Check/install required Kaggle dependencies, read credentials strictly from
+    platform secrets (never disclosed), download the dataset, capture Kaggle
+    version metadata without fabricating it, and return the resolved directory.
     """
+    dep_status = ensure_kaggle_download_dependency_v2(
+        prefer_kagglehub=prefer_kagglehub,
+        auto_install=auto_install_deps,
+    )
     creds_source = _configure_kaggle_credentials_from_platform_secrets()
     target_dir = Path(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -358,39 +435,39 @@ def download_kaggle_dataset_v2(
     }
 
     # Attempt to query exact Kaggle dataset metadata/version via kaggle CLI if available
-    try:
-        meta_dir = target_dir / "_kaggle_metadata"
-        meta_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["kaggle", "datasets", "metadata", dataset_slug, "-p", str(meta_dir)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-        )
-        meta_file = meta_dir / "dataset-metadata.json"
-        if meta_file.is_file():
-            m = json.loads(meta_file.read_text(encoding="utf-8"))
-            version_meta["metadata_source"] = "kaggle_cli_metadata"
-            version_meta["dataset_title"] = m.get("title")
-            version_meta["dataset_id"] = m.get("id")
-            version_meta["licenses"] = m.get("licenses")
-            version_meta["version_number"] = m.get("currentVersionNumber")
-            version_meta["last_updated"] = m.get("lastUpdated")
-    except Exception:
-        pass
+    if dep_status["kaggle_cli_available"]:
+        try:
+            meta_dir = target_dir / "_kaggle_metadata"
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                ["kaggle", "datasets", "metadata", dataset_slug, "-p", str(meta_dir)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+            meta_file = meta_dir / "dataset-metadata.json"
+            if meta_file.is_file():
+                m = json.loads(meta_file.read_text(encoding="utf-8"))
+                version_meta["metadata_source"] = "kaggle_cli_metadata"
+                version_meta["dataset_title"] = m.get("title")
+                version_meta["dataset_id"] = m.get("id")
+                version_meta["licenses"] = m.get("licenses")
+                version_meta["version_number"] = m.get("currentVersionNumber")
+                version_meta["last_updated"] = m.get("lastUpdated")
+        except Exception:
+            pass
 
     download_method = ""
     downloaded_root: Optional[Path] = None
 
-    if prefer_kagglehub:
-        try:
+    try:
+        if prefer_kagglehub and dep_status["kagglehub_available"]:
             import kagglehub  # type: ignore[import-not-found]
 
             dl_path = Path(kagglehub.dataset_download(dataset_slug))
             downloaded_root = dl_path
             download_method = "kagglehub"
-            # kagglehub paths often include /versions/<N>
             parts = dl_path.parts
             if "versions" in parts:
                 v_idx = parts.index("versions")
@@ -399,20 +476,26 @@ def download_kaggle_dataset_v2(
                     if version_meta["version_number"] is None:
                         version_meta["version_number"] = parts[v_idx + 1]
                         version_meta["metadata_source"] = version_meta["metadata_source"] or "kagglehub_path"
-        except ImportError:
-            downloaded_root = None
 
-    if downloaded_root is None:
-        subprocess.run(
-            ["kaggle", "datasets", "download", "-d", dataset_slug, "-p", str(target_dir), "--unzip"],
-            check=True,
-        )
-        downloaded_root = target_dir
-        download_method = "kaggle_cli_download"
+        if downloaded_root is None:
+            subprocess.run(
+                ["kaggle", "datasets", "download", "-d", dataset_slug, "-p", str(target_dir), "--unzip"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            downloaded_root = target_dir
+            download_method = "kaggle_cli_download"
+    except Exception as exc:
+        raise RuntimeError(
+            f"Kaggle dataset download failed for {dataset_slug!r}: {_redact_secrets(str(exc))}"
+        ) from exc
 
     resolved_data_dir = _find_brats_cases_root(downloaded_root)
     return {
         "dataset_slug": dataset_slug,
+        "dependency_status": dep_status,
         "credentials_source": creds_source,
         "download_method": download_method,
         "downloaded_root": str(downloaded_root),
@@ -421,16 +504,66 @@ def download_kaggle_dataset_v2(
     }
 
 
+def compute_nifti_content_sha256_v2(path: Path, *, is_label: bool = False) -> Dict[str, Any]:
+    """
+    Compute compression-independent SHA-256 over canonical NIfTI geometry
+    (shape, axcodes, rounded float64 little-endian affine) and C-contiguous
+    voxel bytes (``<f4`` with ``-0.0`` normalized for MRI; ``uint8`` for ``seg``).
+
+    Identical across ``.nii`` and ``.nii.gz``; sensitive to any single-voxel
+    edit in any MRI channel or any spatial rearrangement of ``seg`` voxels even
+    when per-class label counts remain unchanged.
+    """
+    nii = nib.load(str(path))
+    shape = [int(s) for s in nii.shape]
+    zooms = [round(float(z), 4) for z in nii.header.get_zooms()[:3]]
+    aff = np.round(np.asarray(nii.affine, dtype=np.float64), 6)
+    aff[aff == 0.0] = 0.0
+    ax = "".join(aff2axcodes(nii.affine))
+
+    h = hashlib.sha256()
+    h.update(
+        json.dumps({"shape": shape, "axcodes": ax, "is_label": bool(is_label)}, separators=(",", ":")).encode("utf-8")
+    )
+    h.update(np.ascontiguousarray(aff, dtype="<f8").tobytes(order="C"))
+
+    if is_label:
+        arr = np.ascontiguousarray(np.rint(nii.get_fdata(dtype=np.float32)).astype(LABEL_DTYPE_V2))
+        validate_raw_labels(arr, context=str(path.name))
+        h.update(arr.tobytes(order="C"))
+        counts = {str(c): int(np.count_nonzero(arr == c)) for c in range(NUM_CLASSES_V2)}
+    else:
+        arr = np.ascontiguousarray(nii.get_fdata(dtype=np.float32), dtype="<f4")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Non-finite MRI voxels detected in {path.name}.")
+        arr[arr == 0.0] = 0.0
+        h.update(arr.tobytes(order="C"))
+        counts = None
+
+    return {
+        "content_sha256": h.hexdigest(),
+        "shape": shape,
+        "spacing_mm": zooms,
+        "axcodes": ax,
+        "label_voxel_counts": counts,
+    }
+
+
 def load_verified_cohort_checksums_v2(
     checksums_path: Path = DEFAULT_COHORT_CHECKSUMS_PATH,
     *,
     expected_manifest_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Load and cryptographically validate ``brats_gli_2024_cohort_checksums_v1.json``."""
+    """Load and cryptographically validate ``brats_gli_2024_cohort_checksums_v1.json`` (v2 5-file schema)."""
     p = Path(checksums_path)
     if not p.is_file():
         raise FileNotFoundError(f"Audited cohort checksums file not found: {p}")
     data = json.loads(p.read_text(encoding="utf-8"))
+    if data.get("schema_version") != "cranovision_cohort_checksums_v2.0.0":
+        raise ValueError(
+            f"Unsupported cohort checksums schema {data.get('schema_version')!r}; "
+            "expected 'cranovision_cohort_checksums_v2.0.0'."
+        )
     cases = data.get("cases")
     if not isinstance(cases, dict) or len(cases) != 200:
         raise ValueError(f"Expected 200 audited cases in {p}, got {0 if not isinstance(cases, dict) else len(cases)}.")
@@ -456,21 +589,22 @@ def verify_cohort_against_audited_v2(
     checksums_path: Path = DEFAULT_COHORT_CHECKSUMS_PATH,
     fold: int = 0,
     verify_checksums: bool = True,
+    force_content_hash: bool = False,
     case_ids_subset: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Verify a local or downloaded cloud dataset directory against the approved
-    patient-grouped manifest AND the audited 200-scan cohort checksums BEFORE
-    training starts.
+    Verify ALL FIVE files (``t1n, t1c, t2w, t2f, seg``) for every audited scan
+    against the approved manifest AND compression-independent content + geometry
+    fingerprints (supporting both ``.nii`` and ``.nii.gz``).
 
-    - Confirms exact Fold 0 counts: 23 train patients / 118 scans, 8 inner-val
-      patients / 41 scans, 8 locked outer-test patients / 41 scans, zero overlap.
-    - Confirms all 5 required files (t1n, t1c, t2w, t2f, seg) exist for every
-      verified case.
-    - For uncompressed ``.nii`` files: verifies exact ``t1c_sha256`` and
-      ``seg_sha256`` against the audited cohort (fails fast on any mismatch).
-    - For compressed ``.nii.gz`` files: verifies exact NIfTI shape, spacing,
-      axcodes, and exact ``seg`` label voxel counts ``0..4``.
+    - On uncompressed ``.nii`` (when ``force_content_hash=False``), a matching
+      ``uncompressed_file_sha256`` cryptographically verifies the exact 352-byte
+      NIfTI header and all voxel bytes.
+    - On ``.nii.gz``, or whenever ``force_content_hash=True``, or whenever the
+      uncompressed file hash differs (e.g. rewritten wrapper), computes the
+      compression-independent ``content_sha256`` + geometry check across ALL 5
+      files so any single-voxel edit in any MRI channel or any spatially
+      rearranged ``seg`` mask (even with identical label counts) is rejected.
     """
     data_dir = Path(data_dir)
     if not data_dir.is_dir():
@@ -494,12 +628,13 @@ def verify_cohort_against_audited_v2(
     )
     audited_cases = checksum_table["cases"]
 
+    all_five = (*MODALITY_ORDER_V2, "seg")
     target_cases = list(case_ids_subset) if case_ids_subset is not None else sorted(audited_cases.keys())
     missing_cases: List[str] = []
     missing_files: List[str] = []
     mismatches: List[str] = []
-    n_exact_sha256 = 0
-    n_compressed_voxel_verified = 0
+    n_files_raw_sha256 = 0
+    n_files_content_sha256 = 0
 
     for cid in target_cases:
         if cid not in audited_cases:
@@ -518,40 +653,44 @@ def verify_cohort_against_audited_v2(
         if not verify_checksums:
             continue
 
-        t1c_p = Path(paths["t1c"])  # type: ignore[arg-type]
-        seg_p = Path(paths["seg"])  # type: ignore[arg-type]
+        exp_files = expected["files"]
+        for sfx in all_five:
+            p = Path(paths[sfx])  # type: ignore[arg-type]
+            exp_entry = exp_files[sfx]
 
-        if not t1c_p.name.endswith(".gz") and not seg_p.name.endswith(".gz"):
-            t1c_sha = compute_file_sha256(t1c_p)
-            seg_sha = compute_file_sha256(seg_p)
-            if t1c_sha != expected["t1c_sha256"]:
-                mismatches.append(f"{cid}:t1c sha256 {t1c_sha} != {expected['t1c_sha256']}")
-            elif seg_sha != expected["seg_sha256"]:
-                mismatches.append(f"{cid}:seg sha256 {seg_sha} != {expected['seg_sha256']}")
-            else:
-                n_exact_sha256 += 1
-        else:
-            seg_nii = nib.load(str(seg_p))
-            seg_arr = np.rint(seg_nii.get_fdata(dtype=np.float32)).astype(LABEL_DTYPE_V2)
-            validate_raw_labels(seg_arr, context=cid)
-            ax = "".join(aff2axcodes(seg_nii.affine))
-            zooms = [round(float(z), 4) for z in seg_nii.header.get_zooms()[:3]]
-            counts = {str(c): int(np.count_nonzero(seg_arr == c)) for c in range(NUM_CLASSES_V2)}
+            # Fast path for unmodified uncompressed .nii (exact header + voxel bytes)
+            if not force_content_hash and not p.name.endswith(".gz"):
+                raw_sha = compute_file_sha256(p)
+                if raw_sha == exp_entry["uncompressed_file_sha256"]:
+                    n_files_raw_sha256 += 1
+                    continue
+
+            # Compression-independent content + geometry check (.nii.gz, rewritten .nii, or forced)
+            try:
+                cinfo = compute_nifti_content_sha256_v2(p, is_label=(sfx == "seg"))
+            except Exception as exc:
+                mismatches.append(f"{cid}:{sfx} unreadable/invalid: {exc}")
+                continue
+
             if (
-                list(seg_arr.shape) != expected["shape"]
-                or ax != expected["axcodes"]
-                or zooms != [round(float(z), 4) for z in expected["spacing_mm"]]
-                or counts != expected["label_voxel_counts"]
+                cinfo["shape"] != expected["shape"]
+                or cinfo["axcodes"] != expected["axcodes"]
+                or cinfo["spacing_mm"] != [round(float(z), 4) for z in expected["spacing_mm"]]
             ):
                 mismatches.append(
-                    f"{cid}: compressed NIfTI geometry/label counts differ from audited cohort."
+                    f"{cid}:{sfx} geometry mismatch: got {cinfo['shape']}/{cinfo['axcodes']}/{cinfo['spacing_mm']} "
+                    f"!= expected {expected['shape']}/{expected['axcodes']}/{expected['spacing_mm']}"
+                )
+            elif cinfo["content_sha256"] != exp_entry["content_sha256"]:
+                mismatches.append(
+                    f"{cid}:{sfx} content_sha256 mismatch: {cinfo['content_sha256']} != {exp_entry['content_sha256']}"
                 )
             else:
-                n_compressed_voxel_verified += 1
+                n_files_content_sha256 += 1
 
     if missing_cases or missing_files or mismatches:
         raise ValueError(
-            "Cohort verification against audited BraTS-GLI 2024 cohort FAILED: "
+            "Cohort verification against audited 5-file BraTS-GLI 2024 cohort FAILED: "
             f"missing_cases={len(missing_cases)} ({missing_cases[:5]}), "
             f"missing_files={len(missing_files)} ({missing_files[:5]}), "
             f"mismatches={len(mismatches)} ({mismatches[:5]})."
@@ -563,6 +702,7 @@ def verify_cohort_against_audited_v2(
         "manifest_id": manifest["manifest_id"],
         "manifest_structure_sha256": manifest["manifest_structure_sha256"],
         "cohort_checksums_sha256": checksum_table["cohort_checksums_sha256"],
+        "modalities_verified": list(all_five),
         "fold": int(fold),
         "fold_counts": {
             "train_patients": len(fold_obj["train_patients"]),
@@ -574,10 +714,121 @@ def verify_cohort_against_audited_v2(
         },
         "outer_test_predictions_locked": True,
         "n_cases_checked": len(target_cases),
+        "n_files_checked": len(target_cases) * len(all_five),
         "verify_checksums": bool(verify_checksums),
-        "n_exact_sha256_matched": n_exact_sha256,
-        "n_compressed_voxel_verified": n_compressed_voxel_verified,
+        "n_files_exact_raw_sha256": n_files_raw_sha256,
+        "n_files_content_sha256_verified": n_files_content_sha256,
     }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RESUME COMPATIBILITY VALIDATOR & MEASURED OVERLAY SELECTOR (FINDINGS 2 & 4)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def validate_resume_compatibility_v2(
+    ckpt_config: Mapping[str, Any],
+    live_config: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """
+    Strictly validate checkpoint-vs-live experiment compatibility BEFORE
+    restoring model, optimizer, scheduler, scaler, or sampler state.
+
+    Rejects ANY mismatch in training-defining settings:
+      model architecture/preset, fold, patch_size, batch_size, grad_accum_steps,
+      max_epochs, samples_per_epoch, val_every_n_epochs, optimizer, scheduler
+      (including cosine T_max & eta_min), use_amp, seed, sliding_window,
+      selection_metric, preprocess_config, sampling_config, augmentation_config,
+      loss_config, and sampler_policy.
+
+    Explicitly permits and logs harmless runtime-only changes:
+      dataloader.{num_workers, pin_memory, cache_mode}, val_n_bootstrap, run_training.
+    """
+    strict_top_keys = (
+        "fold",
+        "outer_test_locked",
+        "model_preset",
+        "model_architecture",
+        "patch_size",
+        "batch_size",
+        "grad_accum_steps",
+        "max_epochs",
+        "samples_per_epoch",
+        "val_every_n_epochs",
+        "optimizer",
+        "scheduler",
+        "use_amp",
+        "seed",
+        "sliding_window",
+        "selection_metric",
+        "preprocess_config",
+        "sampling_config",
+        "augmentation_config",
+        "loss_config",
+    )
+
+    incompatibilities: List[str] = []
+    for key in strict_top_keys:
+        if key not in ckpt_config or key not in live_config:
+            incompatibilities.append(f"missing required config key {key!r}")
+            continue
+        if ckpt_config[key] != live_config[key]:
+            incompatibilities.append(
+                f"{key}: checkpoint={ckpt_config[key]!r} != live={live_config[key]!r}"
+            )
+
+    ckpt_dl = ckpt_config.get("dataloader", {})
+    live_dl = live_config.get("dataloader", {})
+    if ckpt_dl.get("sampler_policy") != live_dl.get("sampler_policy"):
+        incompatibilities.append(
+            f"dataloader.sampler_policy: checkpoint={ckpt_dl.get('sampler_policy')!r} "
+            f"!= live={live_dl.get('sampler_policy')!r}"
+        )
+
+    if incompatibilities:
+        detail = "\n".join(f"  - {item}" for item in incompatibilities)
+        raise ValueError(
+            "Incompatible training configuration detected on checkpoint resume!\n"
+            f"Mismatches:\n{detail}\n"
+            "Changing model, preprocessing, loss, augmentation, sampling, optimizer, or schedule/max_epochs "
+            "requires a separate run_dir for a new experiment (never silently resume with an incompatible schedule)."
+        )
+
+    harmless_diffs: Dict[str, Dict[str, Any]] = {}
+    for dl_key in ("num_workers", "pin_memory", "cache_mode"):
+        if ckpt_dl.get(dl_key) != live_dl.get(dl_key):
+            harmless_diffs[f"dataloader.{dl_key}"] = {
+                "checkpoint": ckpt_dl.get(dl_key),
+                "live": live_dl.get(dl_key),
+            }
+    if ckpt_config.get("val_n_bootstrap") != live_config.get("val_n_bootstrap"):
+        harmless_diffs["val_n_bootstrap"] = {
+            "checkpoint": ckpt_config.get("val_n_bootstrap"),
+            "live": live_config.get("val_n_bootstrap"),
+        }
+
+    return {
+        "compatible": True,
+        "harmless_runtime_keys_allowed": list(HARMLESS_RESUME_RUNTIME_KEYS),
+        "harmless_runtime_diffs": harmless_diffs,
+    }
+
+
+def select_median_and_worst_cases_v2(
+    case_scores: Sequence[Mapping[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Deterministically select the measured WORST and MEDIAN inner-validation
+    examinations using per-case ``primary_macro_4_dice_all`` scores.
+    """
+    if len(case_scores) == 0:
+        raise ValueError("case_scores cannot be empty.")
+    ordered = sorted(
+        case_scores,
+        key=lambda r: (float(r["primary_macro_4_dice_all"]), str(r["case_id"])),
+    )
+    worst = dict(ordered[0])
+    median = dict(ordered[len(ordered) // 2])
+    return {"worst": worst, "median": median}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1062,6 +1313,7 @@ def run_fold0_pilot_v2(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     resume_from: Optional[Path] = None,
     auto_resume_last: bool = True,
+    max_epochs_this_session: Optional[int] = None,
     # Optional test-only overrides (synthetic unit tests must opt in explicitly)
     model_config_override: Optional[AttentionUNetV2Config] = None,
     train_case_dicts_override: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -1070,10 +1322,12 @@ def run_fold0_pilot_v2(
 ) -> Dict[str, Any]:
     """
     Execute the configurable Fold 0 Attention U-Net development pilot with
-    epoch-boundary checkpointing (``last.pt`` & ``best.pt``) and inner-val
-    selection via patient-averaged ``primary_macro_4.dice_all``.
+    epoch-boundary checkpointing (``last.pt`` & ``best.pt``), strict resume
+    compatibility validation, and inner-val selection via patient-averaged
+    ``primary_macro_4.dice_all``.
 
     Honors ``config.run_training=False`` strictly (exits without training).
+    Use a separate ``run_dir`` for any new experiment or changed schedule.
     """
     if not config.run_training:
         return {
@@ -1088,6 +1342,12 @@ def run_fold0_pilot_v2(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     last_ckpt_path = ckpt_dir / "last.pt"
     best_ckpt_path = ckpt_dir / "best.pt"
+
+    if last_ckpt_path.is_file() and resume_from is None and not auto_resume_last:
+        raise ValueError(
+            f"Existing checkpoint found at {last_ckpt_path} with auto_resume_last=False. "
+            "Use a separate run_dir for a new experiment, or set auto_resume_last=True to resume."
+        )
 
     if allow_synthetic_override:
         manifest_id = "synthetic_unit_test_manifest"
@@ -1137,6 +1397,9 @@ def run_fold0_pilot_v2(
     )
 
     model_cfg = model_config_override or ATTENTION_UNET_PRESETS_V2[config.model_preset]
+    effective_config_dict = config.to_dict()
+    effective_config_dict["model_architecture"] = model_cfg.to_dict()
+
     model = build_attention_unet_v2(model_cfg, seed=config.seed).to(device)
     param_stats = count_model_parameters_v2(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
@@ -1159,9 +1422,18 @@ def run_fold0_pilot_v2(
     best_epoch = -1
     history: List[Dict[str, Any]] = []
     resumed_from_path: Optional[str] = None
+    resume_compatibility: Optional[Dict[str, Any]] = None
 
     effective_resume = resume_from if resume_from is not None else (last_ckpt_path if (auto_resume_last and last_ckpt_path.is_file()) else None)
     if effective_resume is not None:
+        # Validate config compatibility BEFORE restoring any training state
+        raw_ckpt_meta = torch.load(str(effective_resume), map_location="cpu", weights_only=False)
+        resume_compatibility = validate_resume_compatibility_v2(
+            raw_ckpt_meta.get("config", {}),
+            effective_config_dict,
+        )
+        del raw_ckpt_meta
+
         ckpt = load_checkpoint_v2(
             Path(effective_resume),
             model=model,
@@ -1180,7 +1452,7 @@ def run_fold0_pilot_v2(
         best_epoch = int(extra.get("best_epoch", -1))
         history = list(extra.get("history", []))
         expected_plan_sha = extra.get("next_epoch_sampling_plan_sha256")
-        if expected_plan_sha is not None:
+        if expected_plan_sha is not None and start_epoch < int(config.max_epochs):
             actual_plan_sha = hash_sampling_plan_v2(train_sampler.plan_epoch(start_epoch))
             if actual_plan_sha != expected_plan_sha:
                 raise RuntimeError(
@@ -1194,7 +1466,13 @@ def run_fold0_pilot_v2(
     if best_val_summary_path.is_file():
         best_val_summary = json.loads(best_val_summary_path.read_text(encoding="utf-8"))
 
-    for epoch in range(start_epoch, int(config.max_epochs)):
+    end_epoch_exclusive = int(config.max_epochs)
+    if max_epochs_this_session is not None:
+        if int(max_epochs_this_session) < 1:
+            raise ValueError(f"max_epochs_this_session must be >= 1, got {max_epochs_this_session}.")
+        end_epoch_exclusive = min(int(config.max_epochs), start_epoch + int(max_epochs_this_session))
+
+    for epoch in range(start_epoch, end_epoch_exclusive):
         train_sampler.set_epoch(epoch)
         epoch_plan_sha = hash_sampling_plan_v2(train_sampler.plan_epoch(epoch))
         lr_before = float(optimizer.param_groups[0]["lr"])
@@ -1229,6 +1507,14 @@ def run_fold0_pilot_v2(
                 seed=config.seed + epoch,
             )
             sel_score = float(val_res["selection_score"])
+            case_scores = [
+                {
+                    "case_id": cr["case_id"],
+                    "patient_id": cr["patient_id"],
+                    "primary_macro_4_dice_all": float(cr["primary_macro_4"]["dice_all"]),
+                }
+                for cr in val_res["case_results"]
+            ]
             val_summary = {
                 "selection_metric_name": SELECTION_METRIC_NAME,
                 "selection_score": sel_score,
@@ -1237,6 +1523,8 @@ def run_fold0_pilot_v2(
                 "primary_macro_4": val_res["primary_macro_4"],
                 "per_region_summary": val_res["per_region_summary"],
                 "patient_rows": val_res["patient_rows"],
+                "case_scores": case_scores,
+                "selected_overlay_cases": select_median_and_worst_cases_v2(case_scores),
                 "val_seconds": val_res["val_seconds"],
                 "peak_allocated_mb": val_res["peak_allocated_mb"],
                 "peak_reserved_mb": val_res["peak_reserved_mb"],
@@ -1299,7 +1587,7 @@ def run_fold0_pilot_v2(
             seed=config.seed,
             manifest_id=manifest_id,
             manifest_structure_sha256=manifest_sha,
-            config=config.to_dict(),
+            config=effective_config_dict,
             extra=ckpt_extra,
         )
         if is_new_best:
@@ -1315,7 +1603,7 @@ def run_fold0_pilot_v2(
                 seed=config.seed,
                 manifest_id=manifest_id,
                 manifest_structure_sha256=manifest_sha,
-                config=config.to_dict(),
+                config=effective_config_dict,
                 extra=ckpt_extra,
             )
 
@@ -1331,16 +1619,18 @@ def run_fold0_pilot_v2(
         "manifest_id": manifest_id,
         "manifest_structure_sha256": manifest_sha,
         "resumed_from": resumed_from_path,
+        "resume_compatibility": resume_compatibility,
+        "already_completed": bool(start_epoch >= int(config.max_epochs)),
         "resume_granularity": RESUME_GRANULARITY_POLICY,
         "partial_epoch_policy": PARTIAL_EPOCH_RESTART_NOTE,
         "model_parameters": param_stats,
-        "config": config.to_dict(),
+        "config": effective_config_dict,
         "epochs_completed": len(history),
         "global_step": global_step,
         "best_epoch": best_epoch,
         "best_selection_metric": SELECTION_METRIC_NAME,
         "best_selection_score": best_selection_score,
-        "last_checkpoint": str(last_ckpt_path),
+        "last_checkpoint": str(last_ckpt_path) if last_ckpt_path.is_file() else None,
         "best_checkpoint": str(best_ckpt_path) if best_ckpt_path.is_file() else None,
         "total_wall_seconds": round(time.perf_counter() - t_run, 2),
     }
