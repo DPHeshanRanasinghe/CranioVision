@@ -1,6 +1,6 @@
 # Milestone 2C.3 — Full-Size Attention U-Net (`baseline_full`) Capacity Check
 
-**Status:** Reusable v2 capacity-check module, automated tests, and clean Colab/Kaggle capacity notebook are implemented and verified locally. **Full-size cloud GPU capacity (`baseline_full` on Colab Tesla T4 / Kaggle GPU) has NOT been executed yet and awaits the user's cloud run.**
+**Status:** Reusable v2 capacity-check module, automated tests, and clean Colab/Kaggle capacity notebook are implemented and verified locally. **The user's Colab Tesla T4 run passed full-size batch-size-1 training-step and sliding-window-batch-size-1 inference checks; its supplied evidence was reviewed on 2026-11-28 (Section 4.3). Batch size 2 and Kaggle execution remain unverified.**
 
 **Scope Boundary:** This milestone measures hardware memory capacity, synchronized timing, and numerical/geometric integrity for **`baseline_full`** ONLY. **No baseline training, no cross-validation training, and no 30-step micro-overfit are launched or required.** Validation and test predictions are NEVER accessed.
 
@@ -47,7 +47,7 @@ Milestone 2C.3 builds on the verified Colab `smoke_reduced` engineering smoke te
 
 ---
 
-## 4. Locally Tested Behavior vs. Cloud Checks Awaiting Execution
+## 4. Local and Cloud Verification
 
 ### 4.1 Exact Local Verification Results (`ml_env_fixed`)
 - **Automated pytest suite:** `pytest tests/test_capacity_check_v2.py tests/test_smoke_test_v2.py -v` -> **19 / 19 PASSED** (`5` new Milestone 2C.3 tests + `14` Milestone 2C.2 tests; `169.41 s`).
@@ -74,10 +74,51 @@ Milestone 2C.3 builds on the verified Colab `smoke_reduced` engineering smoke te
 |---|---|---|
 | Isolated capacity tests (`tests/test_capacity_check_v2.py`) + Milestone 2C.2 tests | **Verified locally (19/19 passed)** | Optional |
 | Immutable Colab `smoke_reduced` SHA-256 & `PENDING_USER_KAGGLE_LINK` check | **Verified locally (`3d3698a6...` exact match)** | Read-only reference metadata logged |
-| `baseline_full` (`23.629 M`, `128^3`, AMP) `bs=1` training step & `sw_batch_size=1` inference | **Verified locally (`2953.05 MB` alloc / `3890.0 MB` reserved; `7.57 s` step, `25.41 s` SW)** | **Awaiting execution on Colab T4 / Kaggle GPU (different PyTorch/CUDA stack & allocator) — NOT YET RUN** |
+| `baseline_full` (`23.629 M`, `128^3`, AMP) `bs=1` training step & `sw_batch_size=1` inference | **Verified locally (`2953.05 MB` alloc / `3890.0 MB` reserved; `7.57 s` step, `25.41 s` SW)** | **Verified on Colab T4** in the supplied summary reviewed 2026-11-28 (Section 4.3). Kaggle execution remains unverified. |
 | Optional `batch_size=2` (`128^3`, AMP) on `baseline_full` | Gating & honest OOM recording unit-tested locally (not run on 4 GB GPU) | **Awaiting explicit opt-in cloud run (`ENABLE_BATCH_SIZE_2 = True`) after `bs=1` passes — NOT YET RUN** |
 
 ---
+
+### 4.3 User-Run Colab Capacity Evidence (Reviewed 2026-11-28)
+
+The supplied `capacity_check_summary.json` was checked independently against
+the pinned code, approved manifest, ten examination-file hashes, acceptance
+flags, parameter counts, loss arithmetic, coverage, and restored geometry.
+The original JSON is preserved privately and unchanged under ignored
+`outputs/audit/cloud_evidence/colab_capacity_baseline_full_bb994f07_summary.json`.
+
+- Summary SHA-256: `69f63548e265a134ccea23424faaae837bda3d0103016a782d1975419f9f9ca7`.
+- Code commit: `bb994f07fb7b943a1a30f84f7432421342900732`, clean cloud checkout.
+- Combined source SHA-256: `99cda1f6e07d9618d7f068a993ff8e1e02f4b407a841f06d88f45dbe7f091162`.
+- Environment: Colab Tesla T4, 14.56 GiB reported VRAM, Python 3.13.16,
+  PyTorch 2.14.1+cu130, MONAI 1.6.2, nibabel 5.4.2, NumPy 2.4.6, SciPy 1.16.3.
+- Overall capacity verdict: **PASS**; no failed or OOM checks.
+- Data: the same two approved Fold 0 training examinations, ten matching file
+  hashes, and manifest structure hash `ce8c59dc4cd02e7c98eab9651c532a97939cbfb8ee3746f4afdc297ef926283f`.
+- Required training probe: full-size 23,628,677-parameter Attention U-Net,
+  four inputs/five outputs, `128^3` patch, batch size 1, AMP enabled.
+  All 118 trainable parameter tensors received finite gradients and updated;
+  loss was 2.83207655. One synchronized step took 2.5239 s.
+- Training peak allocated memory: 2949.05 MiB; peak reserved memory: 3934.00 MiB.
+  After cleanup: 0.00 MiB allocated, 4.00 MiB reserved.
+- Required inference probe: fresh full-size model, strictly image-only,
+  `128^3` windows, sliding-window batch size 1, Gaussian blending, overlap 0.5.
+  Eight windows covered every voxel. Serialized output restored the original
+  `182 x 218 x 182` LAS grid with affine maximum difference 0 and labels 0..4.
+- Synchronized inference phase: 4.1685 s, including the surrounding case
+  processing; the nested sliding-window function reported 3.044 s.
+  Peak allocated/reserved memory: 1504.69/1918.00 MiB; both zero after cleanup.
+- Optional batch size 2: **SKIPPED**, not a measured success or failure.
+- Interactive wall-clock duration: 552.04 s, including pauses between cells;
+  this is not a training-speed benchmark.
+
+These measurements establish that the specified one-step training and
+full-volume inference configurations fit this Colab session. They do not
+establish sustained throughput, long-run stability, baseline segmentation
+accuracy, or a safe batch size of 2. The next development pilot can start with
+batch size 1, AMP, `128^3` patches, and sliding-window batch size 1. It still
+requires a reviewed training runner, full-cohort identity checks, persistent
+checkpoints, and validation restricted to the approved inner holdout.
 
 ## 5. Exact Cloud Run Instructions (Colab / Kaggle)
 
