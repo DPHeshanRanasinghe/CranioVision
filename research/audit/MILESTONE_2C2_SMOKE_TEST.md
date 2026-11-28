@@ -90,12 +90,58 @@ Executed all 19 cells of `research/training/milestone2c2_smoke_test_colab_kaggle
 | Verification Item | Local Status (`GTX 1650 Max-Q, 4 GB`) | Cloud GPU Status (`Colab / Kaggle >=12 GB`) |
 |---|---|---|
 | Combined v2 unit & integration test suite (59 tests) | **Verified locally (59/59 passed)** | Re-run optional |
-| Fold 0 train case validation & 10/10 SHA-256 checksums | **Verified locally** | Re-runs automatically on user's private cloud data |
-| `smoke_reduced` (`1.468 M`, `64^3`) single-batch, resume, micro-overfit, full-volume SW + native restoration | **Verified locally end-to-end (`43.23 s`)** | Covered (or overridden by `baseline_full`) |
+| Fold 0 train case validation & 10/10 SHA-256 checksums | **Verified locally** | **Verified on Colab** in the supplied summary reviewed 2026-11-28 |
+| `smoke_reduced` (`1.468 M`, `64^3`) single-batch, resume, micro-overfit, full-volume SW + native restoration | **Verified locally end-to-end (`43.23 s`)** | **Verified on Colab**; all five enabled engineering checks passed (Section 4.1). Kaggle execution remains unverified. |
 | `baseline_full` (`23.629 M`, `128^3`, AMP) single-batch, resume, micro-overfit, `128^3` sliding-window inference & actual peak VRAM measurement | **NOT run locally** (unverified peak VRAM; exceeds 4 GB local VRAM for `B=2, 128^3`) | **Requires actual cloud GPU measurement** — NOT YET RUN |
-| Actual Colab Drive / Kaggle `/kaggle/input` mount & private archive runtime-local extraction on cloud storage | Unit-tested locally (synthetic zip + zip-slip guard) | **Requires actual Colab / Kaggle runtime** — NOT YET RUN |
+| Cloud dataset transfer / private archive runtime-local extraction | Unit-tested locally (synthetic zip + zip-slip guard) | **Direct private ZIP upload and extraction verified on Colab**. Drive mounting and Kaggle dataset mounting remain unverified. |
 
 ---
+
+## 4.1 User-Run Colab Verification (Reviewed 2026-11-28)
+
+The user supplied the downloaded `smoke_test_summary.json` from a real Colab
+session. Its acceptance results, arithmetic, ten case-file checksums, manifest
+hash, and source fingerprints were independently checked against this checkout.
+This is engineering verification of **`smoke_reduced`**, not a baseline accuracy
+experiment or a full-size model capacity measurement.
+
+- Code commit: `7f0e88893ee9187d8a4d193539f49ab844d4facf`; clean cloud checkout.
+- Combined source SHA-256: `d2f9223ae4de51b443471f6082f182b1f325f82916b80ec4d72c41905456eed1`.
+- Supplied summary SHA-256: `3d3698a66f8c54788e5b8ec0b19d9504f2cc89d54731002c81139b6e5a2efbfb`.
+- Private original-summary copy: `outputs/audit/cloud_evidence/colab_smoke_reduced_7f0e8889_summary.json` (ignored; not published).
+- Runtime: Colab, Tesla T4, 14.56 GiB reported VRAM, Python 3.13.16,
+  PyTorch 2.14.1+cu130, MONAI 1.6.2, nibabel 5.4.2, NumPy 2.4.6, SciPy 1.16.3.
+- Model: fresh four-input/five-output Attention U-Net, 1,467,913 parameters,
+  dropout 0, two fixed `64^3` training patches, AMP enabled, seed 20260401.
+- Data: the two approved Fold 0 training examinations; ten of ten file checksums
+  matched. Private ZIP upload and runtime-local extraction were exercised on Colab.
+- All five enabled checks passed, with no failed or skipped checks: data,
+  single update, fixed-batch checkpoint resume, full-volume inference, and micro-overfit.
+- Single update: finite gradients and updates for 91 parameter tensors.
+- Checkpoint resume: zero measured differences in pre/post logits, next loss,
+  and updated parameters; RNG probes and sampler epoch matched. This still does
+  **not** verify mid-epoch DataLoader cursor continuity.
+- Thirty-step fixed-patch memorization check: loss 2.773212 to 1.628132
+  (41.29% decrease), nonempty-target batch/class Dice 0.0798 to 0.6800.
+  Both predeclared criteria passed. This pooled ET measurement does not separately
+  establish detection of the second case's 12-voxel enhancing focus.
+- Image-only full-volume inference: 80 windows, minimum coverage 1; restored
+  `182 x 218 x 182` LAS `uint8` output, affine maximum difference 0.
+- Whole-volume training-case Dice remained poor: ET 0.4046, TC 0.1824,
+  WT 0.2134, RC 0.1075. These are smoke-weight debug results, not unseen-patient
+  performance, and must not be presented as benchmark accuracy.
+- Reported peak CUDA **allocated** memory: 428.68 MB for this reduced run;
+  this is not total GPU usage or evidence that `baseline_full` fits.
+- Interactive wall-clock duration: 2058.81 s, including pauses between cells;
+  it must not be reported as training runtime or a speed benchmark.
+
+The user identified the original download source as
+[nguyenthanhkhanh/brats2024-small-dataset on Kaggle](https://www.kaggle.com/datasets/nguyenthanhkhanh/brats2024-small-dataset/data).
+This is user-reported provenance; the remote dataset version and upstream release
+still need to be independently established. The immutable supplied JSON retains
+the old `PENDING_USER_KAGGLE_LINK` marker from the pinned code. Do not rewrite the
+historical evidence to remove that marker. Kaggle execution and `baseline_full`
+cloud capacity remain unverified.
 
 ## 5. Exact Instructions to Run in Google Colab or Kaggle
 
