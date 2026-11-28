@@ -85,6 +85,10 @@ notebooks/
 # executed outputs/embedded MRI previews are stripped before committing).
 !research/training/milestone2c2_smoke_test_colab_kaggle.ipynb
 
+# Exception: Milestone 2C.3 full-size Attention U-Net capacity-check notebook
+# (clean source only; executed outputs are stripped before committing).
+!research/training/milestone2c3_capacity_check_colab_kaggle.ipynb
+
 # ---------------------------------------------------------------------------
 # Node / Next.js  (frontend/node_modules is ~800 MB, .next ~75 MB)
 # package-lock.json IS tracked here so installs are reproducible.
