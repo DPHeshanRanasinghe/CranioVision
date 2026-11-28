@@ -19,12 +19,13 @@
 *.dcm
 *.dicom
 
-# Ignore data/ except the split manifest, which is just case IDs and is what
-# makes the reported test-set numbers reproducible.
+# Ignore data/ except the split manifests, which are just case IDs and make
+# reported evaluation numbers reproducible.
 data/*
 !data/splits/
 data/splits/*
 !data/splits/data_split.json
+!data/splits/brats_gli_2024_5fold_patient_grouped_v1.json
 
 # ---------------------------------------------------------------------------
 # Trained models and checkpoints (~455 MB — distributed out of band)
@@ -75,6 +76,10 @@ notebooks/
 # reproducible artifact behind research/VALIDATION_REPORT.md and is meant to
 # be run on Colab/Kaggle, so it must be tracked.
 !research/validation_study.ipynb
+
+# Exception: Milestone 1-2B.2 dataset-review notebook (clean source only;
+# executed outputs/embedded MRI previews are stripped before committing).
+!research/audit/dataset_review.ipynb
 
 # ---------------------------------------------------------------------------
 # Node / Next.js  (frontend/node_modules is ~800 MB, .next ~75 MB)
@@ -167,6 +172,8 @@ secrets.json
 tmp/
 temp/
 *.tmp
+*.tmp.npz
+*.v2.npz
 *.bak
 *.log
 uploads/

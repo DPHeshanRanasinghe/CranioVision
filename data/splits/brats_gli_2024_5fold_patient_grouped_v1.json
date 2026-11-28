@@ -1,0 +1,2107 @@
+{
+  "manifest_schema_version": "1.0.0",
+  "manifest_id": "brats_gli_2024_5fold_patient_grouped_v1",
+  "manifest_structure_sha256": "ce8c59dc4cd02e7c98eab9651c532a97939cbfb8ee3746f4afdc297ef926283f",
+  "generated_at_utc": "2026-11-27T14:13:17.500768+00:00",
+  "source_inventory": "outputs\\audit\\case_inventory.csv",
+  "n_folds": 5,
+  "seed": 2024,
+  "inner_validation_strategy": "cyclic_next_bucket_patient_grouped",
+  "protocol_policy": {
+    "outer_test_lock_rule": "STRICT OUTER-TEST LOCK: Outer-test partitions must NEVER be used to guide checkpoint selection, early stopping, probability thresholds, post-processing rules, or ensemble weights. All such decisions must be made strictly on each fold's inner patient-grouped validation partition (val) before a single final evaluation on outer test.",
+    "checkpoint_selection_partition": "val",
+    "threshold_tuning_partition": "val",
+    "postprocessing_selection_partition": "val",
+    "ensemble_weight_selection_partition": "val",
+    "final_reporting_partition": "test",
+    "patient_grouping_rule": "All longitudinal visits of a patient (BraTS-GLI-XXXXX) must remain in the same partition within every fold."
+  },
+  "label_schema": {
+    "schema_version": "brats_gli_2024_5class_v1",
+    "num_classes": 5,
+    "raw_label_map": {
+      "0": 0,
+      "1": 1,
+      "2": 2,
+      "3": 3,
+      "4": 4
+    },
+    "allowed_raw_labels": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "reject_unexpected_labels": true,
+    "classes": {
+      "0": {
+        "code": "BG",
+        "name": "Background",
+        "hex_color": "#111827",
+        "description": "Unlabeled brain tissue and air outside the four annotated compartments."
+      },
+      "1": {
+        "code": "NETC",
+        "name": "Non-Enhancing Tumor Core",
+        "hex_color": "#00E5FF",
+        "description": "Non-enhancing necrotic or cystic core components of the tumor."
+      },
+      "2": {
+        "code": "SNFH",
+        "name": "Surrounding Non-Enhancing FLAIR Hyperintensity",
+        "hex_color": "#FFD700",
+        "description": "Peritumoral FLAIR hyperintensity (edema, infiltrating tumor, or post-treatment change)."
+      },
+      "3": {
+        "code": "ET",
+        "name": "Enhancing Tissue",
+        "hex_color": "#FF3B30",
+        "description": "Contrast-enhancing tumor tissue on post-contrast T1c."
+      },
+      "4": {
+        "code": "RC",
+        "name": "Resection Cavity",
+        "hex_color": "#A855F7",
+        "description": "Post-surgical resection cavity; excluded from TC and WT."
+      }
+    },
+    "eval_regions": {
+      "ET": [
+        3
+      ],
+      "TC": [
+        1,
+        3
+      ],
+      "WT": [
+        1,
+        2,
+        3
+      ],
+      "RC": [
+        4
+      ]
+    },
+    "all_brats_2024_subregions": {
+      "ET": [
+        3
+      ],
+      "NETC": [
+        1
+      ],
+      "SNFH": [
+        2
+      ],
+      "RC": [
+        4
+      ],
+      "TC": [
+        1,
+        3
+      ],
+      "WT": [
+        1,
+        2,
+        3
+      ]
+    },
+    "rc_excluded_from_tc_and_wt": true
+  },
+  "cohort_summary": {
+    "n_total_cases": 200,
+    "n_unique_patients": 39,
+    "all_cases_stats": {
+      "n_patients": 39,
+      "n_scans": 200,
+      "label_presence": {
+        "NETC": {
+          "n": 81,
+          "pct": 40.5
+        },
+        "SNFH": {
+          "n": 200,
+          "pct": 100.0
+        },
+        "ET": {
+          "n": 157,
+          "pct": 78.5
+        },
+        "RC": {
+          "n": 170,
+          "pct": 85.0
+        },
+        "TC": {
+          "n": 158,
+          "pct": 79.0
+        },
+        "WT": {
+          "n": 200,
+          "pct": 100.0
+        }
+      },
+      "empty_counts": {
+        "NETC": 119,
+        "ET": 43,
+        "RC": 30
+      }
+    }
+  },
+  "patient_outer_fold": {
+    "BraTS-GLI-02062": 4,
+    "BraTS-GLI-02063": 2,
+    "BraTS-GLI-02066": 2,
+    "BraTS-GLI-02072": 0,
+    "BraTS-GLI-02082": 0,
+    "BraTS-GLI-02085": 0,
+    "BraTS-GLI-02092": 1,
+    "BraTS-GLI-02093": 3,
+    "BraTS-GLI-02103": 1,
+    "BraTS-GLI-02105": 0,
+    "BraTS-GLI-02111": 2,
+    "BraTS-GLI-02129": 3,
+    "BraTS-GLI-02132": 2,
+    "BraTS-GLI-02143": 0,
+    "BraTS-GLI-02152": 0,
+    "BraTS-GLI-02164": 3,
+    "BraTS-GLI-02193": 2,
+    "BraTS-GLI-02194": 1,
+    "BraTS-GLI-02196": 4,
+    "BraTS-GLI-02198": 2,
+    "BraTS-GLI-02199": 1,
+    "BraTS-GLI-02204": 4,
+    "BraTS-GLI-02205": 3,
+    "BraTS-GLI-02206": 3,
+    "BraTS-GLI-02209": 2,
+    "BraTS-GLI-02216": 3,
+    "BraTS-GLI-02217": 0,
+    "BraTS-GLI-02218": 3,
+    "BraTS-GLI-02242": 0,
+    "BraTS-GLI-02244": 1,
+    "BraTS-GLI-02245": 2,
+    "BraTS-GLI-02247": 1,
+    "BraTS-GLI-02248": 4,
+    "BraTS-GLI-02514": 4,
+    "BraTS-GLI-02520": 3,
+    "BraTS-GLI-02524": 4,
+    "BraTS-GLI-02608": 1,
+    "BraTS-GLI-02609": 1,
+    "BraTS-GLI-02632": 4
+  },
+  "folds": [
+    {
+      "fold": 0,
+      "outer_test_bucket": 0,
+      "inner_val_bucket": 1,
+      "train_buckets": [
+        2,
+        3,
+        4
+      ],
+      "train_patients": [
+        "BraTS-GLI-02062",
+        "BraTS-GLI-02063",
+        "BraTS-GLI-02066",
+        "BraTS-GLI-02093",
+        "BraTS-GLI-02111",
+        "BraTS-GLI-02129",
+        "BraTS-GLI-02132",
+        "BraTS-GLI-02164",
+        "BraTS-GLI-02193",
+        "BraTS-GLI-02196",
+        "BraTS-GLI-02198",
+        "BraTS-GLI-02204",
+        "BraTS-GLI-02205",
+        "BraTS-GLI-02206",
+        "BraTS-GLI-02209",
+        "BraTS-GLI-02216",
+        "BraTS-GLI-02218",
+        "BraTS-GLI-02245",
+        "BraTS-GLI-02248",
+        "BraTS-GLI-02514",
+        "BraTS-GLI-02520",
+        "BraTS-GLI-02524",
+        "BraTS-GLI-02632"
+      ],
+      "val_patients": [
+        "BraTS-GLI-02092",
+        "BraTS-GLI-02103",
+        "BraTS-GLI-02194",
+        "BraTS-GLI-02199",
+        "BraTS-GLI-02244",
+        "BraTS-GLI-02247",
+        "BraTS-GLI-02608",
+        "BraTS-GLI-02609"
+      ],
+      "test_patients": [
+        "BraTS-GLI-02072",
+        "BraTS-GLI-02082",
+        "BraTS-GLI-02085",
+        "BraTS-GLI-02105",
+        "BraTS-GLI-02143",
+        "BraTS-GLI-02152",
+        "BraTS-GLI-02217",
+        "BraTS-GLI-02242"
+      ],
+      "train_cases": [
+        "BraTS-GLI-02062-100",
+        "BraTS-GLI-02062-101",
+        "BraTS-GLI-02062-102",
+        "BraTS-GLI-02062-103",
+        "BraTS-GLI-02062-104",
+        "BraTS-GLI-02062-105",
+        "BraTS-GLI-02063-100",
+        "BraTS-GLI-02063-101",
+        "BraTS-GLI-02063-102",
+        "BraTS-GLI-02063-103",
+        "BraTS-GLI-02063-104",
+        "BraTS-GLI-02063-105",
+        "BraTS-GLI-02063-106",
+        "BraTS-GLI-02066-101",
+        "BraTS-GLI-02066-102",
+        "BraTS-GLI-02066-103",
+        "BraTS-GLI-02066-104",
+        "BraTS-GLI-02066-105",
+        "BraTS-GLI-02093-100",
+        "BraTS-GLI-02093-101",
+        "BraTS-GLI-02093-102",
+        "BraTS-GLI-02093-103",
+        "BraTS-GLI-02093-104",
+        "BraTS-GLI-02093-105",
+        "BraTS-GLI-02093-106",
+        "BraTS-GLI-02093-107",
+        "BraTS-GLI-02093-108",
+        "BraTS-GLI-02093-109",
+        "BraTS-GLI-02111-100",
+        "BraTS-GLI-02111-101",
+        "BraTS-GLI-02111-102",
+        "BraTS-GLI-02111-103",
+        "BraTS-GLI-02111-104",
+        "BraTS-GLI-02111-105",
+        "BraTS-GLI-02111-106",
+        "BraTS-GLI-02111-107",
+        "BraTS-GLI-02129-100",
+        "BraTS-GLI-02129-101",
+        "BraTS-GLI-02129-102",
+        "BraTS-GLI-02129-103",
+        "BraTS-GLI-02129-104",
+        "BraTS-GLI-02129-105",
+        "BraTS-GLI-02129-106",
+        "BraTS-GLI-02132-101",
+        "BraTS-GLI-02132-102",
+        "BraTS-GLI-02132-103",
+        "BraTS-GLI-02132-104",
+        "BraTS-GLI-02164-101",
+        "BraTS-GLI-02164-102",
+        "BraTS-GLI-02164-103",
+        "BraTS-GLI-02164-104",
+        "BraTS-GLI-02193-101",
+        "BraTS-GLI-02193-102",
+        "BraTS-GLI-02193-103",
+        "BraTS-GLI-02193-104",
+        "BraTS-GLI-02193-105",
+        "BraTS-GLI-02196-100",
+        "BraTS-GLI-02196-101",
+        "BraTS-GLI-02196-102",
+        "BraTS-GLI-02196-103",
+        "BraTS-GLI-02196-104",
+        "BraTS-GLI-02196-105",
+        "BraTS-GLI-02196-106",
+        "BraTS-GLI-02198-101",
+        "BraTS-GLI-02198-102",
+        "BraTS-GLI-02198-103",
+        "BraTS-GLI-02198-104",
+        "BraTS-GLI-02204-101",
+        "BraTS-GLI-02204-102",
+        "BraTS-GLI-02204-103",
+        "BraTS-GLI-02204-104",
+        "BraTS-GLI-02205-101",
+        "BraTS-GLI-02205-102",
+        "BraTS-GLI-02205-103",
+        "BraTS-GLI-02205-104",
+        "BraTS-GLI-02205-105",
+        "BraTS-GLI-02206-101",
+        "BraTS-GLI-02206-102",
+        "BraTS-GLI-02206-103",
+        "BraTS-GLI-02206-104",
+        "BraTS-GLI-02209-101",
+        "BraTS-GLI-02209-102",
+        "BraTS-GLI-02209-103",
+        "BraTS-GLI-02209-104",
+        "BraTS-GLI-02216-101",
+        "BraTS-GLI-02216-102",
+        "BraTS-GLI-02216-103",
+        "BraTS-GLI-02216-104",
+        "BraTS-GLI-02218-101",
+        "BraTS-GLI-02218-102",
+        "BraTS-GLI-02218-103",
+        "BraTS-GLI-02218-104",
+        "BraTS-GLI-02245-101",
+        "BraTS-GLI-02245-102",
+        "BraTS-GLI-02245-103",
+        "BraTS-GLI-02245-104",
+        "BraTS-GLI-02248-101",
+        "BraTS-GLI-02248-102",
+        "BraTS-GLI-02248-103",
+        "BraTS-GLI-02248-104",
+        "BraTS-GLI-02514-101",
+        "BraTS-GLI-02514-102",
+        "BraTS-GLI-02514-103",
+        "BraTS-GLI-02514-104",
+        "BraTS-GLI-02514-105",
+        "BraTS-GLI-02520-101",
+        "BraTS-GLI-02520-102",
+        "BraTS-GLI-02520-103",
+        "BraTS-GLI-02520-104",
+        "BraTS-GLI-02524-101",
+        "BraTS-GLI-02524-102",
+        "BraTS-GLI-02524-103",
+        "BraTS-GLI-02524-104",
+        "BraTS-GLI-02524-105",
+        "BraTS-GLI-02632-101",
+        "BraTS-GLI-02632-102",
+        "BraTS-GLI-02632-103",
+        "BraTS-GLI-02632-104"
+      ],
+      "val_cases": [
+        "BraTS-GLI-02092-101",
+        "BraTS-GLI-02092-102",
+        "BraTS-GLI-02092-103",
+        "BraTS-GLI-02092-104",
+        "BraTS-GLI-02092-105",
+        "BraTS-GLI-02103-100",
+        "BraTS-GLI-02103-101",
+        "BraTS-GLI-02103-102",
+        "BraTS-GLI-02103-103",
+        "BraTS-GLI-02103-104",
+        "BraTS-GLI-02103-105",
+        "BraTS-GLI-02103-106",
+        "BraTS-GLI-02194-100",
+        "BraTS-GLI-02194-101",
+        "BraTS-GLI-02194-102",
+        "BraTS-GLI-02194-103",
+        "BraTS-GLI-02194-104",
+        "BraTS-GLI-02194-105",
+        "BraTS-GLI-02194-106",
+        "BraTS-GLI-02194-107",
+        "BraTS-GLI-02199-101",
+        "BraTS-GLI-02199-102",
+        "BraTS-GLI-02199-103",
+        "BraTS-GLI-02199-104",
+        "BraTS-GLI-02244-101",
+        "BraTS-GLI-02244-102",
+        "BraTS-GLI-02244-103",
+        "BraTS-GLI-02244-104",
+        "BraTS-GLI-02247-101",
+        "BraTS-GLI-02247-102",
+        "BraTS-GLI-02247-103",
+        "BraTS-GLI-02247-104",
+        "BraTS-GLI-02608-101",
+        "BraTS-GLI-02608-102",
+        "BraTS-GLI-02608-103",
+        "BraTS-GLI-02608-104",
+        "BraTS-GLI-02608-105",
+        "BraTS-GLI-02609-101",
+        "BraTS-GLI-02609-102",
+        "BraTS-GLI-02609-103",
+        "BraTS-GLI-02609-104"
+      ],
+      "test_cases": [
+        "BraTS-GLI-02072-101",
+        "BraTS-GLI-02072-102",
+        "BraTS-GLI-02072-103",
+        "BraTS-GLI-02072-104",
+        "BraTS-GLI-02072-105",
+        "BraTS-GLI-02082-100",
+        "BraTS-GLI-02082-101",
+        "BraTS-GLI-02082-102",
+        "BraTS-GLI-02082-103",
+        "BraTS-GLI-02082-104",
+        "BraTS-GLI-02082-105",
+        "BraTS-GLI-02082-106",
+        "BraTS-GLI-02085-101",
+        "BraTS-GLI-02085-102",
+        "BraTS-GLI-02085-103",
+        "BraTS-GLI-02085-104",
+        "BraTS-GLI-02085-105",
+        "BraTS-GLI-02105-100",
+        "BraTS-GLI-02105-101",
+        "BraTS-GLI-02105-102",
+        "BraTS-GLI-02105-103",
+        "BraTS-GLI-02105-104",
+        "BraTS-GLI-02105-105",
+        "BraTS-GLI-02105-106",
+        "BraTS-GLI-02105-107",
+        "BraTS-GLI-02143-101",
+        "BraTS-GLI-02143-102",
+        "BraTS-GLI-02143-103",
+        "BraTS-GLI-02143-104",
+        "BraTS-GLI-02152-101",
+        "BraTS-GLI-02152-102",
+        "BraTS-GLI-02152-103",
+        "BraTS-GLI-02152-104",
+        "BraTS-GLI-02217-101",
+        "BraTS-GLI-02217-102",
+        "BraTS-GLI-02217-103",
+        "BraTS-GLI-02217-104",
+        "BraTS-GLI-02242-101",
+        "BraTS-GLI-02242-102",
+        "BraTS-GLI-02242-103",
+        "BraTS-GLI-02242-104"
+      ],
+      "stats": {
+        "train": {
+          "n_patients": 23,
+          "n_scans": 118,
+          "label_presence": {
+            "NETC": {
+              "n": 47,
+              "pct": 39.83
+            },
+            "SNFH": {
+              "n": 118,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 93,
+              "pct": 78.81
+            },
+            "RC": {
+              "n": 100,
+              "pct": 84.75
+            },
+            "TC": {
+              "n": 93,
+              "pct": 78.81
+            },
+            "WT": {
+              "n": 118,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 71,
+            "ET": 25,
+            "RC": 18
+          }
+        },
+        "val": {
+          "n_patients": 8,
+          "n_scans": 41,
+          "label_presence": {
+            "NETC": {
+              "n": 17,
+              "pct": 41.46
+            },
+            "SNFH": {
+              "n": 41,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "RC": {
+              "n": 36,
+              "pct": 87.8
+            },
+            "TC": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "WT": {
+              "n": 41,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 24,
+            "ET": 9,
+            "RC": 5
+          }
+        },
+        "test": {
+          "n_patients": 8,
+          "n_scans": 41,
+          "label_presence": {
+            "NETC": {
+              "n": 17,
+              "pct": 41.46
+            },
+            "SNFH": {
+              "n": 41,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "RC": {
+              "n": 34,
+              "pct": 82.93
+            },
+            "TC": {
+              "n": 33,
+              "pct": 80.49
+            },
+            "WT": {
+              "n": 41,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 24,
+            "ET": 9,
+            "RC": 7
+          }
+        }
+      }
+    },
+    {
+      "fold": 1,
+      "outer_test_bucket": 1,
+      "inner_val_bucket": 2,
+      "train_buckets": [
+        0,
+        3,
+        4
+      ],
+      "train_patients": [
+        "BraTS-GLI-02062",
+        "BraTS-GLI-02072",
+        "BraTS-GLI-02082",
+        "BraTS-GLI-02085",
+        "BraTS-GLI-02093",
+        "BraTS-GLI-02105",
+        "BraTS-GLI-02129",
+        "BraTS-GLI-02143",
+        "BraTS-GLI-02152",
+        "BraTS-GLI-02164",
+        "BraTS-GLI-02196",
+        "BraTS-GLI-02204",
+        "BraTS-GLI-02205",
+        "BraTS-GLI-02206",
+        "BraTS-GLI-02216",
+        "BraTS-GLI-02217",
+        "BraTS-GLI-02218",
+        "BraTS-GLI-02242",
+        "BraTS-GLI-02248",
+        "BraTS-GLI-02514",
+        "BraTS-GLI-02520",
+        "BraTS-GLI-02524",
+        "BraTS-GLI-02632"
+      ],
+      "val_patients": [
+        "BraTS-GLI-02063",
+        "BraTS-GLI-02066",
+        "BraTS-GLI-02111",
+        "BraTS-GLI-02132",
+        "BraTS-GLI-02193",
+        "BraTS-GLI-02198",
+        "BraTS-GLI-02209",
+        "BraTS-GLI-02245"
+      ],
+      "test_patients": [
+        "BraTS-GLI-02092",
+        "BraTS-GLI-02103",
+        "BraTS-GLI-02194",
+        "BraTS-GLI-02199",
+        "BraTS-GLI-02244",
+        "BraTS-GLI-02247",
+        "BraTS-GLI-02608",
+        "BraTS-GLI-02609"
+      ],
+      "train_cases": [
+        "BraTS-GLI-02062-100",
+        "BraTS-GLI-02062-101",
+        "BraTS-GLI-02062-102",
+        "BraTS-GLI-02062-103",
+        "BraTS-GLI-02062-104",
+        "BraTS-GLI-02062-105",
+        "BraTS-GLI-02072-101",
+        "BraTS-GLI-02072-102",
+        "BraTS-GLI-02072-103",
+        "BraTS-GLI-02072-104",
+        "BraTS-GLI-02072-105",
+        "BraTS-GLI-02082-100",
+        "BraTS-GLI-02082-101",
+        "BraTS-GLI-02082-102",
+        "BraTS-GLI-02082-103",
+        "BraTS-GLI-02082-104",
+        "BraTS-GLI-02082-105",
+        "BraTS-GLI-02082-106",
+        "BraTS-GLI-02085-101",
+        "BraTS-GLI-02085-102",
+        "BraTS-GLI-02085-103",
+        "BraTS-GLI-02085-104",
+        "BraTS-GLI-02085-105",
+        "BraTS-GLI-02093-100",
+        "BraTS-GLI-02093-101",
+        "BraTS-GLI-02093-102",
+        "BraTS-GLI-02093-103",
+        "BraTS-GLI-02093-104",
+        "BraTS-GLI-02093-105",
+        "BraTS-GLI-02093-106",
+        "BraTS-GLI-02093-107",
+        "BraTS-GLI-02093-108",
+        "BraTS-GLI-02093-109",
+        "BraTS-GLI-02105-100",
+        "BraTS-GLI-02105-101",
+        "BraTS-GLI-02105-102",
+        "BraTS-GLI-02105-103",
+        "BraTS-GLI-02105-104",
+        "BraTS-GLI-02105-105",
+        "BraTS-GLI-02105-106",
+        "BraTS-GLI-02105-107",
+        "BraTS-GLI-02129-100",
+        "BraTS-GLI-02129-101",
+        "BraTS-GLI-02129-102",
+        "BraTS-GLI-02129-103",
+        "BraTS-GLI-02129-104",
+        "BraTS-GLI-02129-105",
+        "BraTS-GLI-02129-106",
+        "BraTS-GLI-02143-101",
+        "BraTS-GLI-02143-102",
+        "BraTS-GLI-02143-103",
+        "BraTS-GLI-02143-104",
+        "BraTS-GLI-02152-101",
+        "BraTS-GLI-02152-102",
+        "BraTS-GLI-02152-103",
+        "BraTS-GLI-02152-104",
+        "BraTS-GLI-02164-101",
+        "BraTS-GLI-02164-102",
+        "BraTS-GLI-02164-103",
+        "BraTS-GLI-02164-104",
+        "BraTS-GLI-02196-100",
+        "BraTS-GLI-02196-101",
+        "BraTS-GLI-02196-102",
+        "BraTS-GLI-02196-103",
+        "BraTS-GLI-02196-104",
+        "BraTS-GLI-02196-105",
+        "BraTS-GLI-02196-106",
+        "BraTS-GLI-02204-101",
+        "BraTS-GLI-02204-102",
+        "BraTS-GLI-02204-103",
+        "BraTS-GLI-02204-104",
+        "BraTS-GLI-02205-101",
+        "BraTS-GLI-02205-102",
+        "BraTS-GLI-02205-103",
+        "BraTS-GLI-02205-104",
+        "BraTS-GLI-02205-105",
+        "BraTS-GLI-02206-101",
+        "BraTS-GLI-02206-102",
+        "BraTS-GLI-02206-103",
+        "BraTS-GLI-02206-104",
+        "BraTS-GLI-02216-101",
+        "BraTS-GLI-02216-102",
+        "BraTS-GLI-02216-103",
+        "BraTS-GLI-02216-104",
+        "BraTS-GLI-02217-101",
+        "BraTS-GLI-02217-102",
+        "BraTS-GLI-02217-103",
+        "BraTS-GLI-02217-104",
+        "BraTS-GLI-02218-101",
+        "BraTS-GLI-02218-102",
+        "BraTS-GLI-02218-103",
+        "BraTS-GLI-02218-104",
+        "BraTS-GLI-02242-101",
+        "BraTS-GLI-02242-102",
+        "BraTS-GLI-02242-103",
+        "BraTS-GLI-02242-104",
+        "BraTS-GLI-02248-101",
+        "BraTS-GLI-02248-102",
+        "BraTS-GLI-02248-103",
+        "BraTS-GLI-02248-104",
+        "BraTS-GLI-02514-101",
+        "BraTS-GLI-02514-102",
+        "BraTS-GLI-02514-103",
+        "BraTS-GLI-02514-104",
+        "BraTS-GLI-02514-105",
+        "BraTS-GLI-02520-101",
+        "BraTS-GLI-02520-102",
+        "BraTS-GLI-02520-103",
+        "BraTS-GLI-02520-104",
+        "BraTS-GLI-02524-101",
+        "BraTS-GLI-02524-102",
+        "BraTS-GLI-02524-103",
+        "BraTS-GLI-02524-104",
+        "BraTS-GLI-02524-105",
+        "BraTS-GLI-02632-101",
+        "BraTS-GLI-02632-102",
+        "BraTS-GLI-02632-103",
+        "BraTS-GLI-02632-104"
+      ],
+      "val_cases": [
+        "BraTS-GLI-02063-100",
+        "BraTS-GLI-02063-101",
+        "BraTS-GLI-02063-102",
+        "BraTS-GLI-02063-103",
+        "BraTS-GLI-02063-104",
+        "BraTS-GLI-02063-105",
+        "BraTS-GLI-02063-106",
+        "BraTS-GLI-02066-101",
+        "BraTS-GLI-02066-102",
+        "BraTS-GLI-02066-103",
+        "BraTS-GLI-02066-104",
+        "BraTS-GLI-02066-105",
+        "BraTS-GLI-02111-100",
+        "BraTS-GLI-02111-101",
+        "BraTS-GLI-02111-102",
+        "BraTS-GLI-02111-103",
+        "BraTS-GLI-02111-104",
+        "BraTS-GLI-02111-105",
+        "BraTS-GLI-02111-106",
+        "BraTS-GLI-02111-107",
+        "BraTS-GLI-02132-101",
+        "BraTS-GLI-02132-102",
+        "BraTS-GLI-02132-103",
+        "BraTS-GLI-02132-104",
+        "BraTS-GLI-02193-101",
+        "BraTS-GLI-02193-102",
+        "BraTS-GLI-02193-103",
+        "BraTS-GLI-02193-104",
+        "BraTS-GLI-02193-105",
+        "BraTS-GLI-02198-101",
+        "BraTS-GLI-02198-102",
+        "BraTS-GLI-02198-103",
+        "BraTS-GLI-02198-104",
+        "BraTS-GLI-02209-101",
+        "BraTS-GLI-02209-102",
+        "BraTS-GLI-02209-103",
+        "BraTS-GLI-02209-104",
+        "BraTS-GLI-02245-101",
+        "BraTS-GLI-02245-102",
+        "BraTS-GLI-02245-103",
+        "BraTS-GLI-02245-104"
+      ],
+      "test_cases": [
+        "BraTS-GLI-02092-101",
+        "BraTS-GLI-02092-102",
+        "BraTS-GLI-02092-103",
+        "BraTS-GLI-02092-104",
+        "BraTS-GLI-02092-105",
+        "BraTS-GLI-02103-100",
+        "BraTS-GLI-02103-101",
+        "BraTS-GLI-02103-102",
+        "BraTS-GLI-02103-103",
+        "BraTS-GLI-02103-104",
+        "BraTS-GLI-02103-105",
+        "BraTS-GLI-02103-106",
+        "BraTS-GLI-02194-100",
+        "BraTS-GLI-02194-101",
+        "BraTS-GLI-02194-102",
+        "BraTS-GLI-02194-103",
+        "BraTS-GLI-02194-104",
+        "BraTS-GLI-02194-105",
+        "BraTS-GLI-02194-106",
+        "BraTS-GLI-02194-107",
+        "BraTS-GLI-02199-101",
+        "BraTS-GLI-02199-102",
+        "BraTS-GLI-02199-103",
+        "BraTS-GLI-02199-104",
+        "BraTS-GLI-02244-101",
+        "BraTS-GLI-02244-102",
+        "BraTS-GLI-02244-103",
+        "BraTS-GLI-02244-104",
+        "BraTS-GLI-02247-101",
+        "BraTS-GLI-02247-102",
+        "BraTS-GLI-02247-103",
+        "BraTS-GLI-02247-104",
+        "BraTS-GLI-02608-101",
+        "BraTS-GLI-02608-102",
+        "BraTS-GLI-02608-103",
+        "BraTS-GLI-02608-104",
+        "BraTS-GLI-02608-105",
+        "BraTS-GLI-02609-101",
+        "BraTS-GLI-02609-102",
+        "BraTS-GLI-02609-103",
+        "BraTS-GLI-02609-104"
+      ],
+      "stats": {
+        "train": {
+          "n_patients": 23,
+          "n_scans": 118,
+          "label_presence": {
+            "NETC": {
+              "n": 48,
+              "pct": 40.68
+            },
+            "SNFH": {
+              "n": 118,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 93,
+              "pct": 78.81
+            },
+            "RC": {
+              "n": 101,
+              "pct": 85.59
+            },
+            "TC": {
+              "n": 94,
+              "pct": 79.66
+            },
+            "WT": {
+              "n": 118,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 70,
+            "ET": 25,
+            "RC": 17
+          }
+        },
+        "val": {
+          "n_patients": 8,
+          "n_scans": 41,
+          "label_presence": {
+            "NETC": {
+              "n": 16,
+              "pct": 39.02
+            },
+            "SNFH": {
+              "n": 41,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "RC": {
+              "n": 33,
+              "pct": 80.49
+            },
+            "TC": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "WT": {
+              "n": 41,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 25,
+            "ET": 9,
+            "RC": 8
+          }
+        },
+        "test": {
+          "n_patients": 8,
+          "n_scans": 41,
+          "label_presence": {
+            "NETC": {
+              "n": 17,
+              "pct": 41.46
+            },
+            "SNFH": {
+              "n": 41,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "RC": {
+              "n": 36,
+              "pct": 87.8
+            },
+            "TC": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "WT": {
+              "n": 41,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 24,
+            "ET": 9,
+            "RC": 5
+          }
+        }
+      }
+    },
+    {
+      "fold": 2,
+      "outer_test_bucket": 2,
+      "inner_val_bucket": 3,
+      "train_buckets": [
+        0,
+        1,
+        4
+      ],
+      "train_patients": [
+        "BraTS-GLI-02062",
+        "BraTS-GLI-02072",
+        "BraTS-GLI-02082",
+        "BraTS-GLI-02085",
+        "BraTS-GLI-02092",
+        "BraTS-GLI-02103",
+        "BraTS-GLI-02105",
+        "BraTS-GLI-02143",
+        "BraTS-GLI-02152",
+        "BraTS-GLI-02194",
+        "BraTS-GLI-02196",
+        "BraTS-GLI-02199",
+        "BraTS-GLI-02204",
+        "BraTS-GLI-02217",
+        "BraTS-GLI-02242",
+        "BraTS-GLI-02244",
+        "BraTS-GLI-02247",
+        "BraTS-GLI-02248",
+        "BraTS-GLI-02514",
+        "BraTS-GLI-02524",
+        "BraTS-GLI-02608",
+        "BraTS-GLI-02609",
+        "BraTS-GLI-02632"
+      ],
+      "val_patients": [
+        "BraTS-GLI-02093",
+        "BraTS-GLI-02129",
+        "BraTS-GLI-02164",
+        "BraTS-GLI-02205",
+        "BraTS-GLI-02206",
+        "BraTS-GLI-02216",
+        "BraTS-GLI-02218",
+        "BraTS-GLI-02520"
+      ],
+      "test_patients": [
+        "BraTS-GLI-02063",
+        "BraTS-GLI-02066",
+        "BraTS-GLI-02111",
+        "BraTS-GLI-02132",
+        "BraTS-GLI-02193",
+        "BraTS-GLI-02198",
+        "BraTS-GLI-02209",
+        "BraTS-GLI-02245"
+      ],
+      "train_cases": [
+        "BraTS-GLI-02062-100",
+        "BraTS-GLI-02062-101",
+        "BraTS-GLI-02062-102",
+        "BraTS-GLI-02062-103",
+        "BraTS-GLI-02062-104",
+        "BraTS-GLI-02062-105",
+        "BraTS-GLI-02072-101",
+        "BraTS-GLI-02072-102",
+        "BraTS-GLI-02072-103",
+        "BraTS-GLI-02072-104",
+        "BraTS-GLI-02072-105",
+        "BraTS-GLI-02082-100",
+        "BraTS-GLI-02082-101",
+        "BraTS-GLI-02082-102",
+        "BraTS-GLI-02082-103",
+        "BraTS-GLI-02082-104",
+        "BraTS-GLI-02082-105",
+        "BraTS-GLI-02082-106",
+        "BraTS-GLI-02085-101",
+        "BraTS-GLI-02085-102",
+        "BraTS-GLI-02085-103",
+        "BraTS-GLI-02085-104",
+        "BraTS-GLI-02085-105",
+        "BraTS-GLI-02092-101",
+        "BraTS-GLI-02092-102",
+        "BraTS-GLI-02092-103",
+        "BraTS-GLI-02092-104",
+        "BraTS-GLI-02092-105",
+        "BraTS-GLI-02103-100",
+        "BraTS-GLI-02103-101",
+        "BraTS-GLI-02103-102",
+        "BraTS-GLI-02103-103",
+        "BraTS-GLI-02103-104",
+        "BraTS-GLI-02103-105",
+        "BraTS-GLI-02103-106",
+        "BraTS-GLI-02105-100",
+        "BraTS-GLI-02105-101",
+        "BraTS-GLI-02105-102",
+        "BraTS-GLI-02105-103",
+        "BraTS-GLI-02105-104",
+        "BraTS-GLI-02105-105",
+        "BraTS-GLI-02105-106",
+        "BraTS-GLI-02105-107",
+        "BraTS-GLI-02143-101",
+        "BraTS-GLI-02143-102",
+        "BraTS-GLI-02143-103",
+        "BraTS-GLI-02143-104",
+        "BraTS-GLI-02152-101",
+        "BraTS-GLI-02152-102",
+        "BraTS-GLI-02152-103",
+        "BraTS-GLI-02152-104",
+        "BraTS-GLI-02194-100",
+        "BraTS-GLI-02194-101",
+        "BraTS-GLI-02194-102",
+        "BraTS-GLI-02194-103",
+        "BraTS-GLI-02194-104",
+        "BraTS-GLI-02194-105",
+        "BraTS-GLI-02194-106",
+        "BraTS-GLI-02194-107",
+        "BraTS-GLI-02196-100",
+        "BraTS-GLI-02196-101",
+        "BraTS-GLI-02196-102",
+        "BraTS-GLI-02196-103",
+        "BraTS-GLI-02196-104",
+        "BraTS-GLI-02196-105",
+        "BraTS-GLI-02196-106",
+        "BraTS-GLI-02199-101",
+        "BraTS-GLI-02199-102",
+        "BraTS-GLI-02199-103",
+        "BraTS-GLI-02199-104",
+        "BraTS-GLI-02204-101",
+        "BraTS-GLI-02204-102",
+        "BraTS-GLI-02204-103",
+        "BraTS-GLI-02204-104",
+        "BraTS-GLI-02217-101",
+        "BraTS-GLI-02217-102",
+        "BraTS-GLI-02217-103",
+        "BraTS-GLI-02217-104",
+        "BraTS-GLI-02242-101",
+        "BraTS-GLI-02242-102",
+        "BraTS-GLI-02242-103",
+        "BraTS-GLI-02242-104",
+        "BraTS-GLI-02244-101",
+        "BraTS-GLI-02244-102",
+        "BraTS-GLI-02244-103",
+        "BraTS-GLI-02244-104",
+        "BraTS-GLI-02247-101",
+        "BraTS-GLI-02247-102",
+        "BraTS-GLI-02247-103",
+        "BraTS-GLI-02247-104",
+        "BraTS-GLI-02248-101",
+        "BraTS-GLI-02248-102",
+        "BraTS-GLI-02248-103",
+        "BraTS-GLI-02248-104",
+        "BraTS-GLI-02514-101",
+        "BraTS-GLI-02514-102",
+        "BraTS-GLI-02514-103",
+        "BraTS-GLI-02514-104",
+        "BraTS-GLI-02514-105",
+        "BraTS-GLI-02524-101",
+        "BraTS-GLI-02524-102",
+        "BraTS-GLI-02524-103",
+        "BraTS-GLI-02524-104",
+        "BraTS-GLI-02524-105",
+        "BraTS-GLI-02608-101",
+        "BraTS-GLI-02608-102",
+        "BraTS-GLI-02608-103",
+        "BraTS-GLI-02608-104",
+        "BraTS-GLI-02608-105",
+        "BraTS-GLI-02609-101",
+        "BraTS-GLI-02609-102",
+        "BraTS-GLI-02609-103",
+        "BraTS-GLI-02609-104",
+        "BraTS-GLI-02632-101",
+        "BraTS-GLI-02632-102",
+        "BraTS-GLI-02632-103",
+        "BraTS-GLI-02632-104"
+      ],
+      "val_cases": [
+        "BraTS-GLI-02093-100",
+        "BraTS-GLI-02093-101",
+        "BraTS-GLI-02093-102",
+        "BraTS-GLI-02093-103",
+        "BraTS-GLI-02093-104",
+        "BraTS-GLI-02093-105",
+        "BraTS-GLI-02093-106",
+        "BraTS-GLI-02093-107",
+        "BraTS-GLI-02093-108",
+        "BraTS-GLI-02093-109",
+        "BraTS-GLI-02129-100",
+        "BraTS-GLI-02129-101",
+        "BraTS-GLI-02129-102",
+        "BraTS-GLI-02129-103",
+        "BraTS-GLI-02129-104",
+        "BraTS-GLI-02129-105",
+        "BraTS-GLI-02129-106",
+        "BraTS-GLI-02164-101",
+        "BraTS-GLI-02164-102",
+        "BraTS-GLI-02164-103",
+        "BraTS-GLI-02164-104",
+        "BraTS-GLI-02205-101",
+        "BraTS-GLI-02205-102",
+        "BraTS-GLI-02205-103",
+        "BraTS-GLI-02205-104",
+        "BraTS-GLI-02205-105",
+        "BraTS-GLI-02206-101",
+        "BraTS-GLI-02206-102",
+        "BraTS-GLI-02206-103",
+        "BraTS-GLI-02206-104",
+        "BraTS-GLI-02216-101",
+        "BraTS-GLI-02216-102",
+        "BraTS-GLI-02216-103",
+        "BraTS-GLI-02216-104",
+        "BraTS-GLI-02218-101",
+        "BraTS-GLI-02218-102",
+        "BraTS-GLI-02218-103",
+        "BraTS-GLI-02218-104",
+        "BraTS-GLI-02520-101",
+        "BraTS-GLI-02520-102",
+        "BraTS-GLI-02520-103",
+        "BraTS-GLI-02520-104"
+      ],
+      "test_cases": [
+        "BraTS-GLI-02063-100",
+        "BraTS-GLI-02063-101",
+        "BraTS-GLI-02063-102",
+        "BraTS-GLI-02063-103",
+        "BraTS-GLI-02063-104",
+        "BraTS-GLI-02063-105",
+        "BraTS-GLI-02063-106",
+        "BraTS-GLI-02066-101",
+        "BraTS-GLI-02066-102",
+        "BraTS-GLI-02066-103",
+        "BraTS-GLI-02066-104",
+        "BraTS-GLI-02066-105",
+        "BraTS-GLI-02111-100",
+        "BraTS-GLI-02111-101",
+        "BraTS-GLI-02111-102",
+        "BraTS-GLI-02111-103",
+        "BraTS-GLI-02111-104",
+        "BraTS-GLI-02111-105",
+        "BraTS-GLI-02111-106",
+        "BraTS-GLI-02111-107",
+        "BraTS-GLI-02132-101",
+        "BraTS-GLI-02132-102",
+        "BraTS-GLI-02132-103",
+        "BraTS-GLI-02132-104",
+        "BraTS-GLI-02193-101",
+        "BraTS-GLI-02193-102",
+        "BraTS-GLI-02193-103",
+        "BraTS-GLI-02193-104",
+        "BraTS-GLI-02193-105",
+        "BraTS-GLI-02198-101",
+        "BraTS-GLI-02198-102",
+        "BraTS-GLI-02198-103",
+        "BraTS-GLI-02198-104",
+        "BraTS-GLI-02209-101",
+        "BraTS-GLI-02209-102",
+        "BraTS-GLI-02209-103",
+        "BraTS-GLI-02209-104",
+        "BraTS-GLI-02245-101",
+        "BraTS-GLI-02245-102",
+        "BraTS-GLI-02245-103",
+        "BraTS-GLI-02245-104"
+      ],
+      "stats": {
+        "train": {
+          "n_patients": 23,
+          "n_scans": 117,
+          "label_presence": {
+            "NETC": {
+              "n": 49,
+              "pct": 41.88
+            },
+            "SNFH": {
+              "n": 117,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 92,
+              "pct": 78.63
+            },
+            "RC": {
+              "n": 101,
+              "pct": 86.32
+            },
+            "TC": {
+              "n": 93,
+              "pct": 79.49
+            },
+            "WT": {
+              "n": 117,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 68,
+            "ET": 25,
+            "RC": 16
+          }
+        },
+        "val": {
+          "n_patients": 8,
+          "n_scans": 42,
+          "label_presence": {
+            "NETC": {
+              "n": 16,
+              "pct": 38.1
+            },
+            "SNFH": {
+              "n": 42,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 33,
+              "pct": 78.57
+            },
+            "RC": {
+              "n": 36,
+              "pct": 85.71
+            },
+            "TC": {
+              "n": 33,
+              "pct": 78.57
+            },
+            "WT": {
+              "n": 42,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 26,
+            "ET": 9,
+            "RC": 6
+          }
+        },
+        "test": {
+          "n_patients": 8,
+          "n_scans": 41,
+          "label_presence": {
+            "NETC": {
+              "n": 16,
+              "pct": 39.02
+            },
+            "SNFH": {
+              "n": 41,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "RC": {
+              "n": 33,
+              "pct": 80.49
+            },
+            "TC": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "WT": {
+              "n": 41,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 25,
+            "ET": 9,
+            "RC": 8
+          }
+        }
+      }
+    },
+    {
+      "fold": 3,
+      "outer_test_bucket": 3,
+      "inner_val_bucket": 4,
+      "train_buckets": [
+        0,
+        1,
+        2
+      ],
+      "train_patients": [
+        "BraTS-GLI-02063",
+        "BraTS-GLI-02066",
+        "BraTS-GLI-02072",
+        "BraTS-GLI-02082",
+        "BraTS-GLI-02085",
+        "BraTS-GLI-02092",
+        "BraTS-GLI-02103",
+        "BraTS-GLI-02105",
+        "BraTS-GLI-02111",
+        "BraTS-GLI-02132",
+        "BraTS-GLI-02143",
+        "BraTS-GLI-02152",
+        "BraTS-GLI-02193",
+        "BraTS-GLI-02194",
+        "BraTS-GLI-02198",
+        "BraTS-GLI-02199",
+        "BraTS-GLI-02209",
+        "BraTS-GLI-02217",
+        "BraTS-GLI-02242",
+        "BraTS-GLI-02244",
+        "BraTS-GLI-02245",
+        "BraTS-GLI-02247",
+        "BraTS-GLI-02608",
+        "BraTS-GLI-02609"
+      ],
+      "val_patients": [
+        "BraTS-GLI-02062",
+        "BraTS-GLI-02196",
+        "BraTS-GLI-02204",
+        "BraTS-GLI-02248",
+        "BraTS-GLI-02514",
+        "BraTS-GLI-02524",
+        "BraTS-GLI-02632"
+      ],
+      "test_patients": [
+        "BraTS-GLI-02093",
+        "BraTS-GLI-02129",
+        "BraTS-GLI-02164",
+        "BraTS-GLI-02205",
+        "BraTS-GLI-02206",
+        "BraTS-GLI-02216",
+        "BraTS-GLI-02218",
+        "BraTS-GLI-02520"
+      ],
+      "train_cases": [
+        "BraTS-GLI-02063-100",
+        "BraTS-GLI-02063-101",
+        "BraTS-GLI-02063-102",
+        "BraTS-GLI-02063-103",
+        "BraTS-GLI-02063-104",
+        "BraTS-GLI-02063-105",
+        "BraTS-GLI-02063-106",
+        "BraTS-GLI-02066-101",
+        "BraTS-GLI-02066-102",
+        "BraTS-GLI-02066-103",
+        "BraTS-GLI-02066-104",
+        "BraTS-GLI-02066-105",
+        "BraTS-GLI-02072-101",
+        "BraTS-GLI-02072-102",
+        "BraTS-GLI-02072-103",
+        "BraTS-GLI-02072-104",
+        "BraTS-GLI-02072-105",
+        "BraTS-GLI-02082-100",
+        "BraTS-GLI-02082-101",
+        "BraTS-GLI-02082-102",
+        "BraTS-GLI-02082-103",
+        "BraTS-GLI-02082-104",
+        "BraTS-GLI-02082-105",
+        "BraTS-GLI-02082-106",
+        "BraTS-GLI-02085-101",
+        "BraTS-GLI-02085-102",
+        "BraTS-GLI-02085-103",
+        "BraTS-GLI-02085-104",
+        "BraTS-GLI-02085-105",
+        "BraTS-GLI-02092-101",
+        "BraTS-GLI-02092-102",
+        "BraTS-GLI-02092-103",
+        "BraTS-GLI-02092-104",
+        "BraTS-GLI-02092-105",
+        "BraTS-GLI-02103-100",
+        "BraTS-GLI-02103-101",
+        "BraTS-GLI-02103-102",
+        "BraTS-GLI-02103-103",
+        "BraTS-GLI-02103-104",
+        "BraTS-GLI-02103-105",
+        "BraTS-GLI-02103-106",
+        "BraTS-GLI-02105-100",
+        "BraTS-GLI-02105-101",
+        "BraTS-GLI-02105-102",
+        "BraTS-GLI-02105-103",
+        "BraTS-GLI-02105-104",
+        "BraTS-GLI-02105-105",
+        "BraTS-GLI-02105-106",
+        "BraTS-GLI-02105-107",
+        "BraTS-GLI-02111-100",
+        "BraTS-GLI-02111-101",
+        "BraTS-GLI-02111-102",
+        "BraTS-GLI-02111-103",
+        "BraTS-GLI-02111-104",
+        "BraTS-GLI-02111-105",
+        "BraTS-GLI-02111-106",
+        "BraTS-GLI-02111-107",
+        "BraTS-GLI-02132-101",
+        "BraTS-GLI-02132-102",
+        "BraTS-GLI-02132-103",
+        "BraTS-GLI-02132-104",
+        "BraTS-GLI-02143-101",
+        "BraTS-GLI-02143-102",
+        "BraTS-GLI-02143-103",
+        "BraTS-GLI-02143-104",
+        "BraTS-GLI-02152-101",
+        "BraTS-GLI-02152-102",
+        "BraTS-GLI-02152-103",
+        "BraTS-GLI-02152-104",
+        "BraTS-GLI-02193-101",
+        "BraTS-GLI-02193-102",
+        "BraTS-GLI-02193-103",
+        "BraTS-GLI-02193-104",
+        "BraTS-GLI-02193-105",
+        "BraTS-GLI-02194-100",
+        "BraTS-GLI-02194-101",
+        "BraTS-GLI-02194-102",
+        "BraTS-GLI-02194-103",
+        "BraTS-GLI-02194-104",
+        "BraTS-GLI-02194-105",
+        "BraTS-GLI-02194-106",
+        "BraTS-GLI-02194-107",
+        "BraTS-GLI-02198-101",
+        "BraTS-GLI-02198-102",
+        "BraTS-GLI-02198-103",
+        "BraTS-GLI-02198-104",
+        "BraTS-GLI-02199-101",
+        "BraTS-GLI-02199-102",
+        "BraTS-GLI-02199-103",
+        "BraTS-GLI-02199-104",
+        "BraTS-GLI-02209-101",
+        "BraTS-GLI-02209-102",
+        "BraTS-GLI-02209-103",
+        "BraTS-GLI-02209-104",
+        "BraTS-GLI-02217-101",
+        "BraTS-GLI-02217-102",
+        "BraTS-GLI-02217-103",
+        "BraTS-GLI-02217-104",
+        "BraTS-GLI-02242-101",
+        "BraTS-GLI-02242-102",
+        "BraTS-GLI-02242-103",
+        "BraTS-GLI-02242-104",
+        "BraTS-GLI-02244-101",
+        "BraTS-GLI-02244-102",
+        "BraTS-GLI-02244-103",
+        "BraTS-GLI-02244-104",
+        "BraTS-GLI-02245-101",
+        "BraTS-GLI-02245-102",
+        "BraTS-GLI-02245-103",
+        "BraTS-GLI-02245-104",
+        "BraTS-GLI-02247-101",
+        "BraTS-GLI-02247-102",
+        "BraTS-GLI-02247-103",
+        "BraTS-GLI-02247-104",
+        "BraTS-GLI-02608-101",
+        "BraTS-GLI-02608-102",
+        "BraTS-GLI-02608-103",
+        "BraTS-GLI-02608-104",
+        "BraTS-GLI-02608-105",
+        "BraTS-GLI-02609-101",
+        "BraTS-GLI-02609-102",
+        "BraTS-GLI-02609-103",
+        "BraTS-GLI-02609-104"
+      ],
+      "val_cases": [
+        "BraTS-GLI-02062-100",
+        "BraTS-GLI-02062-101",
+        "BraTS-GLI-02062-102",
+        "BraTS-GLI-02062-103",
+        "BraTS-GLI-02062-104",
+        "BraTS-GLI-02062-105",
+        "BraTS-GLI-02196-100",
+        "BraTS-GLI-02196-101",
+        "BraTS-GLI-02196-102",
+        "BraTS-GLI-02196-103",
+        "BraTS-GLI-02196-104",
+        "BraTS-GLI-02196-105",
+        "BraTS-GLI-02196-106",
+        "BraTS-GLI-02204-101",
+        "BraTS-GLI-02204-102",
+        "BraTS-GLI-02204-103",
+        "BraTS-GLI-02204-104",
+        "BraTS-GLI-02248-101",
+        "BraTS-GLI-02248-102",
+        "BraTS-GLI-02248-103",
+        "BraTS-GLI-02248-104",
+        "BraTS-GLI-02514-101",
+        "BraTS-GLI-02514-102",
+        "BraTS-GLI-02514-103",
+        "BraTS-GLI-02514-104",
+        "BraTS-GLI-02514-105",
+        "BraTS-GLI-02524-101",
+        "BraTS-GLI-02524-102",
+        "BraTS-GLI-02524-103",
+        "BraTS-GLI-02524-104",
+        "BraTS-GLI-02524-105",
+        "BraTS-GLI-02632-101",
+        "BraTS-GLI-02632-102",
+        "BraTS-GLI-02632-103",
+        "BraTS-GLI-02632-104"
+      ],
+      "test_cases": [
+        "BraTS-GLI-02093-100",
+        "BraTS-GLI-02093-101",
+        "BraTS-GLI-02093-102",
+        "BraTS-GLI-02093-103",
+        "BraTS-GLI-02093-104",
+        "BraTS-GLI-02093-105",
+        "BraTS-GLI-02093-106",
+        "BraTS-GLI-02093-107",
+        "BraTS-GLI-02093-108",
+        "BraTS-GLI-02093-109",
+        "BraTS-GLI-02129-100",
+        "BraTS-GLI-02129-101",
+        "BraTS-GLI-02129-102",
+        "BraTS-GLI-02129-103",
+        "BraTS-GLI-02129-104",
+        "BraTS-GLI-02129-105",
+        "BraTS-GLI-02129-106",
+        "BraTS-GLI-02164-101",
+        "BraTS-GLI-02164-102",
+        "BraTS-GLI-02164-103",
+        "BraTS-GLI-02164-104",
+        "BraTS-GLI-02205-101",
+        "BraTS-GLI-02205-102",
+        "BraTS-GLI-02205-103",
+        "BraTS-GLI-02205-104",
+        "BraTS-GLI-02205-105",
+        "BraTS-GLI-02206-101",
+        "BraTS-GLI-02206-102",
+        "BraTS-GLI-02206-103",
+        "BraTS-GLI-02206-104",
+        "BraTS-GLI-02216-101",
+        "BraTS-GLI-02216-102",
+        "BraTS-GLI-02216-103",
+        "BraTS-GLI-02216-104",
+        "BraTS-GLI-02218-101",
+        "BraTS-GLI-02218-102",
+        "BraTS-GLI-02218-103",
+        "BraTS-GLI-02218-104",
+        "BraTS-GLI-02520-101",
+        "BraTS-GLI-02520-102",
+        "BraTS-GLI-02520-103",
+        "BraTS-GLI-02520-104"
+      ],
+      "stats": {
+        "train": {
+          "n_patients": 24,
+          "n_scans": 123,
+          "label_presence": {
+            "NETC": {
+              "n": 50,
+              "pct": 40.65
+            },
+            "SNFH": {
+              "n": 123,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 96,
+              "pct": 78.05
+            },
+            "RC": {
+              "n": 103,
+              "pct": 83.74
+            },
+            "TC": {
+              "n": 97,
+              "pct": 78.86
+            },
+            "WT": {
+              "n": 123,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 73,
+            "ET": 27,
+            "RC": 20
+          }
+        },
+        "val": {
+          "n_patients": 7,
+          "n_scans": 35,
+          "label_presence": {
+            "NETC": {
+              "n": 15,
+              "pct": 42.86
+            },
+            "SNFH": {
+              "n": 35,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 28,
+              "pct": 80.0
+            },
+            "RC": {
+              "n": 31,
+              "pct": 88.57
+            },
+            "TC": {
+              "n": 28,
+              "pct": 80.0
+            },
+            "WT": {
+              "n": 35,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 20,
+            "ET": 7,
+            "RC": 4
+          }
+        },
+        "test": {
+          "n_patients": 8,
+          "n_scans": 42,
+          "label_presence": {
+            "NETC": {
+              "n": 16,
+              "pct": 38.1
+            },
+            "SNFH": {
+              "n": 42,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 33,
+              "pct": 78.57
+            },
+            "RC": {
+              "n": 36,
+              "pct": 85.71
+            },
+            "TC": {
+              "n": 33,
+              "pct": 78.57
+            },
+            "WT": {
+              "n": 42,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 26,
+            "ET": 9,
+            "RC": 6
+          }
+        }
+      }
+    },
+    {
+      "fold": 4,
+      "outer_test_bucket": 4,
+      "inner_val_bucket": 0,
+      "train_buckets": [
+        1,
+        2,
+        3
+      ],
+      "train_patients": [
+        "BraTS-GLI-02063",
+        "BraTS-GLI-02066",
+        "BraTS-GLI-02092",
+        "BraTS-GLI-02093",
+        "BraTS-GLI-02103",
+        "BraTS-GLI-02111",
+        "BraTS-GLI-02129",
+        "BraTS-GLI-02132",
+        "BraTS-GLI-02164",
+        "BraTS-GLI-02193",
+        "BraTS-GLI-02194",
+        "BraTS-GLI-02198",
+        "BraTS-GLI-02199",
+        "BraTS-GLI-02205",
+        "BraTS-GLI-02206",
+        "BraTS-GLI-02209",
+        "BraTS-GLI-02216",
+        "BraTS-GLI-02218",
+        "BraTS-GLI-02244",
+        "BraTS-GLI-02245",
+        "BraTS-GLI-02247",
+        "BraTS-GLI-02520",
+        "BraTS-GLI-02608",
+        "BraTS-GLI-02609"
+      ],
+      "val_patients": [
+        "BraTS-GLI-02072",
+        "BraTS-GLI-02082",
+        "BraTS-GLI-02085",
+        "BraTS-GLI-02105",
+        "BraTS-GLI-02143",
+        "BraTS-GLI-02152",
+        "BraTS-GLI-02217",
+        "BraTS-GLI-02242"
+      ],
+      "test_patients": [
+        "BraTS-GLI-02062",
+        "BraTS-GLI-02196",
+        "BraTS-GLI-02204",
+        "BraTS-GLI-02248",
+        "BraTS-GLI-02514",
+        "BraTS-GLI-02524",
+        "BraTS-GLI-02632"
+      ],
+      "train_cases": [
+        "BraTS-GLI-02063-100",
+        "BraTS-GLI-02063-101",
+        "BraTS-GLI-02063-102",
+        "BraTS-GLI-02063-103",
+        "BraTS-GLI-02063-104",
+        "BraTS-GLI-02063-105",
+        "BraTS-GLI-02063-106",
+        "BraTS-GLI-02066-101",
+        "BraTS-GLI-02066-102",
+        "BraTS-GLI-02066-103",
+        "BraTS-GLI-02066-104",
+        "BraTS-GLI-02066-105",
+        "BraTS-GLI-02092-101",
+        "BraTS-GLI-02092-102",
+        "BraTS-GLI-02092-103",
+        "BraTS-GLI-02092-104",
+        "BraTS-GLI-02092-105",
+        "BraTS-GLI-02093-100",
+        "BraTS-GLI-02093-101",
+        "BraTS-GLI-02093-102",
+        "BraTS-GLI-02093-103",
+        "BraTS-GLI-02093-104",
+        "BraTS-GLI-02093-105",
+        "BraTS-GLI-02093-106",
+        "BraTS-GLI-02093-107",
+        "BraTS-GLI-02093-108",
+        "BraTS-GLI-02093-109",
+        "BraTS-GLI-02103-100",
+        "BraTS-GLI-02103-101",
+        "BraTS-GLI-02103-102",
+        "BraTS-GLI-02103-103",
+        "BraTS-GLI-02103-104",
+        "BraTS-GLI-02103-105",
+        "BraTS-GLI-02103-106",
+        "BraTS-GLI-02111-100",
+        "BraTS-GLI-02111-101",
+        "BraTS-GLI-02111-102",
+        "BraTS-GLI-02111-103",
+        "BraTS-GLI-02111-104",
+        "BraTS-GLI-02111-105",
+        "BraTS-GLI-02111-106",
+        "BraTS-GLI-02111-107",
+        "BraTS-GLI-02129-100",
+        "BraTS-GLI-02129-101",
+        "BraTS-GLI-02129-102",
+        "BraTS-GLI-02129-103",
+        "BraTS-GLI-02129-104",
+        "BraTS-GLI-02129-105",
+        "BraTS-GLI-02129-106",
+        "BraTS-GLI-02132-101",
+        "BraTS-GLI-02132-102",
+        "BraTS-GLI-02132-103",
+        "BraTS-GLI-02132-104",
+        "BraTS-GLI-02164-101",
+        "BraTS-GLI-02164-102",
+        "BraTS-GLI-02164-103",
+        "BraTS-GLI-02164-104",
+        "BraTS-GLI-02193-101",
+        "BraTS-GLI-02193-102",
+        "BraTS-GLI-02193-103",
+        "BraTS-GLI-02193-104",
+        "BraTS-GLI-02193-105",
+        "BraTS-GLI-02194-100",
+        "BraTS-GLI-02194-101",
+        "BraTS-GLI-02194-102",
+        "BraTS-GLI-02194-103",
+        "BraTS-GLI-02194-104",
+        "BraTS-GLI-02194-105",
+        "BraTS-GLI-02194-106",
+        "BraTS-GLI-02194-107",
+        "BraTS-GLI-02198-101",
+        "BraTS-GLI-02198-102",
+        "BraTS-GLI-02198-103",
+        "BraTS-GLI-02198-104",
+        "BraTS-GLI-02199-101",
+        "BraTS-GLI-02199-102",
+        "BraTS-GLI-02199-103",
+        "BraTS-GLI-02199-104",
+        "BraTS-GLI-02205-101",
+        "BraTS-GLI-02205-102",
+        "BraTS-GLI-02205-103",
+        "BraTS-GLI-02205-104",
+        "BraTS-GLI-02205-105",
+        "BraTS-GLI-02206-101",
+        "BraTS-GLI-02206-102",
+        "BraTS-GLI-02206-103",
+        "BraTS-GLI-02206-104",
+        "BraTS-GLI-02209-101",
+        "BraTS-GLI-02209-102",
+        "BraTS-GLI-02209-103",
+        "BraTS-GLI-02209-104",
+        "BraTS-GLI-02216-101",
+        "BraTS-GLI-02216-102",
+        "BraTS-GLI-02216-103",
+        "BraTS-GLI-02216-104",
+        "BraTS-GLI-02218-101",
+        "BraTS-GLI-02218-102",
+        "BraTS-GLI-02218-103",
+        "BraTS-GLI-02218-104",
+        "BraTS-GLI-02244-101",
+        "BraTS-GLI-02244-102",
+        "BraTS-GLI-02244-103",
+        "BraTS-GLI-02244-104",
+        "BraTS-GLI-02245-101",
+        "BraTS-GLI-02245-102",
+        "BraTS-GLI-02245-103",
+        "BraTS-GLI-02245-104",
+        "BraTS-GLI-02247-101",
+        "BraTS-GLI-02247-102",
+        "BraTS-GLI-02247-103",
+        "BraTS-GLI-02247-104",
+        "BraTS-GLI-02520-101",
+        "BraTS-GLI-02520-102",
+        "BraTS-GLI-02520-103",
+        "BraTS-GLI-02520-104",
+        "BraTS-GLI-02608-101",
+        "BraTS-GLI-02608-102",
+        "BraTS-GLI-02608-103",
+        "BraTS-GLI-02608-104",
+        "BraTS-GLI-02608-105",
+        "BraTS-GLI-02609-101",
+        "BraTS-GLI-02609-102",
+        "BraTS-GLI-02609-103",
+        "BraTS-GLI-02609-104"
+      ],
+      "val_cases": [
+        "BraTS-GLI-02072-101",
+        "BraTS-GLI-02072-102",
+        "BraTS-GLI-02072-103",
+        "BraTS-GLI-02072-104",
+        "BraTS-GLI-02072-105",
+        "BraTS-GLI-02082-100",
+        "BraTS-GLI-02082-101",
+        "BraTS-GLI-02082-102",
+        "BraTS-GLI-02082-103",
+        "BraTS-GLI-02082-104",
+        "BraTS-GLI-02082-105",
+        "BraTS-GLI-02082-106",
+        "BraTS-GLI-02085-101",
+        "BraTS-GLI-02085-102",
+        "BraTS-GLI-02085-103",
+        "BraTS-GLI-02085-104",
+        "BraTS-GLI-02085-105",
+        "BraTS-GLI-02105-100",
+        "BraTS-GLI-02105-101",
+        "BraTS-GLI-02105-102",
+        "BraTS-GLI-02105-103",
+        "BraTS-GLI-02105-104",
+        "BraTS-GLI-02105-105",
+        "BraTS-GLI-02105-106",
+        "BraTS-GLI-02105-107",
+        "BraTS-GLI-02143-101",
+        "BraTS-GLI-02143-102",
+        "BraTS-GLI-02143-103",
+        "BraTS-GLI-02143-104",
+        "BraTS-GLI-02152-101",
+        "BraTS-GLI-02152-102",
+        "BraTS-GLI-02152-103",
+        "BraTS-GLI-02152-104",
+        "BraTS-GLI-02217-101",
+        "BraTS-GLI-02217-102",
+        "BraTS-GLI-02217-103",
+        "BraTS-GLI-02217-104",
+        "BraTS-GLI-02242-101",
+        "BraTS-GLI-02242-102",
+        "BraTS-GLI-02242-103",
+        "BraTS-GLI-02242-104"
+      ],
+      "test_cases": [
+        "BraTS-GLI-02062-100",
+        "BraTS-GLI-02062-101",
+        "BraTS-GLI-02062-102",
+        "BraTS-GLI-02062-103",
+        "BraTS-GLI-02062-104",
+        "BraTS-GLI-02062-105",
+        "BraTS-GLI-02196-100",
+        "BraTS-GLI-02196-101",
+        "BraTS-GLI-02196-102",
+        "BraTS-GLI-02196-103",
+        "BraTS-GLI-02196-104",
+        "BraTS-GLI-02196-105",
+        "BraTS-GLI-02196-106",
+        "BraTS-GLI-02204-101",
+        "BraTS-GLI-02204-102",
+        "BraTS-GLI-02204-103",
+        "BraTS-GLI-02204-104",
+        "BraTS-GLI-02248-101",
+        "BraTS-GLI-02248-102",
+        "BraTS-GLI-02248-103",
+        "BraTS-GLI-02248-104",
+        "BraTS-GLI-02514-101",
+        "BraTS-GLI-02514-102",
+        "BraTS-GLI-02514-103",
+        "BraTS-GLI-02514-104",
+        "BraTS-GLI-02514-105",
+        "BraTS-GLI-02524-101",
+        "BraTS-GLI-02524-102",
+        "BraTS-GLI-02524-103",
+        "BraTS-GLI-02524-104",
+        "BraTS-GLI-02524-105",
+        "BraTS-GLI-02632-101",
+        "BraTS-GLI-02632-102",
+        "BraTS-GLI-02632-103",
+        "BraTS-GLI-02632-104"
+      ],
+      "stats": {
+        "train": {
+          "n_patients": 24,
+          "n_scans": 124,
+          "label_presence": {
+            "NETC": {
+              "n": 49,
+              "pct": 39.52
+            },
+            "SNFH": {
+              "n": 124,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 97,
+              "pct": 78.23
+            },
+            "RC": {
+              "n": 105,
+              "pct": 84.68
+            },
+            "TC": {
+              "n": 97,
+              "pct": 78.23
+            },
+            "WT": {
+              "n": 124,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 75,
+            "ET": 27,
+            "RC": 19
+          }
+        },
+        "val": {
+          "n_patients": 8,
+          "n_scans": 41,
+          "label_presence": {
+            "NETC": {
+              "n": 17,
+              "pct": 41.46
+            },
+            "SNFH": {
+              "n": 41,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 32,
+              "pct": 78.05
+            },
+            "RC": {
+              "n": 34,
+              "pct": 82.93
+            },
+            "TC": {
+              "n": 33,
+              "pct": 80.49
+            },
+            "WT": {
+              "n": 41,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 24,
+            "ET": 9,
+            "RC": 7
+          }
+        },
+        "test": {
+          "n_patients": 7,
+          "n_scans": 35,
+          "label_presence": {
+            "NETC": {
+              "n": 15,
+              "pct": 42.86
+            },
+            "SNFH": {
+              "n": 35,
+              "pct": 100.0
+            },
+            "ET": {
+              "n": 28,
+              "pct": 80.0
+            },
+            "RC": {
+              "n": 31,
+              "pct": 88.57
+            },
+            "TC": {
+              "n": 28,
+              "pct": 80.0
+            },
+            "WT": {
+              "n": 35,
+              "pct": 100.0
+            }
+          },
+          "empty_counts": {
+            "NETC": 20,
+            "ET": 7,
+            "RC": 4
+          }
+        }
+      }
+    }
+  ],
+  "verification": {
+    "all_passed": true,
+    "errors": [],
+    "n_folds_checked": 5,
+    "n_expected_cases": 200,
+    "n_expected_patients": 39,
+    "zero_patient_overlap_all_folds": true,
+    "complete_case_coverage_all_folds": true,
+    "complete_patient_coverage_all_folds": true,
+    "exactly_one_outer_test_per_patient": true,
+    "exactly_one_outer_test_per_case": true,
+    "fold_checks": [
+      {
+        "fold": 0,
+        "zero_patient_overlap": true,
+        "complete_case_coverage": true,
+        "complete_patient_coverage": true,
+        "n_train_patients": 23,
+        "n_val_patients": 8,
+        "n_test_patients": 8,
+        "n_train_cases": 118,
+        "n_val_cases": 41,
+        "n_test_cases": 41
+      },
+      {
+        "fold": 1,
+        "zero_patient_overlap": true,
+        "complete_case_coverage": true,
+        "complete_patient_coverage": true,
+        "n_train_patients": 23,
+        "n_val_patients": 8,
+        "n_test_patients": 8,
+        "n_train_cases": 118,
+        "n_val_cases": 41,
+        "n_test_cases": 41
+      },
+      {
+        "fold": 2,
+        "zero_patient_overlap": true,
+        "complete_case_coverage": true,
+        "complete_patient_coverage": true,
+        "n_train_patients": 23,
+        "n_val_patients": 8,
+        "n_test_patients": 8,
+        "n_train_cases": 117,
+        "n_val_cases": 42,
+        "n_test_cases": 41
+      },
+      {
+        "fold": 3,
+        "zero_patient_overlap": true,
+        "complete_case_coverage": true,
+        "complete_patient_coverage": true,
+        "n_train_patients": 24,
+        "n_val_patients": 7,
+        "n_test_patients": 8,
+        "n_train_cases": 123,
+        "n_val_cases": 35,
+        "n_test_cases": 42
+      },
+      {
+        "fold": 4,
+        "zero_patient_overlap": true,
+        "complete_case_coverage": true,
+        "complete_patient_coverage": true,
+        "n_train_patients": 24,
+        "n_val_patients": 8,
+        "n_test_patients": 7,
+        "n_train_cases": 124,
+        "n_val_cases": 41,
+        "n_test_cases": 35
+      }
+    ]
+  }
+}
