@@ -56,10 +56,14 @@ class DiceCELossConfigV2:
     ce_class_weights: Optional[Tuple[float, ...]] = None
     ce_label_smoothing: float = 0.0
     padding_policy: str = (
-        "Default: symmetric constant-padded voxels carry integer label 0 (BG) and are "
-        "supervised as background in CE (and excluded from foreground-only Dice when "
-        "include_background_in_dice=False). Supplying a boolean valid_mask excludes "
-        "padded voxels from both Dice and CE."
+        "Default (valid_mask=None): symmetric constant-padded voxels carry integer label 0 (BG). "
+        "They are supervised as background in CE AND still participate in the foreground soft-Dice "
+        "spatial denominator (excluding BG as a Dice class via include_background_in_dice=False "
+        "does NOT exclude padded voxels: any non-zero foreground softmax probability predicted on "
+        "padded voxels increases the denominator and receives gradients). ONLY an explicit boolean "
+        "padding-validity mask (valid_mask, True on the unpadded cropped grid and False only on "
+        "padded border voxels — distinct from the MRI foreground_mask which marks nonzero-MRI brain "
+        "voxels only) excludes padded voxels from BOTH Dice and CE."
     )
 
     def __post_init__(self) -> None:
@@ -164,8 +168,12 @@ class SoftmaxDiceCELossV2(nn.Module):
       - ``logits``     : raw unnormalized float tensor ``(B, 5, D, H, W)``
       - ``targets``    : integer labels ``(B, 1, D, H, W)`` or ``(B, D, H, W)``
                          with values strictly in ``{0, 1, 2, 3, 4}``
-      - ``valid_mask`` : optional boolean mask ``(B, 1, D, H, W)`` or
-                         ``(B, D, H, W)`` marking non-padded voxels to include
+      - ``valid_mask`` : optional boolean padding-validity mask ``(B, 1, D, H, W)``
+                         or ``(B, D, H, W)`` marking unpadded voxels to include in
+                         both Dice and CE (distinct from ``foreground_mask``, which
+                         marks nonzero-MRI brain voxels only). When omitted, padded
+                         voxels remain in both CE and foreground soft-Dice spatial
+                         denominators even when ``include_background_in_dice=False``.
     """
 
     def __init__(self, config: DiceCELossConfigV2 = DEFAULT_DICE_CE_LOSS_CONFIG_V2) -> None:

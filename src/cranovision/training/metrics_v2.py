@@ -9,8 +9,14 @@ Uses the canonical five-class BraTS-GLI 2024 label specification
 
 Explicit distinction from official BraTS-GLI 2024 challenge metrics:
   - Official BraTS-GLI 2024 challenge ranking (de Verdier et al., 2024,
-    arXiv:2405.18368) uses lesion-wise (instance-level) Dice and HD95 with
-    morphological dilation, a 50-voxel threshold, and a 374 mm FP/FN penalty.
+    arXiv:2405.18368v1; reference code ``rachitsaluja/BraTS-2024-Metrics``
+    commit ``f1131e340e155908553c226675644a6363b998b7``, ``metrics_GLI.py``)
+    uses lesion-wise (instance-level) Dice and HD95 with morphological dilation
+    (``dil_factor=3`` / ``5``), lesion volume thresholds (``10`` voxels for ET,
+    ``20`` voxels for other sub-regions; L892-895), and a ``337 mm`` HD95
+    penalty for infinite/unmatched components on the ``182x218x182`` grid
+    (L922-923, L952, L997; cf. ``374 mm`` on the BraTS-2023 ``240x240x155``
+    grid in ``rachitsaluja/BraTS-2023-Metrics@43c90524``).
   - This module implements CranioVision's pilot whole-volume (global)
     per-region Dice and symmetric surface HD95 (mm) without lesion-size
     filtering, reporting:
@@ -20,6 +26,9 @@ Explicit distinction from official BraTS-GLI 2024 challenge metrics:
       * Explicit 4-state stratification (both_present, both_empty,
         false_positive_empty_ref, false_negative_empty_pred) so undefined
         surface distances and empty references are never silently hidden,
+      * ``nonempty_pred_rate_on_present_ref`` (non-empty prediction rate among
+        reference-positive scans; explicitly NOT spatially correct lesion
+        detection, since a disjoint prediction with Dice=0 still counts as 1),
       * Patient-averaged primary summaries (averaging visits within each
         patient before averaging across patients), scan-level secondary
         summaries, and patient-clustered bootstrap confidence intervals.
@@ -44,7 +53,9 @@ METRICS_V2_VERSION = "cranovision_metrics_v2.0.0"
 PRIMARY_REGIONS_V2: Tuple[str, ...] = ("ET", "TC", "WT", "RC")
 AUXILIARY_REGIONS_V2: Tuple[str, ...] = ("NETC", "SNFH")
 ALL_REPORTED_REGIONS_V2: Tuple[str, ...] = PRIMARY_REGIONS_V2 + AUXILIARY_REGIONS_V2
-DEFAULT_HD95_PENALTY_MM: float = 374.0
+# Pilot convention adopted from BraTS-GLI 2024 (182x218x182 diagonal = 337 mm in
+# rachitsaluja/BraTS-2024-Metrics@f1131e34 metrics_GLI.py L923, L952, L997).
+DEFAULT_HD95_PENALTY_MM: float = 337.0
 
 CASE_STATE_BOTH_PRESENT = "both_present"
 CASE_STATE_BOTH_EMPTY = "both_empty"
@@ -60,8 +71,22 @@ def metrics_spec_v2(*, penalty_hd95_mm: float = DEFAULT_HD95_PENALTY_MM) -> Dict
         "metric_scope": (
             "CranioVision pilot whole-volume (global) per-region Dice and symmetric "
             "surface HD95 (mm), distinct from official BraTS-GLI 2024 lesion-wise "
-            "challenge ranking (de Verdier et al., 2024, arXiv:2405.18368)."
+            "challenge ranking (de Verdier et al., 2024, arXiv:2405.18368v1; "
+            "rachitsaluja/BraTS-2024-Metrics@f1131e34 metrics_GLI.py)."
         ),
+        "pilot_conventions": {
+            "global_without_lesion_filtering": True,
+            "hd95_penalty_mm": float(penalty_hd95_mm),
+            "hd95_penalty_source": (
+                "Adopted as a configurable pilot cap matching BraTS-GLI 2024 metrics_GLI.py "
+                "(337 mm on 182x218x182 grid); unpenalized hd95_defined_mm is always reported alongside."
+            ),
+            "nonempty_pred_rate_on_present_ref_note": (
+                "Measures only the fraction of reference-positive scans receiving any non-empty "
+                "prediction (|P|>0); does NOT measure spatially correct lesion detection "
+                "(a disjoint prediction with Dice=0 still counts as non-empty)."
+            ),
+        },
         "primary_regions": {k: sorted(EVAL_REGIONS_V2[k]) for k in PRIMARY_REGIONS_V2},
         "auxiliary_regions": {k: sorted(ALL_BRATS_2024_SUBREGIONS_V2[k]) for k in AUXILIARY_REGIONS_V2},
         "surface_extraction": "6-connected 3D binary erosion with border_value=0",
@@ -287,6 +312,20 @@ def _descriptive_stats(arr: np.ndarray) -> Dict[str, Optional[float]]:
     }
 
 
+def _require_valid_identifier(value: Any, *, field_name: str, context: str) -> str:
+    """
+    Validate that an identifier is a non-empty, non-blank ``str`` BEFORE any
+    string coercion (rejects missing, None, bool, int, float, or whitespace-only).
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{context}: '{field_name}' must be a non-empty string, got {type(value).__name__} ({value!r})."
+        )
+    if not value.strip():
+        raise ValueError(f"{context}: '{field_name}' must not be empty or whitespace-only.")
+    return value
+
+
 def patient_clustered_bootstrap_ci(
     patient_clusters: Mapping[str, Sequence[Optional[float]]],
     *,
@@ -306,6 +345,11 @@ def patient_clustered_bootstrap_ci(
         raise ValueError(f"confidence_level must be in (0, 1), got {confidence_level!r}.")
     if int(n_bootstrap) < 1:
         raise ValueError(f"n_bootstrap must be >= 1, got {n_bootstrap!r}.")
+
+    for idx, raw_pid in enumerate(patient_clusters.keys()):
+        _require_valid_identifier(
+            raw_pid, field_name="patient_id", context=f"patient_clusters[{idx}]"
+        )
 
     pids = sorted(patient_clusters.keys())
     n_patients_total = len(pids)
@@ -453,7 +497,10 @@ def _aggregate_region_group(
                 "empty_ref_specificity": (
                     float(st_counts[CASE_STATE_BOTH_EMPTY] / n_empty_ref) if n_empty_ref > 0 else None
                 ),
-                "present_ref_detection_rate": (
+                # Fraction of reference-positive scans receiving ANY non-empty prediction (|P| > 0).
+                # Does NOT measure spatially correct lesion detection (disjoint predictions with
+                # Dice = 0 still count as non-empty).
+                "nonempty_pred_rate_on_present_ref": (
                     float(st_counts[CASE_STATE_BOTH_PRESENT] / n_pres_ref) if n_pres_ref > 0 else None
                 ),
                 "total_fp_voxels_on_empty_ref": fp_vox_on_empty_ref,
@@ -475,18 +522,33 @@ def aggregate_cohort_metrics_v2(
       - ``primary_macro_4``: unweighted macro mean over ET, TC, WT, RC only
       - ``auxiliary_regions``: NETC, SNFH (reported strictly separately)
 
+    Safeguards:
+      - Rejects missing, null (None), blank, or non-string ``case_id`` /
+        ``patient_id`` values before any string coercion.
+      - Rejects duplicate ``case_id`` entries.
+
     Every metric includes patient-averaged (primary), scan-level (secondary),
     and patient-clustered bootstrap confidence intervals.
     """
     if len(case_results) == 0:
         raise ValueError("case_results cannot be empty.")
-    for cr in case_results:
-        if not str(cr.get("patient_id", "")).strip():
-            raise ValueError(
-                f"Every case result requires a non-empty 'patient_id' for patient-averaged aggregation: {cr.get('case_id')!r}."
-            )
 
-    unique_patients = sorted({str(cr["patient_id"]) for cr in case_results})
+    seen_case_ids: set[str] = set()
+    validated_patients: set[str] = set()
+    for idx, cr in enumerate(case_results):
+        ctx = f"case_results[{idx}]"
+        if "case_id" not in cr:
+            raise ValueError(f"{ctx}: missing required 'case_id' key.")
+        if "patient_id" not in cr:
+            raise ValueError(f"{ctx}: missing required 'patient_id' key.")
+        cid = _require_valid_identifier(cr["case_id"], field_name="case_id", context=ctx)
+        pid = _require_valid_identifier(cr["patient_id"], field_name="patient_id", context=ctx)
+        if cid in seen_case_ids:
+            raise ValueError(f"{ctx}: duplicate case_id {cid!r} in case_results.")
+        seen_case_ids.add(cid)
+        validated_patients.add(pid)
+
+    unique_patients = sorted(validated_patients)
     primary_agg = _aggregate_region_group(
         case_results, PRIMARY_REGIONS_V2, "primary_regions",
         n_bootstrap=n_bootstrap, confidence_level=confidence_level, seed=seed,

@@ -296,11 +296,68 @@ def test_patient_averaged_primary_vs_scan_level_and_clustered_bootstrap():
     assert et["state_counts"]["n_hd95_defined"] == 4
     assert et["state_counts"]["n_hd95_undefined"] == 2
     assert et["state_counts"]["empty_ref_specificity"] == pytest.approx(1.0)
-    assert et["state_counts"]["present_ref_detection_rate"] == pytest.approx(4.0 / 5.0)
+    assert et["state_counts"]["nonempty_pred_rate_on_present_ref"] == pytest.approx(4.0 / 5.0)
     assert et["hd95_defined_mm"]["patient_averaged"]["mean"] == pytest.approx(0.0)
     assert et["hd95_defined_mm"]["patient_averaged"]["n_patients_contributing"] == 1
-    # Penalized HD95: P1=0.0, P2=374.0, P3=0.0 -> patient mean = 374/3
+    # Penalized HD95: P1=0.0, P2=337.0, P3=0.0 -> patient mean = 337/3
     assert et["hd95_penalized_mm"]["patient_averaged"]["mean"] == pytest.approx(DEFAULT_HD95_PENALTY_MM / 3.0)
+
+
+def test_disjoint_mask_has_zero_dice_but_unit_nonempty_pred_rate():
+    """
+    Explicitly verify that nonempty_pred_rate_on_present_ref measures ONLY
+    whether a non-empty prediction was emitted on reference-positive scans,
+    NOT spatially correct lesion detection (disjoint prediction -> Dice=0,
+    finite HD95>0, yet nonempty_pred_rate_on_present_ref=1.0).
+    """
+    shape = (12, 12, 12)
+    ref = np.zeros(shape, dtype=np.uint8)
+    ref[1:3, 1:3, 1:3] = 3     # 8 ET voxels near origin
+    pred = np.zeros(shape, dtype=np.uint8)
+    pred[9:11, 9:11, 9:11] = 3  # 8 ET voxels completely disjoint from ref
+
+    c_disjoint = evaluate_case_v2(pred, ref, case_id="DISJOINT-1", patient_id="P_DISJ")
+    et_case = c_disjoint["primary_regions"]["ET"]
+    assert et_case["state"] == CASE_STATE_BOTH_PRESENT
+    assert et_case["dice"] == pytest.approx(0.0)
+    assert et_case["hd95_defined"] is True and et_case["hd95_mm"] > 0.0
+
+    agg = aggregate_cohort_metrics_v2([c_disjoint], n_bootstrap=100, seed=2024)
+    et_agg = agg["primary_regions"]["ET"]
+    assert et_agg["dice_present_ref"]["patient_averaged"]["mean"] == pytest.approx(0.0)
+    assert et_agg["state_counts"]["nonempty_pred_rate_on_present_ref"] == pytest.approx(1.0)
+
+
+def test_aggregation_rejects_duplicate_missing_null_blank_and_invalid_ids():
+    shape = (8, 8, 8)
+    mask = np.zeros(shape, dtype=np.uint8)
+    mask[2:4, 2:4, 2:4] = 3
+    ok_a = evaluate_case_v2(mask, mask, case_id="CASE-A", patient_id="PAT-1")
+    ok_b = evaluate_case_v2(mask, mask, case_id="CASE-A", patient_id="PAT-2")
+
+    # 1. Duplicate case_id rejected
+    with pytest.raises(ValueError, match="duplicate case_id"):
+        aggregate_cohort_metrics_v2([ok_a, ok_b], n_bootstrap=50)
+
+    # 2. Missing case_id / patient_id key rejected
+    no_cid = {k: v for k, v in ok_a.items() if k != "case_id"}
+    with pytest.raises(ValueError, match="missing required 'case_id'"):
+        aggregate_cohort_metrics_v2([no_cid], n_bootstrap=50)
+    no_pid = {k: v for k, v in ok_a.items() if k != "patient_id"}
+    with pytest.raises(ValueError, match="missing required 'patient_id'"):
+        aggregate_cohort_metrics_v2([no_pid], n_bootstrap=50)
+
+    # 3. None (null), blank, whitespace-only, int, and bool rejected BEFORE string coercion
+    for bad_val in (None, "", "   ", 123, True, 3.14):
+        with pytest.raises(ValueError, match="'case_id'"):
+            aggregate_cohort_metrics_v2([{**ok_a, "case_id": bad_val}], n_bootstrap=50)
+        with pytest.raises(ValueError, match="'patient_id'"):
+            aggregate_cohort_metrics_v2([{**ok_a, "patient_id": bad_val}], n_bootstrap=50)
+
+    # 4. patient_clustered_bootstrap_ci also rejects invalid/blank patient keys
+    for bad_key in (None, "", "  ", 42):
+        with pytest.raises(ValueError, match="'patient_id'"):
+            patient_clustered_bootstrap_ci({bad_key: [1.0]}, n_bootstrap=50)  # type: ignore[dict-item]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -356,6 +413,49 @@ def test_softmax_dice_ce_loss_hand_calculable_values_and_config_options():
     l_bt = SoftmaxDiceCELossV2(DiceCELossConfigV2(dice_mode="batch"))(logits2, tgt2)
     assert torch.isfinite(l_ps) and torch.isfinite(l_bt)
     assert not torch.isclose(l_ps, l_bt)
+
+
+def test_excluding_bg_class_does_not_exclude_padded_voxels_without_valid_mask():
+    """
+    Demonstrate that include_background_in_dice=False excludes class 0 (BG)
+    from the Dice class loop, NOT padded voxels from the spatial denominator:
+      - Without valid_mask, perturbing foreground logits in padded voxels
+        changes BOTH dice_loss and ce_loss and yields non-zero gradients there.
+      - With an explicit padding-validity valid_mask, perturbing padded voxels
+        changes NEITHER dice_loss NOR ce_loss and yields exact 0.0 gradients there.
+    """
+    tgt = torch.zeros((1, 1, 6, 6, 6), dtype=torch.long)
+    tgt[0, 0, 2:4, 2:4, 2:4] = 3  # 8 ET voxels inside unpadded interior
+    padding_valid_mask = torch.zeros((1, 1, 6, 6, 6), dtype=torch.bool)
+    padding_valid_mask[0, 0, 1:5, 1:5, 1:5] = True  # unpadded interior (includes unpadded BG + ET)
+
+    g = torch.Generator().manual_seed(321)
+    logits_base = torch.randn((1, 5, 6, 6, 6), generator=g)
+    logits_perturbed = logits_base.clone()
+    # Predict strong ET (class 3) on padded border slice x=0 (outside padding_valid_mask)
+    logits_perturbed[0, 3, 0, :, :] = 12.0
+
+    loss_fn = SoftmaxDiceCELossV2(DiceCELossConfigV2(include_background_in_dice=False))
+
+    # Case A: valid_mask=None -> padded voxels DO affect foreground dice_loss AND ce_loss!
+    l_base_nomask = logits_base.clone().requires_grad_(True)
+    c_base_nm = loss_fn(l_base_nomask, tgt, valid_mask=None, return_components=True)
+    c_pert_nm = loss_fn(logits_perturbed, tgt, valid_mask=None, return_components=True)
+    assert not torch.isclose(c_base_nm["dice_loss"], c_pert_nm["dice_loss"])
+    assert not torch.isclose(c_base_nm["ce_loss"], c_pert_nm["ce_loss"])
+    assert c_pert_nm["dice_loss"].item() > c_base_nm["dice_loss"].item()
+    c_base_nm["loss"].backward()
+    assert float(l_base_nomask.grad[:, :, 0, :, :].abs().sum().item()) > 0.0
+
+    # Case B: explicit padding-validity valid_mask -> padded voxels excluded from BOTH losses!
+    l_base_masked = logits_base.clone().requires_grad_(True)
+    c_base_m = loss_fn(l_base_masked, tgt, valid_mask=padding_valid_mask, return_components=True)
+    c_pert_m = loss_fn(logits_perturbed, tgt, valid_mask=padding_valid_mask, return_components=True)
+    assert torch.allclose(c_base_m["dice_loss"], c_pert_m["dice_loss"], atol=1e-6)
+    assert torch.allclose(c_base_m["ce_loss"], c_pert_m["ce_loss"], atol=1e-6)
+    assert torch.allclose(c_base_m["loss"], c_pert_m["loss"], atol=1e-6)
+    c_base_m["loss"].backward()
+    assert float(l_base_masked.grad[:, :, 0, :, :].abs().sum().item()) == 0.0
 
 
 def test_loss_padding_valid_mask_gradients_and_type_guards():
