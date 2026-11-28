@@ -29,6 +29,7 @@ import json
 import os
 import platform
 import shutil
+import sys
 import tarfile
 import time
 import zipfile
@@ -86,6 +87,7 @@ from .losses_v2 import (
     logits_to_labels_v2,
 )
 from .metrics_v2 import compute_binary_region_metrics
+from .runtime_checks_v2 import get_git_provenance_v2
 
 SMOKE_TEST_V2_VERSION = "cranovision_smoke_v2.0.0"
 DATASET_DOWNLOAD_PROVENANCE = "PENDING_USER_KAGGLE_LINK"
@@ -265,7 +267,7 @@ def count_model_parameters_v2(model: nn.Module) -> Dict[str, Any]:
 # ══════════════════════════════════════════════════════════════════════════════
 
 def detect_runtime_environment_v2(repo_root: Optional[Path] = None) -> Dict[str, Any]:
-    """Detect local / Colab / Kaggle runtime, GPU/VRAM, dependencies, and exact git commit."""
+    """Detect local / Colab / Kaggle runtime, GPU/VRAM, dependencies, and full git/source provenance."""
     if os.environ.get("KAGGLE_KERNEL_RUN_TYPE") or Path("/kaggle/working").exists():
         runtime = "kaggle"
     elif "COLAB_RELEASE_TAG" in os.environ or Path("/content").exists():
@@ -288,12 +290,17 @@ def detect_runtime_environment_v2(repo_root: Optional[Path] = None) -> Dict[str,
             }
         )
 
+    provenance = get_git_provenance_v2(repo_root)
     return {
         "smoke_test_version": SMOKE_TEST_V2_VERSION,
         "runtime": runtime,
         "platform": platform.platform(),
         "python": platform.python_version(),
-        "git_commit": get_git_commit_sha(repo_root),
+        "sys_executable": sys.executable,
+        "git_commit": provenance["git_commit"],
+        "git_branch": provenance["git_branch"],
+        "git_is_dirty": provenance["git_is_dirty"],
+        "code_provenance": provenance,
         "dataset_download_provenance": DATASET_DOWNLOAD_PROVENANCE,
         "dependencies": {
             "torch": torch.__version__,
@@ -578,8 +585,14 @@ class MicroOverfitConfigV2:
     weight_decay: float = 0.0
     # Predeclared engineering success criteria (memorization check ONLY)
     min_relative_loss_drop: float = 0.35      # final_loss <= (1 - 0.35) * initial_loss
-    min_nonempty_dice_gain: float = 0.15      # best_nonempty_dice >= initial + 0.15
+    min_nonempty_dice_gain: float = 0.15      # final_nonempty_dice >= initial + 0.15
     use_amp: bool = False
+
+    def __post_init__(self) -> None:
+        if int(self.n_steps) < 1:
+            raise ValueError(f"n_steps must be >= 1, got {self.n_steps}.")
+        if float(self.lr) <= 0.0:
+            raise ValueError(f"lr must be > 0, got {self.lr}.")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -609,6 +622,59 @@ def _mean_nonempty_target_dice(pred_labels: torch.Tensor, target_labels: torch.T
     return mean_d, per_cls
 
 
+def _eval_batch_state_v2(
+    model: nn.Module,
+    loss_fn: SoftmaxDiceCELossV2,
+    x: torch.Tensor,
+    y: torch.Tensor,
+    *,
+    use_amp_eff: bool,
+) -> Dict[str, Any]:
+    """
+    Evaluate ``model`` in ``eval()`` mode under ``torch.no_grad()`` once so
+    loss, nonempty-target Dice, and predicted labels come from the exact same
+    model state and single forward pass.
+    """
+    model.eval()
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", enabled=use_amp_eff):
+            logits = model(x)
+            if not torch.isfinite(logits).all():
+                return {
+                    "is_finite": False,
+                    "loss": None,
+                    "dice_loss": None,
+                    "ce_loss": None,
+                    "nonempty_target_dice": None,
+                    "per_present_class_dice": {},
+                    "pred_labels": None,
+                }
+            comp = loss_fn(logits, y, return_components=True)
+            loss = comp["loss"]
+        is_finite = bool(torch.isfinite(loss))
+        if not is_finite:
+            return {
+                "is_finite": False,
+                "loss": None,
+                "dice_loss": None,
+                "ce_loss": None,
+                "nonempty_target_dice": None,
+                "per_present_class_dice": {},
+                "pred_labels": None,
+            }
+        pred_lbl = logits_to_labels_v2(logits).cpu()
+        ne_dice, per_cls = _mean_nonempty_target_dice(pred_lbl, y)
+        return {
+            "is_finite": True,
+            "loss": float(loss.detach().item()),
+            "dice_loss": float(comp["dice_loss"].detach().item()),
+            "ce_loss": float(comp["ce_loss"].detach().item()),
+            "nonempty_target_dice": float(ne_dice),
+            "per_present_class_dice": per_cls,
+            "pred_labels": pred_lbl,
+        }
+
+
 def run_micro_overfit_v2(
     *,
     model: nn.Module,
@@ -620,11 +686,17 @@ def run_micro_overfit_v2(
 ) -> Dict[str, Any]:
     """
     Run the opt-in fixed-patch micro-overfit memorization sanity check with
-    augmentation disabled, logging per-step loss and nonempty-target Dice and
-    evaluating against the predeclared success criteria honestly.
+    augmentation disabled, logging post-step ``eval()`` loss and nonempty-target
+    Dice so final reported loss, Dice, and prediction strictly correspond to
+    the exact same final model state. Non-finite losses and empty histories are
+    handled explicitly without raising IndexError.
     """
     if not config.enabled:
-        return {"skipped": True, "reason": "MicroOverfitConfigV2.enabled is False (explicit opt-in)."}
+        return {
+            "skipped": True,
+            "reason": "MicroOverfitConfigV2.enabled is False (explicit opt-in).",
+            "config": config.to_dict(),
+        }
 
     t0 = time.perf_counter()
     use_amp_eff = bool(config.use_amp and device.type == "cuda")
@@ -635,17 +707,69 @@ def run_micro_overfit_v2(
 
     history: List[Dict[str, Any]] = []
     all_finite = True
+    nonfinite_step: Optional[int] = None
+    failure_reason: Optional[str] = None
+
+    # Step 0: pre-update initial eval() state
+    init_state = _eval_batch_state_v2(model, loss_fn, x, y, use_amp_eff=use_amp_eff)
+    if not init_state["is_finite"]:
+        return {
+            "skipped": False,
+            "note": "Fixed-patch memorization sanity check ONLY (augmentation disabled) — NOT generalization performance.",
+            "config": config.to_dict(),
+            "all_steps_finite": False,
+            "nonfinite_step": 0,
+            "failure_reason": "Non-finite initial loss or logits before step 1.",
+            "n_steps_completed": 0,
+            "final_state_evaluated": False,
+            "initial_loss": None,
+            "final_loss": None,
+            "final_dice_loss": None,
+            "final_ce_loss": None,
+            "relative_loss_drop": None,
+            "initial_nonempty_target_dice": None,
+            "final_nonempty_target_dice": None,
+            "best_nonempty_target_dice": None,
+            "nonempty_target_dice_gain": None,
+            "final_per_present_class_dice": {},
+            "predeclared_criteria_met": False,
+            "history": [],
+            "final_pred_labels": None,
+            "runtime_seconds": round(time.perf_counter() - t0, 2),
+        }
+
+    history.append(
+        {
+            "step": 0,
+            "eval_mode": True,
+            "loss": init_state["loss"],
+            "dice_loss": init_state["dice_loss"],
+            "ce_loss": init_state["ce_loss"],
+            "nonempty_target_dice": init_state["nonempty_target_dice"],
+            "per_present_class_dice": init_state["per_present_class_dice"],
+        }
+    )
+
+    last_eval_state: Dict[str, Any] = init_state
+    n_steps_completed = 0
 
     for step in range(1, int(config.n_steps) + 1):
         model.train()
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", enabled=use_amp_eff):
             logits = model(x)
+            if not torch.isfinite(logits).all():
+                all_finite = False
+                nonfinite_step = step
+                failure_reason = f"Non-finite training logits at step {step}."
+                break
             comp = loss_fn(logits, y, return_components=True)
             loss = comp["loss"]
 
         if not torch.isfinite(loss):
             all_finite = False
+            nonfinite_step = step
+            failure_reason = f"Non-finite training loss at step {step}."
             break
 
         if scaler is not None:
@@ -656,56 +780,181 @@ def run_micro_overfit_v2(
             loss.backward()
             opt.step()
 
-        with torch.no_grad():
-            pred_lbl = logits_to_labels_v2(logits.detach())
-            ne_dice, per_cls = _mean_nonempty_target_dice(pred_lbl, y)
+        post_state = _eval_batch_state_v2(model, loss_fn, x, y, use_amp_eff=use_amp_eff)
+        if not post_state["is_finite"]:
+            all_finite = False
+            nonfinite_step = step
+            failure_reason = f"Non-finite post-step eval logits or loss after step {step}."
+            break
 
+        n_steps_completed = step
+        last_eval_state = post_state
         history.append(
             {
                 "step": step,
-                "loss": float(loss.detach().item()),
-                "dice_loss": float(comp["dice_loss"].detach().item()),
-                "ce_loss": float(comp["ce_loss"].detach().item()),
-                "nonempty_target_dice": ne_dice,
-                "per_present_class_dice": per_cls,
+                "eval_mode": True,
+                "loss": post_state["loss"],
+                "dice_loss": post_state["dice_loss"],
+                "ce_loss": post_state["ce_loss"],
+                "nonempty_target_dice": post_state["nonempty_target_dice"],
+                "per_present_class_dice": post_state["per_present_class_dice"],
             }
         )
 
-    init_loss = history[0]["loss"]
-    final_loss = history[-1]["loss"]
+    if not all_finite or n_steps_completed == 0 or not last_eval_state["is_finite"]:
+        return {
+            "skipped": False,
+            "note": "Fixed-patch memorization sanity check ONLY (augmentation disabled) — NOT generalization performance.",
+            "config": config.to_dict(),
+            "all_steps_finite": False,
+            "nonfinite_step": nonfinite_step,
+            "failure_reason": failure_reason or "No completed finite optimization steps.",
+            "n_steps_completed": n_steps_completed,
+            "final_state_evaluated": False,
+            "initial_loss": init_state["loss"],
+            "final_loss": None,
+            "final_dice_loss": None,
+            "final_ce_loss": None,
+            "relative_loss_drop": None,
+            "initial_nonempty_target_dice": round(float(init_state["nonempty_target_dice"]), 4),
+            "final_nonempty_target_dice": None,
+            "best_nonempty_target_dice": (
+                round(max(float(h["nonempty_target_dice"]) for h in history), 4) if history else None
+            ),
+            "nonempty_target_dice_gain": None,
+            "final_per_present_class_dice": {},
+            "predeclared_criteria_met": False,
+            "history": history,
+            "final_pred_labels": None,
+            "runtime_seconds": round(time.perf_counter() - t0, 2),
+        }
+
+    init_loss = float(init_state["loss"])
+    final_loss = float(last_eval_state["loss"])
     rel_drop = (init_loss - final_loss) / max(init_loss, 1e-12)
-    init_dice = history[0]["nonempty_target_dice"]
-    final_dice = history[-1]["nonempty_target_dice"]
-    best_dice = max(h["nonempty_target_dice"] for h in history)
-    dice_gain = best_dice - init_dice
+    init_dice = float(init_state["nonempty_target_dice"])
+    final_dice = float(last_eval_state["nonempty_target_dice"])
+    best_dice = max(float(h["nonempty_target_dice"]) for h in history)
+    final_dice_gain = final_dice - init_dice
 
     criteria_met = bool(
         all_finite
+        and n_steps_completed == int(config.n_steps)
         and rel_drop >= config.min_relative_loss_drop
-        and dice_gain >= config.min_nonempty_dice_gain
+        and final_dice_gain >= config.min_nonempty_dice_gain
     )
-
-    with torch.no_grad():
-        model.eval()
-        final_pred = logits_to_labels_v2(model(x)).cpu()
 
     return {
         "skipped": False,
         "note": "Fixed-patch memorization sanity check ONLY (augmentation disabled) — NOT generalization performance.",
         "config": config.to_dict(),
-        "all_steps_finite": all_finite,
-        "n_steps_completed": len(history),
+        "all_steps_finite": True,
+        "nonfinite_step": None,
+        "failure_reason": None if criteria_met else "Predeclared micro-overfit loss/Dice thresholds not met.",
+        "n_steps_completed": n_steps_completed,
+        "final_state_evaluated": True,
+        "final_state_eval_mode": True,
         "initial_loss": init_loss,
         "final_loss": final_loss,
+        "final_dice_loss": float(last_eval_state["dice_loss"]),
+        "final_ce_loss": float(last_eval_state["ce_loss"]),
         "relative_loss_drop": round(rel_drop, 4),
         "initial_nonempty_target_dice": round(init_dice, 4),
         "final_nonempty_target_dice": round(final_dice, 4),
         "best_nonempty_target_dice": round(best_dice, 4),
-        "nonempty_target_dice_gain": round(dice_gain, 4),
+        "nonempty_target_dice_gain": round(final_dice_gain, 4),
+        "final_per_present_class_dice": last_eval_state["per_present_class_dice"],
         "predeclared_criteria_met": criteria_met,
         "history": history,
-        "final_pred_labels": final_pred,
+        "final_pred_labels": last_eval_state["pred_labels"],
         "runtime_seconds": round(time.perf_counter() - t0, 2),
+    }
+
+
+def evaluate_smoke_test_acceptance_v2(
+    *,
+    data_validation_passed: bool,
+    single_batch_result: Mapping[str, Any],
+    checkpoint_resume_result: Mapping[str, Any],
+    sliding_window_result: Mapping[str, Any],
+    micro_overfit_result: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """
+    Compute strict overall engineering smoke-test acceptance.
+
+    Rules:
+      - Overall status is ``"PASS"`` ONLY when every enabled required check
+        passes (including ``micro_overfit`` predeclared criteria whenever
+        micro-overfit is enabled).
+      - Explicitly skipped optional checks (e.g., ``micro_overfit`` when
+        ``enabled=False``) are reported separately under ``skipped_checks``
+        and are never conflated with ``passed_checks``.
+    """
+    sw_stats = sliding_window_result.get("sliding_window_stats", {})
+    sw_geo = sliding_window_result.get("native_geometry_verified", {})
+    sw_passed = bool(
+        sliding_window_result.get("image_only_inference") is True
+        and sw_stats.get("eval_mode_enforced") is True
+        and int(sw_stats.get("min_voxel_coverage", 0)) >= 1
+        and sw_geo.get("matches_input_shape") is True
+        and sw_geo.get("matches_input_axcodes") is True
+        and float(sw_geo.get("affine_max_diff", 1.0)) <= 1e-5
+    )
+
+    checks: Dict[str, Dict[str, Any]] = {
+        "data_validation": {
+            "status": "PASSED" if bool(data_validation_passed) else "FAILED",
+            "required": True,
+        },
+        "single_batch_check": {
+            "status": "PASSED" if (single_batch_result.get("all_passed") is True) else "FAILED",
+            "required": True,
+        },
+        "checkpoint_resume_equivalence": {
+            "status": "PASSED" if (checkpoint_resume_result.get("all_passed") is True) else "FAILED",
+            "required": True,
+            "scope": checkpoint_resume_result.get(
+                "verification_scope", "fixed_batch_next_update_and_sampler_epoch_only"
+            ),
+        },
+        "full_volume_sliding_window": {
+            "status": "PASSED" if sw_passed else "FAILED",
+            "required": True,
+        },
+    }
+
+    if micro_overfit_result.get("skipped") is True:
+        checks["micro_overfit"] = {
+            "status": "SKIPPED",
+            "required": False,
+            "reason": micro_overfit_result.get("reason", "Opt-in check disabled."),
+        }
+    else:
+        mo_ok = bool(
+            micro_overfit_result.get("all_steps_finite") is True
+            and micro_overfit_result.get("final_state_evaluated") is True
+            and micro_overfit_result.get("predeclared_criteria_met") is True
+        )
+        checks["micro_overfit"] = {
+            "status": "PASSED" if mo_ok else "FAILED",
+            "required": True,
+            "predeclared_criteria_met": bool(micro_overfit_result.get("predeclared_criteria_met")),
+            "all_steps_finite": bool(micro_overfit_result.get("all_steps_finite")),
+            "failure_reason": micro_overfit_result.get("failure_reason"),
+        }
+
+    passed_checks = [k for k, v in checks.items() if v["status"] == "PASSED"]
+    failed_checks = [k for k, v in checks.items() if v["status"] == "FAILED"]
+    skipped_checks = [k for k, v in checks.items() if v["status"] == "SKIPPED"]
+    overall_passed = bool(len(failed_checks) == 0 and len(passed_checks) >= 4)
+
+    return {
+        "overall_passed": overall_passed,
+        "overall_status": "PASS" if overall_passed else "FAIL",
+        "passed_checks": passed_checks,
+        "failed_checks": failed_checks,
+        "skipped_checks": skipped_checks,
+        "checks": checks,
     }
 
 
@@ -722,7 +971,11 @@ def plot_micro_overfit_curves_v2(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    hist = overfit_result["history"]
+    hist = overfit_result.get("history") or []
+    if not hist or overfit_result.get("final_loss") is None or overfit_result.get("initial_loss") is None:
+        raise ValueError(
+            "Cannot plot micro-overfit curves: history is empty or final/initial loss is non-finite."
+        )
     steps = [h["step"] for h in hist]
     losses = [h["loss"] for h in hist]
     d_losses = [h["dice_loss"] for h in hist]

@@ -3,7 +3,7 @@ CranioVision Milestone 2C.2 — Deterministic Checkpoint Save/Load & Resume
 Verification (v2).
 
 Isolated from legacy ``src/cranovision/training/trainer.py``.
-Preserves full training state for exact resume:
+Preserves training state for checkpoint save/load:
   - model state_dict
   - optimizer state_dict
   - optional LR scheduler state_dict
@@ -12,7 +12,16 @@ Preserves full training state for exact resume:
   - Python ``random``, NumPy, PyTorch CPU, and CUDA RNG states
   - ``PatientBalancedScanSamplerV2`` state (epoch, base_seed, samples_per_epoch)
   - model/loss/preprocessing/sampling/augmentation configurations
-  - exact git commit SHA, approved manifest ID, and ``manifest_structure_sha256``
+  - exact git commit SHA, dirty/untracked status, source SHA-256 fingerprints,
+    approved manifest ID, and ``manifest_structure_sha256``
+
+Scope boundary of current verification:
+  ``verify_checkpoint_resume_equivalence_v2()`` proves **fixed-batch next-update
+  equivalence** (eval logits before/after, next-step loss, updated parameters,
+  and Python/NumPy/CPU/CUDA RNG state) plus **sampler epoch restoration**.
+  It does **NOT** prove mid-epoch DataLoader resume continuity (next-case,
+  per-sample seed, or mid-epoch cursor resumption); do not claim mid-epoch
+  DataLoader resume until cursor/next-case continuity is implemented and tested.
 """
 from __future__ import annotations
 
@@ -33,6 +42,7 @@ import torch.nn as nn
 from ..data.labels_v2 import LABEL_SCHEMA_VERSION, NUM_CLASSES_V2
 from ..data.loaders_v2 import PatientBalancedScanSamplerV2
 from ..data.preprocessing_v2 import MODALITY_ORDER_V2
+from .runtime_checks_v2 import get_git_provenance_v2
 
 CHECKPOINT_SCHEMA_VERSION_V2 = "cranovision_ckpt_v2.0.0"
 
@@ -134,10 +144,12 @@ def save_checkpoint_v2(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    provenance = get_git_provenance_v2()
     payload: Dict[str, Any] = {
         "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION_V2,
         "saved_at_utc": datetime.now(timezone.utc).isoformat(),
-        "git_commit": git_commit if git_commit is not None else get_git_commit_sha(),
+        "git_commit": git_commit if git_commit is not None else provenance["git_commit"],
+        "code_provenance": provenance,
         "label_schema_version": LABEL_SCHEMA_VERSION,
         "in_channels": len(MODALITY_ORDER_V2),
         "out_channels": NUM_CLASSES_V2,
@@ -385,10 +397,19 @@ def verify_checkpoint_resume_equivalence_v2(
 
     return {
         "all_passed": passed,
+        "verification_scope": "fixed_batch_next_update_and_sampler_epoch_only",
+        "mid_epoch_dataloader_cursor_verified": False,
+        "scope_note": (
+            "Proves fixed-batch next-update equivalence (pre/post eval logits, next-step loss, "
+            "updated parameters, RNG state) and PatientBalancedScanSamplerV2 epoch restoration only; "
+            "does NOT verify mid-epoch DataLoader next-case/seed/cursor continuity."
+        ),
         "checkpoint_path": str(saved_path),
         "checkpoint_bytes": int(saved_path.stat().st_size),
         "checkpoint_schema_version": ckpt["checkpoint_schema_version"],
         "git_commit": ckpt["git_commit"],
+        "git_is_dirty": bool(ckpt.get("code_provenance", {}).get("git_is_dirty", False)),
+        "combined_source_sha256": ckpt.get("code_provenance", {}).get("combined_source_sha256"),
         "manifest_id": ckpt["manifest_id"],
         "manifest_structure_sha256": ckpt["manifest_structure_sha256"],
         "saved_step": int(ckpt["step"]),

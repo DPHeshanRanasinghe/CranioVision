@@ -5,6 +5,9 @@ Equivalence, and Image-Only Full-Volume Sliding-Window Inference (v2).
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
+import types
 import zipfile
 from pathlib import Path
 
@@ -34,16 +37,31 @@ from src.cranovision.training.checkpoints_v2 import (
     load_checkpoint_v2,
     verify_checkpoint_resume_equivalence_v2,
 )
-from src.cranovision.training.losses_v2 import DiceCELossConfigV2, SoftmaxDiceCELossV2
+from src.cranovision.training.losses_v2 import (
+    DiceCELossConfigV2,
+    SoftmaxDiceCELossV2,
+    logits_to_labels_v2,
+)
+from src.cranovision.training.runtime_checks_v2 import (
+    EXPECTED_HD95_PENALTY_MM_V2,
+    V2_PROVENANCE_SOURCE_FILES,
+    StaleKernelError,
+    get_git_provenance_v2,
+    validate_cloud_commit_pin_v2,
+    verify_metrics_module_api_v2,
+    verify_notebook_runtime_v2,
+)
 from src.cranovision.training.smoke_test_v2 import (
     ATTENTION_UNET_PRESETS_V2,
     DATASET_DOWNLOAD_PROVENANCE,
     SMOKE_TEST_CASE_SPECS_V2,
     AttentionUNetV2Config,
     MicroOverfitConfigV2,
+    _mean_nonempty_target_dice,
     build_attention_unet_v2,
     count_model_parameters_v2,
     detect_runtime_environment_v2,
+    evaluate_smoke_test_acceptance_v2,
     extract_private_archive_to_local_v2,
     plot_micro_overfit_curves_v2,
     plot_prediction_vs_reference_v2,
@@ -98,6 +116,7 @@ def test_v2_smoke_modules_isolated_from_legacy() -> None:
     )
     paths = [
         REPO_ROOT / "src" / "cranovision" / "training" / "checkpoints_v2.py",
+        REPO_ROOT / "src" / "cranovision" / "training" / "runtime_checks_v2.py",
         REPO_ROOT / "src" / "cranovision" / "inference" / "sliding_window_v2.py",
         REPO_ROOT / "src" / "cranovision" / "training" / "smoke_test_v2.py",
     ]
@@ -306,6 +325,9 @@ def test_checkpoint_save_load_resume_equivalence_and_manifest_guard(tmp_path: Pa
         use_amp=False,
     )
     assert res["all_passed"] is True
+    assert res["verification_scope"] == "fixed_batch_next_update_and_sampler_epoch_only"
+    assert res["mid_epoch_dataloader_cursor_verified"] is False
+    assert isinstance(res["combined_source_sha256"], str) and len(res["combined_source_sha256"]) == 64
     assert res["max_abs_diff_eval_logits_before"] <= 1e-5
     assert res["abs_diff_next_step_loss"] <= 1e-5
     assert res["max_abs_diff_params_after_next_step"] <= 1e-4
@@ -477,3 +499,238 @@ def test_smoke_case_guards_and_real_fold0_train_checksums() -> None:
             assert rep["image_label_aligned"] is True
             for sfx in (*MODALITY_ORDER_V2, "seg"):
                 assert rep["checksums"][sfx]["matched"] is True
+
+
+def test_stale_kernel_detection_and_fresh_kernel_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stale penalty, legacy renamed keys, or external module paths raise StaleKernelError; fresh kernel passes."""
+    # 1. Live fresh runtime check passes
+    live = verify_notebook_runtime_v2(
+        REPO_ROOT,
+        check_metrics_api=True,
+        check_losses_api=True,
+        expected_hd95_penalty_mm=EXPECTED_HD95_PENALTY_MM_V2,
+    )
+    assert live["kernel_verified"] is True
+    assert live["sys_executable"] == sys.executable
+    assert live["metrics_api_check"]["default_hd95_penalty_mm"] == 337.0
+    for mod_path in live["imported_module_paths"].values():
+        assert Path(mod_path).resolve().is_relative_to(REPO_ROOT.resolve())
+
+    # 2. Stale module with legacy 374.0 mm HD95 penalty fails fast with Restart instruction
+    import src.cranovision.training.metrics_v2 as real_metrics
+
+    stale_penalty_mod = types.SimpleNamespace(
+        DEFAULT_HD95_PENALTY_MM=374.0,
+        evaluate_case_v2=real_metrics.evaluate_case_v2,
+        aggregate_cohort_metrics_v2=real_metrics.aggregate_cohort_metrics_v2,
+        __file__=real_metrics.__file__,
+    )
+    with pytest.raises(StaleKernelError, match="Restart"):
+        verify_metrics_module_api_v2(stale_penalty_mod, expected_hd95_penalty_mm=337.0)
+
+    # 3. Stale module returning legacy 'present_ref_detection_rate' instead of 'nonempty_pred_rate_on_present_ref'
+    def _stale_agg(cases, **kwargs):
+        return {
+            "primary_regions": {
+                "ET": {"state_counts": {"present_ref_detection_rate": 1.0}}
+            }
+        }
+
+    stale_key_mod = types.SimpleNamespace(
+        DEFAULT_HD95_PENALTY_MM=337.0,
+        evaluate_case_v2=real_metrics.evaluate_case_v2,
+        aggregate_cohort_metrics_v2=_stale_agg,
+        __file__=real_metrics.__file__,
+    )
+    with pytest.raises(StaleKernelError, match="nonempty_pred_rate_on_present_ref"):
+        verify_metrics_module_api_v2(stale_key_mod, expected_hd95_penalty_mm=337.0)
+
+    # 4. Module imported from outside repo_root fails fast
+    external_file = tmp_path / "external_stale_mod.py"
+    external_file.write_text("X = 1\n", encoding="utf-8")
+    fake_ext_mod = types.ModuleType("fake_external_mod")
+    fake_ext_mod.__file__ = str(external_file)
+    monkeypatch.setitem(sys.modules, "fake_external_mod", fake_ext_mod)
+    with pytest.raises(StaleKernelError, match="outside repo_root"):
+        verify_notebook_runtime_v2(
+            REPO_ROOT,
+            check_metrics_api=False,
+            modules_to_inspect=["fake_external_mod"],
+        )
+
+    # 5. Fresh Python subprocess kernel executes runtime check cleanly
+    cmd = [
+        sys.executable,
+        "-c",
+        (
+            f"import sys; sys.path.insert(0, {str(REPO_ROOT)!r}); "
+            "from pathlib import Path; "
+            "from src.cranovision.training.runtime_checks_v2 import verify_notebook_runtime_v2; "
+            f"res = verify_notebook_runtime_v2(Path({str(REPO_ROOT)!r}), check_metrics_api=True, check_losses_api=True); "
+            "assert res['kernel_verified'] is True; "
+            "assert res['metrics_api_check']['default_hd95_penalty_mm'] == 337.0; "
+            "print('FRESH_KERNEL_OK')"
+        ),
+    ]
+    out = subprocess.check_output(cmd, text=True, timeout=60)
+    assert "FRESH_KERNEL_OK" in out
+
+
+def test_cloud_commit_pin_required_and_git_source_provenance() -> None:
+    """Cloud runtimes require explicit hex PINNED_COMMIT_SHA; provenance records dirty status & source SHA-256s."""
+    with pytest.raises(ValueError, match="PINNED_COMMIT_SHA"):
+        validate_cloud_commit_pin_v2("colab", None)
+    with pytest.raises(ValueError, match="PINNED_COMMIT_SHA"):
+        validate_cloud_commit_pin_v2("kaggle", "")
+    with pytest.raises(ValueError, match="PINNED_COMMIT_SHA"):
+        validate_cloud_commit_pin_v2("colab", "main")
+    with pytest.raises(RuntimeError, match="does not match"):
+        validate_cloud_commit_pin_v2("colab", "abec6dc7", actual_commit_sha="00000000deadbeef")
+
+    ok_cloud = validate_cloud_commit_pin_v2(
+        "kaggle", "abec6dc7", actual_commit_sha="abec6dc74643a7f0864b417ff43c696d19869ccf"
+    )
+    assert ok_cloud["pin_required"] is True
+    assert ok_cloud["commit_pin_verified"] is True
+
+    ok_local = validate_cloud_commit_pin_v2("local", None)
+    assert ok_local["pin_required"] is False
+    assert ok_local["commit_pin_verified"] is True
+
+    prov = get_git_provenance_v2(REPO_ROOT)
+    assert isinstance(prov["git_is_dirty"], bool)
+    assert isinstance(prov["dirty_tracked_files"], list)
+    assert isinstance(prov["untracked_files"], list)
+    assert isinstance(prov["dirty_or_untracked_in_src_or_tests"], list)
+    assert len(prov["combined_source_sha256"]) == 64
+    for rel in V2_PROVENANCE_SOURCE_FILES:
+        fp = prov["source_fingerprints"][rel]
+        assert isinstance(fp, str) and len(fp) == 64
+
+
+def test_micro_overfit_consistent_final_state_and_nonfinite_handling(tmp_path: Path) -> None:
+    """Final reported loss, Dice, and prediction match the exact final eval() model state; NaN/empty handled safely."""
+    model = build_attention_unet_v2(_tiny_smoke_config(), seed=314)
+    loss_fn = SoftmaxDiceCELossV2(DiceCELossConfigV2())
+    x, y = _make_synthetic_batch(shape=(32, 32, 32), batch_size=1, seed=314)
+
+    res = run_micro_overfit_v2(
+        model=model,
+        loss_fn=loss_fn,
+        fixed_image_batch=x,
+        fixed_label_batch=y,
+        config=MicroOverfitConfigV2(
+            enabled=True, n_steps=5, lr=1e-2, min_relative_loss_drop=0.0, min_nonempty_dice_gain=0.0
+        ),
+        device=torch.device("cpu"),
+    )
+    assert res["all_steps_finite"] is True
+    assert res["final_state_evaluated"] is True
+    assert res["history"][0]["step"] == 0
+    assert res["history"][-1]["step"] == 5
+
+    # Independent re-evaluation of the returned final model state must match identically
+    model.eval()
+    with torch.no_grad():
+        logits_check = model(x)
+        loss_check = float(loss_fn(logits_check, y).item())
+        pred_check = logits_to_labels_v2(logits_check).cpu()
+        dice_check, _ = _mean_nonempty_target_dice(pred_check, y)
+
+    assert abs(loss_check - res["final_loss"]) <= 1e-6
+    assert torch.equal(pred_check, res["final_pred_labels"])
+    assert abs(round(dice_check, 4) - res["final_nonempty_target_dice"]) <= 1e-4
+
+    # Non-finite input / step-0 failure must NOT raise IndexError
+    x_nan = x.clone()
+    x_nan[0, 0, 0, 0, 0] = float("nan")
+    nan_res = run_micro_overfit_v2(
+        model=build_attention_unet_v2(_tiny_smoke_config(), seed=314),
+        loss_fn=loss_fn,
+        fixed_image_batch=x_nan,
+        fixed_label_batch=y,
+        config=MicroOverfitConfigV2(enabled=True, n_steps=5),
+        device=torch.device("cpu"),
+    )
+    assert nan_res["all_steps_finite"] is False
+    assert nan_res["n_steps_completed"] == 0
+    assert nan_res["history"] == []
+    assert nan_res["predeclared_criteria_met"] is False
+    assert nan_res["final_state_evaluated"] is False
+    assert nan_res["final_pred_labels"] is None
+    assert nan_res["failure_reason"] is not None
+
+    with pytest.raises(ValueError, match="empty"):
+        plot_micro_overfit_curves_v2(nan_res, tmp_path / "should_not_exist.png")
+
+
+def test_smoke_acceptance_deliberately_failing_criteria_and_skipped_checks() -> None:
+    """Overall PASS requires every enabled check (incl. micro-overfit criteria); skipped checks listed separately."""
+    passing_single = {"all_passed": True}
+    passing_resume = {"all_passed": True, "verification_scope": "fixed_batch_next_update_and_sampler_epoch_only"}
+    passing_sw = {
+        "image_only_inference": True,
+        "sliding_window_stats": {"eval_mode_enforced": True, "min_voxel_coverage": 1},
+        "native_geometry_verified": {
+            "matches_input_shape": True,
+            "matches_input_axcodes": True,
+            "affine_max_diff": 0.0,
+        },
+    }
+
+    # 1. Deliberately impossible micro-overfit criteria MUST cause overall FAIL
+    model = build_attention_unet_v2(_tiny_smoke_config(), seed=404)
+    loss_fn = SoftmaxDiceCELossV2(DiceCELossConfigV2())
+    x, y = _make_synthetic_batch(shape=(32, 32, 32), batch_size=1, seed=404)
+    failing_overfit = run_micro_overfit_v2(
+        model=model,
+        loss_fn=loss_fn,
+        fixed_image_batch=x,
+        fixed_label_batch=y,
+        config=MicroOverfitConfigV2(
+            enabled=True,
+            n_steps=2,
+            lr=1e-4,
+            min_relative_loss_drop=0.99,
+            min_nonempty_dice_gain=0.99,
+        ),
+        device=torch.device("cpu"),
+    )
+    assert failing_overfit["skipped"] is False
+    assert failing_overfit["predeclared_criteria_met"] is False
+
+    acc_fail = evaluate_smoke_test_acceptance_v2(
+        data_validation_passed=True,
+        single_batch_result=passing_single,
+        checkpoint_resume_result=passing_resume,
+        sliding_window_result=passing_sw,
+        micro_overfit_result=failing_overfit,
+    )
+    assert acc_fail["overall_passed"] is False
+    assert acc_fail["overall_status"] == "FAIL"
+    assert acc_fail["failed_checks"] == ["micro_overfit"]
+    assert "micro_overfit" not in acc_fail["passed_checks"]
+    assert acc_fail["skipped_checks"] == []
+
+    # 2. Explicitly skipped micro-overfit -> overall PASS with micro_overfit in skipped_checks ONLY
+    skipped_overfit = run_micro_overfit_v2(
+        model=model,
+        loss_fn=loss_fn,
+        fixed_image_batch=x,
+        fixed_label_batch=y,
+        config=MicroOverfitConfigV2(enabled=False),
+        device=torch.device("cpu"),
+    )
+    acc_skip = evaluate_smoke_test_acceptance_v2(
+        data_validation_passed=True,
+        single_batch_result=passing_single,
+        checkpoint_resume_result=passing_resume,
+        sliding_window_result=passing_sw,
+        micro_overfit_result=skipped_overfit,
+    )
+    assert acc_skip["overall_passed"] is True
+    assert acc_skip["overall_status"] == "PASS"
+    assert acc_skip["failed_checks"] == []
+    assert acc_skip["skipped_checks"] == ["micro_overfit"]
+    assert "micro_overfit" not in acc_skip["passed_checks"]
+

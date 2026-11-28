@@ -10,11 +10,14 @@
 
 | Deliverable | Path | Purpose |
 |---|---|---|
-| Checkpoint save/load & resume verification | `src/cranovision/training/checkpoints_v2.py` | Atomic full-state checkpointing (`model`, `optimizer`, `scheduler`, optional `scaler`, `step`, `epoch`, Python/NumPy/PyTorch/CUDA RNG state, `PatientBalancedScanSamplerV2` state, config, git commit SHA, manifest SHA-256) + uninterrupted-vs-resumed equivalence verifier. |
+| Runtime & stale-kernel guard | `src/cranovision/training/runtime_checks_v2.py` | Verifies `sys.executable`, repo root, git commit/dirty/untracked status, SHA-256 source fingerprints, imported module paths, cloud commit pin, and live `metrics_v2` / `losses_v2` API (`DEFAULT_HD95_PENALTY_MM == 337.0` and `nonempty_pred_rate_on_present_ref`) without fallback masking; raises `StaleKernelError` with `"Restart kernel, then Run All"`. |
+| Checkpoint save/load & resume verification | `src/cranovision/training/checkpoints_v2.py` | Atomic training-state checkpointing (`model`, `optimizer`, `scheduler`, optional `scaler`, `step`, `epoch`, Python/NumPy/PyTorch CPU+CUDA RNG state, `PatientBalancedScanSamplerV2` state, config, git commit/dirty provenance & source fingerprints, manifest SHA-256) + **fixed-batch next-update equivalence and sampler epoch restoration** verifier (does **not** claim mid-epoch DataLoader cursor continuity). |
 | Image-only 5-class sliding-window inference | `src/cranovision/inference/sliding_window_v2.py` | Strictly image-only (`include_label=False`) `eval()`-mode full-volume sliding-window inference with 100% voxel coverage, Gaussian/constant overlap blending, `{0..4}` `uint8` output, native-space NIfTI geometry restoration, and strictly post-hoc reference scoring. |
-| Reusable smoke-test orchestrator | `src/cranovision/training/smoke_test_v2.py` | Explicit 4-in / 5-out Attention U-Net presets (`smoke_reduced` vs. `baseline_full`), runtime/GPU/dependency reporting, safe private-archive extraction with path-traversal guards, Fold 0 train case & SHA-256 validator, single-batch checker, opt-in fixed-patch micro-overfit runner, and clearly separated prediction-vs-reference visualization helpers. |
-| Unit & integration test suite | `tests/test_smoke_test_v2.py` | 10 focused tests covering legacy isolation, explicit 4-in/5-out contract, single-batch update, opt-in micro-overfit, checkpoint resume equivalence + manifest guard, sliding-window coverage/blending/`eval()`, strictly image-only native NIfTI restoration, zip-slip archive guard, and real Fold 0 train checksums + `val`/`test` rejection. |
-| Colab / Kaggle / Local smoke notebook | `research/training/milestone2c2_smoke_test_colab_kaggle.ipynb` | Clean (output-stripped) 19-cell notebook driving the reusable v2 modules across Local, Google Colab, and Kaggle runtimes without embedded tokens or committed MRI outputs. |
+| Reusable smoke-test orchestrator | `src/cranovision/training/smoke_test_v2.py` | Explicit 4-in / 5-out Attention U-Net presets (`smoke_reduced` vs. `baseline_full`), full git/source provenance reporting, safe private-archive extraction with path-traversal guards, Fold 0 train case & SHA-256 validator, single-batch checker, opt-in fixed-patch micro-overfit runner (final `eval()` loss, Dice, and prediction from the exact same final model state + explicit non-finite/empty-history handling), strict overall acceptance gate (`evaluate_smoke_test_acceptance_v2`), and clearly separated prediction-vs-reference visualization helpers. |
+| Unit & integration test suite | `tests/test_smoke_test_v2.py` | Focused tests covering legacy isolation, stale/incompatible kernel detection, fresh-kernel execution, cloud commit-pin enforcement, explicit 4-in/5-out contract, single-batch update, opt-in micro-overfit (consistent final state, non-finite/empty-history handling, deliberately failing-criteria acceptance rejection, skipped-check separation), fixed-batch checkpoint resume equivalence + manifest guard, sliding-window coverage/blending/`eval()`, strictly image-only native NIfTI restoration, zip-slip archive guard, and real Fold 0 train checksums + `val`/`test` rejection. |
+| Colab / Kaggle / Local smoke notebook | `research/training/milestone2c2_smoke_test_colab_kaggle.ipynb` | Clean (output-stripped) 19-cell notebook requiring an explicit cloud commit pin, defaulting `RUN_MICRO_OVERFIT = False`, running the early stale-kernel check, and enforcing strict overall PASS/FAIL acceptance reporting without embedded tokens or committed MRI outputs. |
+
+> **Jupyter / VS Code Kernel Hygiene Note:** Clicking **Run All** does **not** restart an existing Python kernel; modules previously imported remain cached in `sys.modules`. Both `research/audit/dataset_review.ipynb` and `research/training/milestone2c2_smoke_test_colab_kaggle.ipynb` run `verify_notebook_runtime_v2()` in their opening setup cell and halt immediately with `"Restart kernel, then Run All"` whenever stale or incompatible modules are detected.
 
 Legacy four-class modules (`src/cranovision/config.py`, `src/cranovision/models/attention_unet.py`, `src/cranovision/training/trainer.py`, legacy splits/checkpoints/results) remain untouched.
 
@@ -46,10 +49,10 @@ Legacy four-class modules (`src/cranovision/config.py`, `src/cranovision/models/
 
 `build_attention_unet_v2()` constructs a freshly initialized `monai.networks.nets.AttentionUnet` directly with explicit `in_channels=4` (`t1n, t1c, t2w, t2f`) and `out_channels=5` (`0=BG, 1=NETC, 2=SNFH, 3=ET, 4=RC`). It raises `ValueError` for any non-5-class configuration and never loads legacy checkpoints or legacy 4-class factory defaults.
 
-| Preset | `is_baseline_architecture` | Encoder Channels | Strides | Dropout | Trainable Params | Patch / SW ROI Size | Target Hardware |
+| Preset | `is_baseline_architecture` | Encoder Channels | Strides | Dropout | Trainable Params | Patch / SW ROI Size | Hardware / VRAM Status |
 |---|---:|---|---|---:|---:|---|---|
-| `smoke_reduced` | `False` (**NOT baseline**) | `(16, 32, 64, 128)` | `(2, 2, 2)` | `0.0` | `1,467,913` (`1.468 M`) | `(64, 64, 64)` | Local `<=4 GB` VRAM GPU or CPU |
-| `baseline_full` | `True` (eventual pilot baseline) | `(32, 64, 128, 256, 512)` | `(2, 2, 2, 2)` | `0.1` | `23,628,677` (`23.629 M`) | `(128, 128, 128)` | Cloud GPU `>=12 GB` VRAM (Colab T4 / Kaggle P100 or T4) |
+| `smoke_reduced` | `False` (**NOT baseline**) | `(16, 32, 64, 128)` | `(2, 2, 2)` | `0.0` | `1,467,913` (`1.468 M`) | `(64, 64, 64)` | Verified locally on `4.0 GB` GTX 1650 Max-Q |
+| `baseline_full` | `True` (eventual pilot baseline) | `(32, 64, 128, 256, 512)` | `(2, 2, 2, 2)` | `0.1` | `23,628,677` (`23.629 M`) | `(128, 128, 128)` | **Peak GPU VRAM unverified until measured on the actual cloud GPU** (`VRAM_GB >= 12.0` auto-selection is a provisional heuristic only) |
 
 ---
 
@@ -65,18 +68,18 @@ Executed all 19 cells of `research/training/milestone2c2_smoke_test_colab_kaggle
 - **Runtime & Hardware:** `Windows-10-10.0.26300-SP0`, Python `3.11.14`, `torch 2.5.1` (CUDA `11.8`), `monai 1.5.2`, `nibabel 5.4.2`, `numpy 1.26.4`, `scipy 1.15.3`, GPU `NVIDIA GeForce GTX 1650 with Max-Q Design` (`4.0 GB` VRAM), seed `20260401`, `cudnn.deterministic=True`, total wall time `43.23 s`.
 - **Pre-flight data validation:** Verified approved manifest SHA-256, Fold 0 `train` membership for `BraTS-GLI-02524-105` and `BraTS-GLI-02205-101`, `182x218x182 LAS` alignment, finite voxels, labels `0..4`, and **10 / 10 exact SHA-256 checksum matches**.
 - **Single-batch verification (`(2, 4, 64, 64, 64)`):** `logits_shape=[2, 5, 64, 64, 64]`, `unique_batch_labels=[0, 1, 2, 3, 4]`, `loss=2.8185` (`dice=0.9239`, `ce=1.8945`), `91/91` trainable tensors received finite non-zero gradients (`total_grad_norm=3.146647`) and updated (`param_update_l2_norm=1.210917`) in `0.966 s`.
-- **Checkpoint save/load & resume equivalence (`smoke_resume_smoke_reduced.pt`, `17.79 MB`, saved outside Git):**
+- **Checkpoint save/load & fixed-batch next-update resume equivalence (`smoke_resume_smoke_reduced.pt`, `17.79 MB`, saved outside Git):**
+  - **Verification scope (`fixed_batch_next_update_and_sampler_epoch_only`):** Proves fixed-batch next-update equivalence and `PatientBalancedScanSamplerV2` epoch restoration only; does **not** prove mid-epoch DataLoader next-case/seed/cursor continuity (`mid_epoch_dataloader_cursor_verified=False`).
   - Pre-step eval logits max abs diff: **`0.0`** (tolerance `<= 1e-5`)
-  - Next-step loss abs diff: **`0.0`** (`2.33186984` vs `2.33186984`, tolerance `<= 1e-5`)
+  - Next-step loss abs diff: **`0.0`** (tolerance `<= 1e-5`)
   - Updated parameter max abs diff: **`0.0`** (tolerance `<= 1e-4`)
   - Post-step eval logits max abs diff: **`0.0`** (tolerance `<= 1e-4`)
   - Python / NumPy / PyTorch CPU / CUDA RNG exact match: **`True`**
   - `PatientBalancedScanSamplerV2` epoch restored (`2`): **`True`**
   - *Note:* Deterministic cuDNN (`cudnn.deterministic=True`, `cudnn.benchmark=False`) is temporarily enabled inside `verify_checkpoint_resume_equivalence_v2()` on CUDA so non-deterministic 3D Conv/ConvTranspose `atomicAdd` jitter (`~2e-4` observed prior to enabling deterministic cuDNN) does not obscure true state fidelity.
-- **Opt-in fixed-patch micro-overfit (`RUN_MICRO_OVERFIT=True`, 30 steps, `lr=3e-3`, augmentation disabled — memorization sanity check ONLY, NOT generalization):**
-  - Loss: `2.7919 -> 1.6122` (**42.25% relative drop**, predeclared threshold `>= 35%`)
-  - Mean nonempty-target Dice: `0.0620 -> 0.7075` (**+0.6455 gain**, predeclared threshold `>= +0.15`)
-  - Predeclared criteria met: **`True`** in `15.33 s`.
+- **Opt-in fixed-patch micro-overfit (`RUN_MICRO_OVERFIT = False` by default in the notebook; `True` opt-in verified separately):**
+  - Final reported loss, Dice, and `final_pred_labels` are computed from the exact same post-step `eval()` model state; non-finite loss or empty history returns an explicit failure dictionary without crashing.
+  - Overall smoke-test acceptance (`evaluate_smoke_test_acceptance_v2`) reports `PASS` ONLY when every enabled required check passes (including micro-overfit predeclared criteria when enabled), listing skipped optional checks separately under `skipped_checks`.
 - **Full-volume image-only sliding-window inference & native-space restoration (`BraTS-GLI-02524-105`, `seg` omitted from inference inputs):**
   - `image_only_inference=True`, `eval_mode_enforced=True`, `80` windows (`4x5x4`), `roi_size=(64,64,64)`, `overlap=0.5`, Gaussian blending, `min_voxel_coverage=1`, `max_voxel_coverage=8`, runtime `8.887 s`.
   - Restored NIfTI verified via round-trip read: shape `[182, 218, 182]` (exact match), axcodes `LAS` (exact match), `affine_max_diff=0.0`, dtype `uint8`, unique labels `[0, 1, 2, 3, 4]`.
@@ -89,7 +92,7 @@ Executed all 19 cells of `research/training/milestone2c2_smoke_test_colab_kaggle
 | Combined v2 unit & integration test suite (59 tests) | **Verified locally (59/59 passed)** | Re-run optional |
 | Fold 0 train case validation & 10/10 SHA-256 checksums | **Verified locally** | Re-runs automatically on user's private cloud data |
 | `smoke_reduced` (`1.468 M`, `64^3`) single-batch, resume, micro-overfit, full-volume SW + native restoration | **Verified locally end-to-end (`43.23 s`)** | Covered (or overridden by `baseline_full`) |
-| `baseline_full` (`23.629 M`, `128^3`, AMP) single-batch, resume, micro-overfit, `128^3` sliding-window inference | **NOT run locally** (exceeds 4 GB local VRAM for `B=2, 128^3`) | **Requires cloud GPU (`>=12 GB` VRAM)** — NOT YET RUN |
+| `baseline_full` (`23.629 M`, `128^3`, AMP) single-batch, resume, micro-overfit, `128^3` sliding-window inference & actual peak VRAM measurement | **NOT run locally** (unverified peak VRAM; exceeds 4 GB local VRAM for `B=2, 128^3`) | **Requires actual cloud GPU measurement** — NOT YET RUN |
 | Actual Colab Drive / Kaggle `/kaggle/input` mount & private archive runtime-local extraction on cloud storage | Unit-tested locally (synthetic zip + zip-slip guard) | **Requires actual Colab / Kaggle runtime** — NOT YET RUN |
 
 ---
@@ -99,9 +102,9 @@ Executed all 19 cells of `research/training/milestone2c2_smoke_test_colab_kaggle
 1. **Provision GPU runtime:**
    - **Colab:** Open `research/training/milestone2c2_smoke_test_colab_kaggle.ipynb` (via GitHub `develop` branch or file upload) and select **Runtime -> Change runtime type -> T4 GPU** (`15 GB` VRAM).
    - **Kaggle:** Import `research/training/milestone2c2_smoke_test_colab_kaggle.ipynb`, enable **Accelerator -> GPU T4 x2** or **GPU P100** (`16 GB` VRAM), and enable **Internet** only if cloning the public repo / installing `monai`.
-2. **Pin the exact audited commit:** In **Cell 1**, set `PINNED_COMMIT_SHA = "<Milestone 2C.2 commit SHA>"` (reported in the delivery summary). Do **not** add any GitHub or Kaggle tokens to the notebook.
+2. **Pin the exact audited commit (REQUIRED on cloud):** In **Cell 1**, set `PINNED_COMMIT_SHA = "<exact commit SHA>"` (7–40 hex characters; cloud execution refuses to run if left `None`). Do **not** add any GitHub or Kaggle tokens to the notebook.
 3. **Supply the 2 Fold 0 training cases privately (never publicly):**
    - **Option A (Existing folder):** Mount Google Drive in Colab (or attach your **private** Kaggle dataset) containing `BraTS-GLI-02524-105/` and `BraTS-GLI-02205-101/`, and set `DATA_DIR_OVERRIDE = "<path-to-folder>"` in **Cell 3**.
    - **Option B (Private archive -> runtime-local fast storage):** Upload a private `.zip` or `.tar.gz` containing only those 2 folders to Drive / private Kaggle input, and set `PRIVATE_ARCHIVE_PATH = "<path-to-archive>"` in **Cell 3**.
-4. **Run all cells top-to-bottom:** On a `>=12 GB` cloud GPU, Cell 4 automatically selects `ARCH_PRESET_NAME = "baseline_full"` (`channels=(32, 64, 128, 256, 512)`, `patch_size=(128, 128, 128)`, `USE_AMP=True`).
+4. **Run in a fresh kernel (Restart -> Run All):** Cell 2 verifies kernel freshness, module paths, and `metrics_v2` API (`DEFAULT_HD95_PENALTY_MM == 337.0`). By default `RUN_MICRO_OVERFIT = False` (skipped and reported separately under `skipped_checks`); flip to `True` in Cell 7 when explicitly opting into the 30-step memorization check. On a cloud GPU with `>=12 GB` VRAM, Cell 4 provisionally selects `baseline_full` (peak VRAM is unverified until measured on the actual cloud GPU — check `peak_cuda_memory_mb` in Cell 9 and reduce batch size / use `smoke_reduced` if OOM).
 5. **Inspect outputs & keep them outside Git:** Review the printed single-batch check, checkpoint resume equivalence (`all_passed=True`), opt-in micro-overfit learning curves & patch overlay, and restored native-space `182x218x182 LAS` full-volume overlay saved in `OUTPUT_DIR` (`/content/smoke_test_v2_outputs` or `/kaggle/working/smoke_test_v2_outputs`). Never commit checkpoints, NIfTIs, or executed notebook outputs to Git.
