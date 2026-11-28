@@ -81,6 +81,10 @@ notebooks/
 # executed outputs/embedded MRI previews are stripped before committing).
 !research/audit/dataset_review.ipynb
 
+# Exception: Milestone 2C.2 Colab/Kaggle smoke-test notebook (clean source only;
+# executed outputs/embedded MRI previews are stripped before committing).
+!research/training/milestone2c2_smoke_test_colab_kaggle.ipynb
+
 # ---------------------------------------------------------------------------
 # Node / Next.js  (frontend/node_modules is ~800 MB, .next ~75 MB)
 # package-lock.json IS tracked here so installs are reproducible.
