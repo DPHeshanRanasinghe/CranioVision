@@ -26,6 +26,7 @@ data/*
 data/splits/*
 !data/splits/data_split.json
 !data/splits/brats_gli_2024_5fold_patient_grouped_v1.json
+!data/splits/brats_gli_2024_cohort_checksums_v1.json
 
 # ---------------------------------------------------------------------------
 # Trained models and checkpoints (~455 MB — distributed out of band)
@@ -88,6 +89,10 @@ notebooks/
 # Exception: Milestone 2C.3 full-size Attention U-Net capacity-check notebook
 # (clean source only; executed outputs are stripped before committing).
 !research/training/milestone2c3_capacity_check_colab_kaggle.ipynb
+
+# Exception: Milestone 3A Fold 0 Attention U-Net pilot training notebook
+# (clean source only; executed outputs are stripped before committing).
+!research/training/milestone3a_fold0_pilot_colab_kaggle.ipynb
 
 # ---------------------------------------------------------------------------
 # Node / Next.js  (frontend/node_modules is ~800 MB, .next ~75 MB)
