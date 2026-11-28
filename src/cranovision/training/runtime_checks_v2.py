@@ -342,3 +342,155 @@ def verify_notebook_runtime_v2(
         "metrics_api_check": metrics_check,
         "kernel_verified": True,
     }
+
+
+def _normalize_git_remote_url(url: str) -> str:
+    """Normalize a Git remote URL or local filesystem repo path for comparison."""
+    raw = str(url).strip()
+    if "://" in raw or raw.startswith("git@"):
+        norm = raw.rstrip("/")
+        if norm.endswith(".git"):
+            norm = norm[:-4]
+        return norm.lower()
+    # Local path remote (e.g. bare repo in tests)
+    p = Path(raw).resolve()
+    return str(p).lower()
+
+
+def _is_git_checkout(path: Path) -> bool:
+    """Return True if ``path`` is the root of a valid Git work tree (independent of module files)."""
+    if not path.is_dir() or not (path / ".git").exists():
+        return False
+    out = _run_git(path, ["rev-parse", "--is-inside-work-tree"])
+    return out == "true"
+
+
+def bootstrap_repo_checkout_v2(
+    repo_root: Path,
+    *,
+    repo_url: str,
+    git_branch: str = "develop",
+    pinned_commit_sha: Optional[str] = None,
+    is_cloud: bool = False,
+    required_rel_path: str = "src/cranovision/training/capacity_check_v2.py",
+    loaded_modules: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Safely prepare a CranioVision Git checkout without deleting directories,
+    resetting local edits, or cleaning untracked files.
+
+    Behavior:
+      1. Enforces explicit 7-40 hex ``pinned_commit_sha`` when ``is_cloud=True``.
+      2. Detects an existing Git checkout independently of ``required_rel_path``.
+      3. Clones ONLY when ``repo_root`` is absent or an empty directory; rejects
+         conflicting non-Git files/directories clearly.
+      4. For an existing Git checkout:
+         - If dirty and checkout/pinning is requested: refuses without modifying
+           local changes.
+         - If clean and pinned: verifies ``origin`` remote matches ``repo_url``,
+           fetches, checks out ``pinned_commit_sha``, and confirms ``HEAD`` matches.
+      5. If project modules (``src.cranovision*`` / ``cranovision*``) are already
+         imported in ``sys.modules`` and checkout changed ``HEAD``, raises
+         ``StaleKernelError`` requiring a kernel restart before continuing.
+      6. Confirms ``repo_root / required_rel_path`` exists after checkout.
+    """
+    repo_root = Path(repo_root)
+    pin = None if pinned_commit_sha is None else str(pinned_commit_sha).strip()
+    if is_cloud:
+        if not pin or not _COMMIT_SHA_RE.fullmatch(pin):
+            raise ValueError(
+                f"Cloud execution requires an explicit 7-40 character hex PINNED_COMMIT_SHA; got {pinned_commit_sha!r}."
+            )
+    elif pin and not _COMMIT_SHA_RE.fullmatch(pin):
+        raise ValueError(
+            f"PINNED_COMMIT_SHA must be a 7-40 character hex git SHA when provided; got {pinned_commit_sha!r}."
+        )
+
+    mods_map = sys.modules if loaded_modules is None else loaded_modules
+    imported_project_mods = sorted(
+        m for m in mods_map
+        if m == "src.cranovision"
+        or m.startswith("src.cranovision.")
+        or m == "cranovision"
+        or m.startswith("cranovision.")
+    )
+
+    action = "existing_local_unchanged"
+    head_before: Optional[str] = None
+    head_after: Optional[str] = None
+
+    if _is_git_checkout(repo_root):
+        head_before = _run_git(repo_root, ["rev-parse", "HEAD"])
+        status_raw = _run_git(repo_root, ["status", "--porcelain"])
+        is_dirty = bool(status_raw and status_raw.strip())
+
+        if pin:
+            actual_remote = _run_git(repo_root, ["remote", "get-url", "origin"])
+            if not actual_remote or _normalize_git_remote_url(actual_remote) != _normalize_git_remote_url(repo_url):
+                raise RuntimeError(
+                    f"Existing Git checkout at {repo_root} has origin remote {actual_remote!r}, "
+                    f"which does not match expected {repo_url!r}. Refusing to overwrite or modify."
+                )
+            if is_dirty:
+                raise RuntimeError(
+                    f"Existing Git checkout at {repo_root} has uncommitted or untracked changes. "
+                    "Refusing to reset, clean, or overwrite local changes automatically; "
+                    "preserve or commit your local changes manually before checking out a pinned commit."
+                )
+            subprocess.run(["git", "fetch", "origin"], cwd=str(repo_root), check=True)
+            subprocess.run(["git", "checkout", pin], cwd=str(repo_root), check=True)
+            head_after = _run_git(repo_root, ["rev-parse", "HEAD"])
+            if not head_after or not head_after.lower().startswith(pin.lower()):
+                raise RuntimeError(
+                    f"Checked-out HEAD {head_after!r} does not match PINNED_COMMIT_SHA={pin!r}."
+                )
+            action = "fetched_and_checked_out_pin" if head_after != head_before else "verified_existing_pin"
+        else:
+            head_after = head_before
+            action = "existing_local_dirty_preserved" if is_dirty else "existing_local_clean"
+
+    elif not repo_root.exists() or (repo_root.is_dir() and not any(repo_root.iterdir())):
+        subprocess.run(
+            ["git", "clone", "--branch", git_branch, repo_url, str(repo_root)],
+            check=True,
+        )
+        if pin:
+            subprocess.run(["git", "checkout", pin], cwd=str(repo_root), check=True)
+        head_after = _run_git(repo_root, ["rev-parse", "HEAD"])
+        if pin and (not head_after or not head_after.lower().startswith(pin.lower())):
+            raise RuntimeError(
+                f"Cloned HEAD {head_after!r} does not match PINNED_COMMIT_SHA={pin!r}."
+            )
+        action = "cloned_fresh"
+    else:
+        raise RuntimeError(
+            f"Conflicting non-Git path at {repo_root}: destination exists and is non-empty, "
+            "but is not a Git repository. Refusing to delete or overwrite files automatically."
+        )
+
+    head_changed = bool(head_before is not None and head_after is not None and head_before != head_after)
+    if head_changed and imported_project_mods:
+        raise StaleKernelError(
+            f"Checkout updated HEAD from {head_before[:12]} to {head_after[:12]}, "
+            f"but project modules are already imported in this kernel ({len(imported_project_mods)} modules, "
+            f"e.g. {imported_project_mods[:5]}).\n\n{RESTART_KERNEL_INSTRUCTION}"
+        )
+
+    req_file = repo_root / required_rel_path
+    if not req_file.is_file():
+        raise FileNotFoundError(
+            f"Required module not found after checkout: {req_file}. "
+            f"Confirm PINNED_COMMIT_SHA ({pin or head_after}) includes {required_rel_path}."
+        )
+
+    return {
+        "repo_root": str(repo_root.resolve()),
+        "action": action,
+        "head_before": head_before,
+        "head_after": head_after,
+        "head_changed": head_changed,
+        "pinned_commit_sha": pin,
+        "required_module_exists": True,
+        "required_module_path": str(req_file.resolve()),
+        "imported_project_modules_before_check": imported_project_mods,
+    }

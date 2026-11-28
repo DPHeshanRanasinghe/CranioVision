@@ -6,6 +6,8 @@ Immutable Prior Colab Evidence Verification (v2).
 from __future__ import annotations
 
 import ast
+import json
+import subprocess
 from pathlib import Path
 
 import nibabel as nib
@@ -28,6 +30,10 @@ from src.cranovision.training.capacity_check_v2 import (
     run_training_step_capacity_probe_v2,
 )
 from src.cranovision.training.losses_v2 import DiceCELossConfigV2, SoftmaxDiceCELossV2
+from src.cranovision.training.runtime_checks_v2 import (
+    StaleKernelError,
+    bootstrap_repo_checkout_v2,
+)
 from src.cranovision.training.smoke_test_v2 import (
     ATTENTION_UNET_PRESETS_V2,
     DATASET_DOWNLOAD_PROVENANCE,
@@ -322,3 +328,184 @@ def test_honest_oom_recording_without_silent_fallback_and_bs2_gating(monkeypatch
     # Cleanup helper returns cleanly on CPU/GPU
     mem = release_gpu_memory_v2(torch.device("cpu"))
     assert mem == {"allocated_mb": None, "reserved_mb": None}
+
+
+def _make_bare_remote_with_two_commits(tmp_path: Path):
+    """
+    Create a local bare Git remote with:
+      - commit_old on 'develop': has src/cranovision/__init__.py ONLY (missing capacity_check_v2.py)
+      - commit_new on 'develop': adds src/cranovision/training/capacity_check_v2.py
+    """
+    bare = tmp_path / "origin_remote.git"
+    work = tmp_path / "seed_work"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "init", "-b", "develop", str(work)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(work), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(work), check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=str(work), check=True)
+
+    (work / "src" / "cranovision").mkdir(parents=True)
+    (work / "src" / "cranovision" / "__init__.py").write_text("# old commit\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(work), check=True)
+    subprocess.run(["git", "commit", "-m", "old commit without capacity module"], cwd=str(work), check=True, stdout=subprocess.DEVNULL)
+    commit_old = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(work), text=True).strip()
+
+    (work / "src" / "cranovision" / "training").mkdir(parents=True)
+    (work / "src" / "cranovision" / "training" / "capacity_check_v2.py").write_text("# new capacity module\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(work), check=True)
+    subprocess.run(["git", "commit", "-m", "add capacity_check_v2"], cwd=str(work), check=True, stdout=subprocess.DEVNULL)
+    commit_new = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(work), text=True).strip()
+
+    subprocess.run(["git", "push", "-u", "origin", "develop"], cwd=str(work), check=True, stderr=subprocess.DEVNULL)
+    return bare, commit_old, commit_new
+
+
+def _load_notebook_bootstrap_fn():
+    """Extract the standalone bootstrap_repo_cell function directly from the Milestone 2C.3 notebook Cell 1."""
+    nb_path = REPO_ROOT / "research" / "training" / "milestone2c3_capacity_check_colab_kaggle.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    cell_src = "".join(nb["cells"][2]["source"])
+    # Execute ONLY the definitions before REPO_ROOT = find_repo_root()
+    defs_only = cell_src.split("REPO_ROOT = find_repo_root()")[0]
+    ns = {}
+    exec(compile(defs_only, str(nb_path), "exec"), ns)
+    return ns["bootstrap_repo_cell"]
+
+
+@pytest.mark.parametrize("use_notebook_cell", [False, True])
+def test_bootstrap_fresh_older_clean_dirty_conflict_and_restart_guard(
+    tmp_path: Path, use_notebook_cell: bool
+) -> None:
+    """
+    Verify BOTH runtime_checks_v2.bootstrap_repo_checkout_v2 AND the live Cell 1
+    code extracted from milestone2c3_capacity_check_colab_kaggle.ipynb across:
+      1. Fresh destination (absent or empty directory) -> clones & checks out pin.
+      2. Older clean checkout missing capacity_check_v2.py -> fetches, checks out
+         pin, confirms HEAD & required module (never re-clones into non-empty dir).
+      3. Dirty checkout -> refuses clearly and preserves local modifications/files.
+      4. Conflicting non-Git directory -> rejects clearly without deleting files.
+      5. Wrong origin remote -> rejects clearly without modifying repo.
+      6. Already-imported CranioVision modules + HEAD change -> requires kernel restart.
+    """
+    bare, commit_old, commit_new = _make_bare_remote_with_two_commits(tmp_path)
+    fn = _load_notebook_bootstrap_fn() if use_notebook_cell else bootstrap_repo_checkout_v2
+
+    # 1. Fresh absent destination -> clones & checks out pinned new commit
+    fresh_dest = tmp_path / "fresh_clone"
+    res_fresh = fn(
+        fresh_dest,
+        repo_url=str(bare),
+        git_branch="develop",
+        pinned_commit_sha=commit_new,
+        is_cloud=True,
+        loaded_modules={},
+    )
+    assert res_fresh["action"] == "cloned_fresh"
+    assert res_fresh["head_after"] == commit_new
+    assert res_fresh["required_module_exists"] is True
+    assert (fresh_dest / "src" / "cranovision" / "training" / "capacity_check_v2.py").is_file()
+
+    # 1b. Fresh EMPTY existing directory -> also clones cleanly
+    empty_dest = tmp_path / "empty_existing_dir"
+    empty_dest.mkdir()
+    res_empty = fn(
+        empty_dest,
+        repo_url=str(bare),
+        git_branch="develop",
+        pinned_commit_sha=commit_new,
+        is_cloud=True,
+        loaded_modules={},
+    )
+    assert res_empty["action"] == "cloned_fresh"
+    assert res_empty["head_after"] == commit_new
+
+    # 2. Existing older clean checkout missing capacity_check_v2.py -> fetches & checks out pin
+    older_dest = tmp_path / "older_clean_checkout"
+    subprocess.run(["git", "clone", "--branch", "develop", str(bare), str(older_dest)], check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "checkout", commit_old], cwd=str(older_dest), check=True, stderr=subprocess.DEVNULL)
+    assert not (older_dest / "src" / "cranovision" / "training" / "capacity_check_v2.py").exists()
+
+    res_older = fn(
+        older_dest,
+        repo_url=str(bare),
+        git_branch="develop",
+        pinned_commit_sha=commit_new,
+        is_cloud=True,
+        loaded_modules={},
+    )
+    assert res_older["action"] == "fetched_and_checked_out_pin"
+    assert res_older["head_before"] == commit_old
+    assert res_older["head_after"] == commit_new
+    assert res_older["head_changed"] is True
+    assert (older_dest / "src" / "cranovision" / "training" / "capacity_check_v2.py").is_file()
+
+    # 3. Dirty checkout -> refuses clearly and preserves local edits & untracked files
+    dirty_dest = tmp_path / "dirty_checkout"
+    subprocess.run(["git", "clone", "--branch", "develop", str(bare), str(dirty_dest)], check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "checkout", commit_old], cwd=str(dirty_dest), check=True, stderr=subprocess.DEVNULL)
+    sentinel = dirty_dest / "my_local_notes.txt"
+    sentinel.write_text("do not delete me\n", encoding="utf-8")
+    init_file = dirty_dest / "src" / "cranovision" / "__init__.py"
+    init_file.write_text("# local edit\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="uncommitted or untracked changes"):
+        fn(
+            dirty_dest,
+            repo_url=str(bare),
+            git_branch="develop",
+            pinned_commit_sha=commit_new,
+            is_cloud=True,
+            loaded_modules={},
+        )
+    # Local changes must be 100% preserved
+    assert sentinel.read_text(encoding="utf-8") == "do not delete me\n"
+    assert init_file.read_text(encoding="utf-8") == "# local edit\n"
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(dirty_dest), text=True).strip() == commit_old
+
+    # 4. Conflicting non-Git directory -> rejects clearly without deleting files
+    conflict_dir = tmp_path / "non_git_conflict"
+    conflict_dir.mkdir()
+    keep_file = conflict_dir / "existing_user_file.txt"
+    keep_file.write_text("keep intact\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="Conflicting non-Git path"):
+        fn(
+            conflict_dir,
+            repo_url=str(bare),
+            git_branch="develop",
+            pinned_commit_sha=commit_new,
+            is_cloud=True,
+            loaded_modules={},
+        )
+    assert keep_file.read_text(encoding="utf-8") == "keep intact\n"
+
+    # 5. Wrong origin remote -> rejects clearly
+    wrong_remote_dest = tmp_path / "wrong_remote"
+    subprocess.run(["git", "clone", "--branch", "develop", str(bare), str(wrong_remote_dest)], check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "remote", "set-url", "origin", "https://github.com/other/OtherRepo.git"], cwd=str(wrong_remote_dest), check=True)
+    with pytest.raises(RuntimeError, match="origin remote"):
+        fn(
+            wrong_remote_dest,
+            repo_url=str(bare),
+            git_branch="develop",
+            pinned_commit_sha=commit_new,
+            is_cloud=True,
+            loaded_modules={},
+        )
+
+    # 6. Already-imported CranioVision modules when checkout changes HEAD -> requires kernel restart!
+    restart_dest = tmp_path / "restart_guard_checkout"
+    subprocess.run(["git", "clone", "--branch", "develop", str(bare), str(restart_dest)], check=True, stderr=subprocess.DEVNULL)
+    subprocess.run(["git", "checkout", commit_old], cwd=str(restart_dest), check=True, stderr=subprocess.DEVNULL)
+
+    expected_exc = RuntimeError if use_notebook_cell else StaleKernelError
+    with pytest.raises(expected_exc, match="Restart"):
+        fn(
+            restart_dest,
+            repo_url=str(bare),
+            git_branch="develop",
+            pinned_commit_sha=commit_new,
+            is_cloud=True,
+            loaded_modules={"src.cranovision.training.smoke_test_v2": object()},
+        )
+
