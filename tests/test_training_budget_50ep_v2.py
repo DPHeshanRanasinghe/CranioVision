@@ -22,6 +22,8 @@ Covers:
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any, Dict
 
@@ -45,10 +47,12 @@ from src.cranovision.training.norm_ablation_v2 import (
     evaluate_ablation_run_diagnostics_v2,
     verify_50ep_budget_parity_v2,
 )
+from src.cranovision.analysis.dataset_audit import compute_file_sha256
 from src.cranovision.training.pilot_train_v2 import (
     EarlyStoppingTrackerV2,
     Fold0PilotConfigV2,
     run_fold0_pilot_v2,
+    stage_resumed_run_directory_v2,
     validate_resume_compatibility_v2,
 )
 
@@ -577,3 +581,247 @@ def test_uninterrupted_versus_resumed_early_stopping_equivalence(tmp_path: Path)
     assert comp_es["m3d_epochs_completed"] == 3
     assert comp_es["m3d_latest_checkpoint_role"] == "last_completed_checkpoint"
     assert "last_completed_checkpoint" in str(comp_es["partial_run_warning"])
+
+
+def test_fresh_session_resume_from_readonly_source_preserves_best_and_handles_early_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Regression test for fresh Kaggle session resume (read-only attached source
+    folder -> fresh writable destination folder):
+      1. Resumes without subsequently improving the previous best score.
+      2. Confirms original best.pt and best_val_summary.json remain intact and
+         byte-identical in the fresh destination (and post-eval diagnostics work).
+      3. Confirms last.pt, cosine LR schedule (fixed T_max), and early-stopping
+         patience state advance cleanly while the read-only source stays untouched.
+      4. Rejects orphaned external resume_from, conflicting destination artifacts,
+         and incompatible schedule/run_id/patience configs before copying.
+      5. Resuming an already-early-stopped read-only source into a fresh folder
+         preserves all checkpoints/summaries and executes 0 additional epochs.
+    """
+    import src.cranovision.training.pilot_train_v2 as pt_mod
+
+    data_dir = tmp_path / "data"
+    train_cases = [
+        _write_synthetic_case(data_dir, "BraTS-SYN-0001-101", partition="train", seed=41),
+        _write_synthetic_case(data_dir, "BraTS-SYN-0002-101", partition="train", seed=42),
+    ]
+    val_cases = [
+        _write_synthetic_case(data_dir, "BraTS-SYN-0003-101", partition="val", seed=43),
+        _write_synthetic_case(data_dir, "BraTS-SYN-0004-101", partition="val", seed=44),
+    ]
+
+    pp_cfg = PreprocessConfigV2(pad_divisor=16, min_spatial_size=(32, 32, 32))
+    samp_cfg = PatchSamplingConfigV2(patch_size=(32, 32, 32))
+    aug_cfg = AugmentationConfigV2(enabled=False)
+
+    # Fixed T_max=6, patience=2, min_delta=0.002
+    cfg = Fold0PilotConfigV2(
+        run_id="syn_fresh_kaggle_resume",
+        run_training=True,
+        model_preset="smoke_reduced_instancenorm",
+        patch_size=(32, 32, 32),
+        max_epochs=6,
+        samples_per_epoch=2,
+        use_amp=False,
+        seed=202,
+        num_workers=0,
+        pin_memory=False,
+        early_stopping_enabled=True,
+        early_stopping_patience=2,
+        early_stopping_min_delta=0.002,
+        sw_roi_size=(32, 32, 32),
+        sw_overlap=0.25,
+        val_n_bootstrap=10,
+        preprocess_config=pp_cfg,
+        sampling_config=samp_cfg,
+        aug_config=aug_cfg,
+    )
+
+    # Deterministic validation scores so epoch 0 is strictly the highest best (0.750),
+    # and resumed epochs 1 (0.700) and 2 (0.690) NEVER beat epoch 0 and trigger early stop!
+    orig_eval = pt_mod.evaluate_inner_validation_v2
+    score_by_epoch = {0: 0.750, 1: 0.700, 2: 0.690, 3: 0.680}
+
+    def _controlled_eval(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        res = orig_eval(*args, **kwargs)
+        ep_idx = int(kwargs["seed"]) - int(cfg.seed)
+        if ep_idx in score_by_epoch:
+            res["selection_score"] = score_by_epoch[ep_idx]
+        return res
+
+    monkeypatch.setattr(pt_mod, "evaluate_inner_validation_v2", _controlled_eval)
+
+    def _set_tree_readonly(root: Path, readonly: bool) -> None:
+        mode = stat.S_IREAD if readonly else (stat.S_IREAD | stat.S_IWRITE)
+        for p in root.rglob("*"):
+            if p.is_file():
+                os.chmod(p, mode)
+
+    cache_dir = tmp_path / "cache"
+    src_dir = tmp_path / "session1_attached_readonly"
+    dst_dir = tmp_path / "session2_fresh_working"
+    dst_stopped_dir = tmp_path / "session3_fresh_after_early_stop"
+    dst_conflict = tmp_path / "conflict_dest"
+
+    try:
+        # Session 1: train epoch 0 only -> best_epoch=0 (0.750), interrupted_partial
+        s1 = run_fold0_pilot_v2(
+            config=cfg,
+            data_dir=data_dir,
+            run_dir=src_dir,
+            cache_dir=cache_dir,
+            device=torch.device("cpu"),
+            max_epochs_this_session=1,
+            verbose_epoch_log=False,
+            train_case_dicts_override=train_cases,
+            val_case_dicts_override=val_cases,
+            allow_synthetic_override=True,
+        )
+        assert s1["run_metadata"]["run_status"] == "interrupted_partial"
+        assert s1["run_metadata"]["best_epoch"] == 0
+        assert s1["run_metadata"]["best_selection_score"] == pytest.approx(0.750)
+
+        # Snapshot source hashes and lock source files read-only (simulating /kaggle/input)
+        src_files = sorted(p.relative_to(src_dir).as_posix() for p in src_dir.rglob("*") if p.is_file())
+        src_hashes = {rel: compute_file_sha256(src_dir / rel) for rel in src_files}
+        orig_best_pt_sha = src_hashes["checkpoints/best.pt"]
+        orig_best_sum_sha = src_hashes["best_val_summary.json"]
+        orig_last_pt_sha = src_hashes["checkpoints/last.pt"]
+        _set_tree_readonly(src_dir, True)
+
+        # Guard A: Bare external resume_from into fresh dir without best.pt MUST be rejected
+        with pytest.raises(ValueError, match="resume_from_run_dir"):
+            run_fold0_pilot_v2(
+                config=cfg,
+                data_dir=data_dir,
+                run_dir=tmp_path / "bad_bare_resume",
+                cache_dir=cache_dir,
+                device=torch.device("cpu"),
+                resume_from=src_dir / "checkpoints" / "last.pt",
+                verbose_epoch_log=False,
+                train_case_dicts_override=train_cases,
+                val_case_dicts_override=val_cases,
+                allow_synthetic_override=True,
+            )
+
+        # Guard B: Incompatible schedule / run_id / patience rejected BEFORE copying any byte
+        cfg_bad_sched = Fold0PilotConfigV2(**{**cfg.__dict__, "max_epochs": 10})
+        with pytest.raises(ValueError, match="Incompatible training configuration"):
+            stage_resumed_run_directory_v2(
+                source_run_dir=src_dir,
+                dest_run_dir=tmp_path / "bad_sched_dest",
+                live_config=cfg_bad_sched.to_dict(),
+                expected_manifest_sha256="0" * 64,
+            )
+        assert not (tmp_path / "bad_sched_dest" / "checkpoints" / "best.pt").exists()
+
+        cfg_bad_id = Fold0PilotConfigV2(**{**cfg.__dict__, "run_id": "other_experiment"})
+        with pytest.raises(ValueError, match="Run identity mismatch"):
+            stage_resumed_run_directory_v2(
+                source_run_dir=src_dir,
+                dest_run_dir=tmp_path / "bad_id_dest",
+                live_config=cfg_bad_id.to_dict(),
+                expected_manifest_sha256="0" * 64,
+            )
+
+        # Guard C: Conflicting destination artifacts rejected without overwriting
+        (dst_conflict / "checkpoints").mkdir(parents=True)
+        conflict_marker = dst_conflict / "run_metadata.json"
+        conflict_marker.write_text('{"run_id": "different_run"}\n', encoding="utf-8")
+        with pytest.raises(ValueError, match="Conflicting destination artifacts"):
+            stage_resumed_run_directory_v2(
+                source_run_dir=src_dir,
+                dest_run_dir=dst_conflict,
+                live_config=cfg.to_dict(),
+                expected_manifest_sha256="0" * 64,
+            )
+        assert conflict_marker.read_text(encoding="utf-8") == '{"run_id": "different_run"}\n'
+
+        # Case 1-3: Validated fresh-folder resume WITHOUT ever beating previous best (0.750)
+        s2 = run_fold0_pilot_v2(
+            config=cfg,
+            data_dir=data_dir,
+            run_dir=dst_dir,
+            cache_dir=cache_dir,
+            device=torch.device("cpu"),
+            resume_from_run_dir=src_dir,
+            verbose_epoch_log=False,
+            train_case_dicts_override=train_cases,
+            val_case_dicts_override=val_cases,
+            allow_synthetic_override=True,
+        )
+        m2 = s2["run_metadata"]
+        assert m2["run_status"] == "completed_early_stopped"
+        assert m2["stopped_early"] is True
+        assert m2["epochs_completed"] == 3
+        assert m2["best_epoch"] == 0
+        assert m2["best_selection_score"] == pytest.approx(0.750)
+        assert m2["latest_completed_epoch"] == 2
+        assert m2["latest_checkpoint_role"] == "last_completed_checkpoint"
+        assert m2["early_stopping_state"]["reference_score"] == pytest.approx(0.750)
+        assert m2["early_stopping_state"]["no_improve_checks"] == 2
+        assert m2["early_stopping_state"]["stopped"] is True
+        assert m2["resume_staging_verification"]["source_verified_unchanged"] is True
+
+        # Original best.pt & best_val_summary.json MUST survive byte-for-byte in dst_dir!
+        assert (dst_dir / "checkpoints" / "best.pt").is_file()
+        assert (dst_dir / "best_val_summary.json").is_file()
+        assert (dst_dir / "resume_staging_verification.json").is_file()
+        assert compute_file_sha256(dst_dir / "checkpoints" / "best.pt") == orig_best_pt_sha
+        assert compute_file_sha256(dst_dir / "best_val_summary.json") == orig_best_sum_sha
+        # last.pt advanced beyond Session 1
+        assert compute_file_sha256(dst_dir / "checkpoints" / "last.pt") != orig_last_pt_sha
+
+        # Post-training diagnostics work cleanly on dst_dir (both carried-forward best.pt & advanced last.pt)
+        diag_dst = evaluate_ablation_run_diagnostics_v2(
+            run_dir=dst_dir,
+            data_dir=data_dir,
+            eval_output_dir=dst_dir / "post_eval",
+            device=torch.device("cpu"),
+            cache_dir=cache_dir,
+            save_predictions=True,
+            case_dicts_override=val_cases,
+            allow_synthetic_override=True,
+        )
+        assert diag_dst["best_epoch"] == 0
+        assert diag_dst["final_epoch"] == 2
+        assert diag_dst["latest_checkpoint_role"] == "last_completed_checkpoint"
+
+        # Attached read-only source stayed 100% untouched
+        for rel, exp_sha in src_hashes.items():
+            assert compute_file_sha256(src_dir / rel) == exp_sha
+
+        # Case 4: Resuming an ALREADY-early-stopped read-only source into a fresh destination
+        # executes ZERO additional epochs and preserves both best.pt & last.pt + stop_reason!
+        dst_best_sha = compute_file_sha256(dst_dir / "checkpoints" / "best.pt")
+        dst_last_sha = compute_file_sha256(dst_dir / "checkpoints" / "last.pt")
+        _set_tree_readonly(dst_dir, True)
+
+        s3 = run_fold0_pilot_v2(
+            config=cfg,
+            data_dir=data_dir,
+            run_dir=dst_stopped_dir,
+            cache_dir=cache_dir,
+            device=torch.device("cpu"),
+            resume_from_run_dir=dst_dir,
+            verbose_epoch_log=False,
+            train_case_dicts_override=train_cases,
+            val_case_dicts_override=val_cases,
+            allow_synthetic_override=True,
+        )
+        m3 = s3["run_metadata"]
+        assert m3["already_completed"] is True
+        assert m3["epochs_completed"] == 3
+        assert m3["run_status"] == "completed_early_stopped"
+        assert m3["stop_reason"] == m2["stop_reason"]
+        assert len(s3["epoch_log_lines"]) == 0
+        assert compute_file_sha256(dst_stopped_dir / "checkpoints" / "best.pt") == dst_best_sha
+        assert compute_file_sha256(dst_stopped_dir / "checkpoints" / "last.pt") == dst_last_sha
+        assert compute_file_sha256(dst_stopped_dir / "best_val_summary.json") == orig_best_sum_sha
+    finally:
+        if src_dir.exists():
+            _set_tree_readonly(src_dir, False)
+        if dst_dir.exists():
+            _set_tree_readonly(dst_dir, False)

@@ -1539,6 +1539,283 @@ def _train_one_epoch_v2(
     }
 
 
+def _atomic_copy_file_v2(src: Path, dst: Path) -> None:
+    """Copy a file into ``dst`` atomically without mutating ``src`` (safe on read-only sources)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    tmp = dst.parent / f".{dst.name}.{token}.tmp"
+    try:
+        shutil.copyfile(str(src), str(tmp))
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def stage_resumed_run_directory_v2(
+    *,
+    source_run_dir: Path,
+    dest_run_dir: Path,
+    live_config: Mapping[str, Any],
+    expected_manifest_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Validated recovery workflow for resuming a prior run (e.g., an attached
+    read-only Kaggle Output Dataset) into a fresh writable ``dest_run_dir``.
+
+    Before copying any file, validates:
+      1. ``source_run_dir`` and ``dest_run_dir`` are distinct, non-nested paths.
+      2. All required source artifacts exist: ``checkpoints/last.pt``,
+         ``checkpoints/best.pt``, ``best_val_summary.json``,
+         ``epoch_history.json``, and ``run_metadata.json``.
+      3. Run identity (``run_id``), manifest SHA-256, model architecture &
+         normalization, training config, fixed cosine schedule (``max_epochs`` /
+         ``T_max``), and early-stopping config & persisted stopper state all
+         match ``live_config`` and are internally consistent across ``last.pt``,
+         ``best.pt``, ``best_val_summary.json``, ``epoch_history.json``, and
+         ``run_metadata.json``.
+      4. ``dest_run_dir`` has NO conflicting checkpoints or core experiment
+         artifacts (never overwrites another experiment or newer session).
+
+    Then copies ``best.pt``, ``last.pt``, ``best_val_summary.json``,
+    ``epoch_history.json``, ``run_metadata.json``, and any optional prior
+    summaries/reports atomically into ``dest_run_dir``, verifies exact byte size
+    and SHA-256 for every copied file AND confirms ``source_run_dir`` remains
+    byte-for-byte unchanged.
+    """
+    src = Path(source_run_dir).resolve()
+    dst = Path(dest_run_dir).resolve()
+    if not src.is_dir():
+        raise FileNotFoundError(f"Prior source_run_dir does not exist: {src}")
+    if src == dst or src in dst.parents or dst in src.parents:
+        raise ValueError(
+            f"source_run_dir ({src}) and dest_run_dir ({dst}) must be strictly separate non-nested directories. "
+            "For in-place resume in the same folder, leave resume_from_run_dir=None with auto_resume_last=True."
+        )
+
+    required_core_rel = (
+        "checkpoints/last.pt",
+        "checkpoints/best.pt",
+        "best_val_summary.json",
+        "epoch_history.json",
+        "run_metadata.json",
+    )
+    optional_core_rel = (
+        "latest_val_summary.json",
+        "last_completed_val_summary.json",
+        "final_val_summary.json",
+    )
+    optional_report_rel = (
+        "m3d_budget_parity_check.json",
+        "experiment_parity_check.json",
+        "preflight_benchmark.json",
+    )
+
+    missing_req = [rel for rel in required_core_rel if not (src / rel).is_file()]
+    if missing_req:
+        raise FileNotFoundError(
+            f"Incomplete prior run directory {src}: missing required files {missing_req}. "
+            "Provide the complete prior run folder containing both checkpoints/best.pt and checkpoints/last.pt."
+        )
+
+    # 1. Deep validation BEFORE copying a single byte
+    src_meta = json.loads((src / "run_metadata.json").read_text(encoding="utf-8"))
+    src_best_sum = json.loads((src / "best_val_summary.json").read_text(encoding="utf-8"))
+    src_hist_doc = json.loads((src / "epoch_history.json").read_text(encoding="utf-8"))
+    src_hist = src_hist_doc.get("history", [])
+
+    ck_last = torch.load(str(src / "checkpoints" / "last.pt"), map_location="cpu", weights_only=False)
+    ck_best = torch.load(str(src / "checkpoints" / "best.pt"), map_location="cpu", weights_only=False)
+
+    # Run identity consistency across metadata, last.pt, best.pt, and live_config
+    live_run_id = live_config.get("run_id")
+    meta_run_id = src_meta.get("run_id")
+    last_run_id = ck_last.get("config", {}).get("run_id")
+    best_run_id = ck_best.get("config", {}).get("run_id")
+    if not (live_run_id == meta_run_id == last_run_id == best_run_id):
+        raise ValueError(
+            "Run identity mismatch during resume staging: "
+            f"live={live_run_id!r}, metadata={meta_run_id!r}, last.pt={last_run_id!r}, best.pt={best_run_id!r}."
+        )
+
+    # Manifest SHA-256 consistency
+    meta_msha = src_meta.get("manifest_structure_sha256")
+    last_msha = ck_last.get("manifest_structure_sha256")
+    best_msha = ck_best.get("manifest_structure_sha256")
+    if not (meta_msha and meta_msha == last_msha == best_msha):
+        raise ValueError(
+            "Manifest SHA-256 mismatch across prior run artifacts: "
+            f"metadata={meta_msha!r}, last.pt={last_msha!r}, best.pt={best_msha!r}."
+        )
+    if expected_manifest_sha256 is not None and meta_msha != expected_manifest_sha256:
+        raise ValueError(
+            f"Prior run manifest_structure_sha256 ({meta_msha}) != live expected ({expected_manifest_sha256})."
+        )
+
+    # Strict training config, model architecture, normalization, fixed schedule & early-stopping config validation
+    compat_last = validate_resume_compatibility_v2(ck_last.get("config", {}), live_config)
+    validate_resume_compatibility_v2(ck_best.get("config", {}), live_config)
+    validate_resume_compatibility_v2(src_meta.get("config", {}), live_config)
+
+    if set(ck_last["model_state_dict"].keys()) != set(ck_best["model_state_dict"].keys()):
+        raise ValueError("Prior last.pt and best.pt have mismatched model_state_dict keys.")
+
+    # Internal consistency of best_epoch / best_selection_score / history
+    last_extra = ck_last.get("extra", {})
+    if int(ck_best["epoch"]) != int(last_extra.get("best_epoch", -999)) or int(ck_best["epoch"]) != int(src_best_sum.get("best_epoch", -998)):
+        raise ValueError(
+            "Inconsistent best_epoch across prior run artifacts: "
+            f"best.pt={ck_best.get('epoch')}, last.pt.extra={last_extra.get('best_epoch')}, "
+            f"best_val_summary={src_best_sum.get('best_epoch')}."
+        )
+    best_score_ckpt = float(last_extra.get("best_selection_score", -1.0))
+    best_score_sum = float(src_best_sum.get("selection_score", -2.0))
+    if abs(best_score_ckpt - best_score_sum) > 1e-6:
+        raise ValueError(
+            f"Inconsistent best_selection_score: last.pt.extra={best_score_ckpt} != best_val_summary={best_score_sum}."
+        )
+    if len(src_hist) != int(src_meta.get("epochs_completed", -1)):
+        raise ValueError(
+            f"Inconsistent epoch_history length ({len(src_hist)}) != run_metadata.epochs_completed ({src_meta.get('epochs_completed')})."
+        )
+
+    # Validate persisted early-stopping state BEFORE copying
+    live_es_cfg = canonicalize_early_stopping_config_v2(live_config.get("early_stopping"))
+    es_state = last_extra.get("early_stopping_state")
+    if live_es_cfg["enabled"]:
+        if es_state is None:
+            raise ValueError(
+                "Live config has early_stopping enabled, but prior last.pt lacks extra['early_stopping_state']; "
+                "refusing to stage resume with missing patience state."
+            )
+        probe_stopper = EarlyStoppingTrackerV2(
+            enabled=True,
+            patience=live_es_cfg["patience"],
+            min_delta=live_es_cfg["min_delta"],
+            metric_name=live_es_cfg["metric"],
+        )
+        probe_stopper.load_state_dict(es_state)
+        validated_es_state = probe_stopper.state_dict()
+    else:
+        validated_es_state = es_state
+
+    del ck_last, ck_best
+
+    # 2. Hash all source files to be copied BEFORE touching destination
+    core_to_copy = list(required_core_rel) + [rel for rel in optional_core_rel if (src / rel).is_file()]
+    reports_to_copy = [rel for rel in optional_report_rel if (src / rel).is_file()]
+
+    src_pre_hashes: Dict[str, Tuple[int, str]] = {}
+    for rel in core_to_copy + reports_to_copy:
+        sp = src / rel
+        src_pre_hashes[rel] = (int(sp.stat().st_size), compute_file_sha256(sp))
+
+    # 3. Strict destination conflict guard (NEVER overwrite another experiment or newer session)
+    dst_ckpt_dir = dst / "checkpoints"
+    if dst_ckpt_dir.is_dir():
+        unexpected_ckpts = sorted(
+            p.name for p in dst_ckpt_dir.iterdir()
+            if p.is_file() and p.name not in ("best.pt", "last.pt")
+        )
+        if unexpected_ckpts:
+            raise ValueError(
+                f"Conflicting destination checkpoint files detected in {dst_ckpt_dir}: {unexpected_ckpts}. "
+                "Refusing to overwrite; choose a fresh dest_run_dir."
+            )
+
+    existing_core = [rel for rel in required_core_rel + optional_core_rel if (dst / rel).exists()]
+    if existing_core:
+        # Permit ONLY an exact idempotent match of the full core set; reject any partial or conflicting artifacts
+        missing_in_dst = [rel for rel in core_to_copy if not (dst / rel).is_file()]
+        extra_in_dst = [rel for rel in existing_core if rel not in core_to_copy]
+        mismatched_in_dst: List[str] = []
+        for rel in existing_core:
+            dp = dst / rel
+            if not dp.is_file():
+                mismatched_in_dst.append(rel)
+                continue
+            if rel in src_pre_hashes:
+                d_bytes = int(dp.stat().st_size)
+                d_sha = compute_file_sha256(dp)
+                if (d_bytes, d_sha) != src_pre_hashes[rel]:
+                    mismatched_in_dst.append(rel)
+        if missing_in_dst or extra_in_dst or mismatched_in_dst:
+            raise ValueError(
+                f"Conflicting destination artifacts detected in {dst}: "
+                f"mismatched={mismatched_in_dst}, missing_core={missing_in_dst}, extra_core={extra_in_dst}. "
+                "Refusing to overwrite an existing experiment or newer session. "
+                "Use a fresh dest_run_dir or clear resume_from_run_dir to resume in-place."
+            )
+
+    # 4. Copy files atomically into dest_run_dir & verify bytes + SHA-256 on BOTH dst and untouched src
+    dst.mkdir(parents=True, exist_ok=True)
+    copied_records: List[Dict[str, Any]] = []
+
+    for rel in core_to_copy:
+        sp = src / rel
+        dp = dst / rel
+        exp_bytes, exp_sha = src_pre_hashes[rel]
+        if not dp.is_file():
+            _atomic_copy_file_v2(sp, dp)
+        dst_bytes = int(dp.stat().st_size)
+        dst_sha = compute_file_sha256(dp)
+        if dst_bytes != exp_bytes or dst_sha != exp_sha:
+            raise RuntimeError(
+                f"Copied file verification FAILED for {rel}: dst=({dst_bytes}, {dst_sha}) != src=({exp_bytes}, {exp_sha})."
+            )
+        copied_records.append(
+            {"source_rel": rel, "dest_rel": rel, "bytes": dst_bytes, "sha256": dst_sha, "verified": True}
+        )
+
+    for rel in reports_to_copy:
+        sp = src / rel
+        exp_bytes, exp_sha = src_pre_hashes[rel]
+        dp = dst / rel
+        dest_rel = rel
+        if dp.is_file():
+            # Preserve fresh-session preflight/parity receipts; archive prior session's copy alongside
+            if (int(dp.stat().st_size), compute_file_sha256(dp)) != (exp_bytes, exp_sha):
+                dest_rel = f"prior_session_reports/{rel}"
+                dp = dst / dest_rel
+        if not dp.is_file():
+            _atomic_copy_file_v2(sp, dp)
+        dst_bytes = int(dp.stat().st_size)
+        dst_sha = compute_file_sha256(dp)
+        if dst_bytes != exp_bytes or dst_sha != exp_sha:
+            raise RuntimeError(
+                f"Copied report verification FAILED for {rel} -> {dest_rel}: dst=({dst_bytes}, {dst_sha}) != src=({exp_bytes}, {exp_sha})."
+            )
+        copied_records.append(
+            {"source_rel": rel, "dest_rel": dest_rel, "bytes": dst_bytes, "sha256": dst_sha, "verified": True}
+        )
+
+    # Confirm attached source remained 100% byte-for-byte unchanged
+    for rel, (exp_bytes, exp_sha) in src_pre_hashes.items():
+        sp = src / rel
+        if int(sp.stat().st_size) != exp_bytes or compute_file_sha256(sp) != exp_sha:
+            raise RuntimeError(f"Source integrity violation detected on {sp} after staging!")
+
+    receipt: Dict[str, Any] = {
+        "staged_at_utc": datetime.now(timezone.utc).isoformat(),
+        "source_run_dir": str(src),
+        "dest_run_dir": str(dst),
+        "run_id": live_run_id,
+        "manifest_structure_sha256": meta_msha,
+        "source_epochs_completed": int(src_meta["epochs_completed"]),
+        "source_run_status": src_meta.get("run_status"),
+        "source_best_epoch": int(src_best_sum["best_epoch"]),
+        "source_best_selection_score": best_score_sum,
+        "resume_compatibility": compat_last,
+        "validated_early_stopping_state": validated_es_state,
+        "staged_last_checkpoint": str(dst / "checkpoints" / "last.pt"),
+        "staged_best_checkpoint": str(dst / "checkpoints" / "best.pt"),
+        "source_verified_unchanged": True,
+        "n_files_verified": len(copied_records),
+        "files": copied_records,
+    }
+    _write_json_atomic(dst / "resume_staging_verification.json", receipt)
+    return receipt
+
+
 def run_fold0_pilot_v2(
     *,
     config: Fold0PilotConfigV2,
@@ -1548,6 +1825,7 @@ def run_fold0_pilot_v2(
     device: torch.device,
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     resume_from: Optional[Path] = None,
+    resume_from_run_dir: Optional[Path] = None,
     auto_resume_last: bool = True,
     max_epochs_this_session: Optional[int] = None,
     verbose_epoch_log: bool = True,
@@ -1667,6 +1945,7 @@ def run_fold0_pilot_v2(
     history: List[Dict[str, Any]] = []
     resumed_from_path: Optional[str] = None
     resume_compatibility: Optional[Dict[str, Any]] = None
+    resume_staging_verification: Optional[Dict[str, Any]] = None
 
     stopper = EarlyStoppingTrackerV2(
         enabled=bool(config.early_stopping_enabled),
@@ -1675,7 +1954,34 @@ def run_fold0_pilot_v2(
         metric_name=config.selection_metric,
     )
 
-    effective_resume = resume_from if resume_from is not None else (last_ckpt_path if (auto_resume_last and last_ckpt_path.is_file()) else None)
+    if resume_from is not None and resume_from_run_dir is not None:
+        raise ValueError(
+            "Pass either resume_from_run_dir (complete prior run directory for fresh-folder resume) "
+            "or resume_from (in-place checkpoint path), not both."
+        )
+
+    if resume_from_run_dir is not None:
+        resume_staging_verification = stage_resumed_run_directory_v2(
+            source_run_dir=Path(resume_from_run_dir),
+            dest_run_dir=run_dir,
+            live_config=effective_config_dict,
+            expected_manifest_sha256=manifest_sha,
+        )
+        effective_resume: Optional[Path] = last_ckpt_path
+    elif resume_from is not None:
+        res_p = Path(resume_from).resolve()
+        if res_p != last_ckpt_path.resolve() and not best_ckpt_path.is_file():
+            raise ValueError(
+                f"resume_from={res_p} points outside run_dir ({run_dir.resolve()}) while "
+                f"{best_ckpt_path} does not exist. Resuming a single last.pt into a fresh folder "
+                "without bringing forward the prior best.pt and best_val_summary.json risks losing "
+                "the best checkpoint if resumed validation never exceeds the prior best. "
+                "Pass resume_from_run_dir=<complete prior run directory> instead (or stage via "
+                "stage_resumed_run_directory_v2)."
+            )
+        effective_resume = Path(resume_from)
+    else:
+        effective_resume = last_ckpt_path if (auto_resume_last and last_ckpt_path.is_file()) else None
     if effective_resume is not None:
         # Validate config compatibility BEFORE restoring any training state
         raw_ckpt_meta = torch.load(str(effective_resume), map_location="cpu", weights_only=False)
@@ -1994,6 +2300,17 @@ def run_fold0_pilot_v2(
         "manifest_id": manifest_id,
         "manifest_structure_sha256": manifest_sha,
         "resumed_from": resumed_from_path,
+        "resumed_from_run_dir": str(Path(resume_from_run_dir).resolve()) if resume_from_run_dir is not None else None,
+        "resume_staging_verification": (
+            {
+                "source_run_dir": resume_staging_verification["source_run_dir"],
+                "n_files_verified": resume_staging_verification["n_files_verified"],
+                "source_verified_unchanged": resume_staging_verification["source_verified_unchanged"],
+                "receipt_path": str(run_dir / "resume_staging_verification.json"),
+            }
+            if resume_staging_verification is not None
+            else None
+        ),
         "resume_compatibility": resume_compatibility,
         "already_completed": already_completed,
         "resume_granularity": RESUME_GRANULARITY_POLICY,
@@ -2029,6 +2346,7 @@ def run_fold0_pilot_v2(
     return {
         "training_executed": True,
         "run_metadata": run_metadata,
+        "resume_staging_verification": resume_staging_verification,
         "history": history,
         "epoch_log_lines": epoch_log_lines,
         "early_stopping_state": stopper.state_dict(),

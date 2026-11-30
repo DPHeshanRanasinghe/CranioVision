@@ -31,9 +31,17 @@
      - If **False** (including small positive gains `0 < val_score - reference_score <= 0.002` that DO update `best.pt`!): keeps `reference_score` fixed (so gradual cumulative creep exceeding `+0.002` across several epochs still resets patience!) and increments `no_improve_checks += 1`.
   3. **Stop trigger:** Stops cleanly after saving epoch artifacts when `no_improve_checks >= 10` (`patience = 10` consecutive validation checks without exceeding `reference_score + 0.002`).
 
-### 2.2 Checkpoint State Persistence, Resume Continuity & Checkpoint Labeling
+### 2.2 Checkpoint State Persistence, Fresh-Session Validated Recovery & Checkpoint Labeling
 - **Persisted state in `checkpoints/last.pt` and `checkpoints/best.pt`:** `extra["early_stopping_state"]` persists `reference_score`, `reference_epoch`, `no_improve_checks`, `checks_completed`, `stopped`, `stop_epoch`, and `stop_reason`.
-- **Unchanged 50-epoch cosine schedule on resume:** `validate_resume_compatibility_v2` enforces strict parity on `max_epochs = 50`, `scheduler.T_max = 50`, and canonical `early_stopping` settings (`enabled`, `patience`, `min_delta`, `metric`). Resuming after an already-early-stopped run detects `stopper.stopped == True`, sets `already_completed = True`, executes `0` new epochs, and preserves the original `stop_reason`.
+- **Fresh-Kaggle-session validated recovery (`stage_resumed_run_directory_v2` / `RESUME_FROM_RUN_DIR`):**
+  - On Kaggle, a new session starts with an empty `/kaggle/working/m3d_fold0_instancenorm_50ep` while Session 1's output is attached read-only under `/kaggle/input/...`. Resuming from a bare `last.pt` path alone would omit the prior `best.pt` and `best_val_summary.json` if subsequent epochs never exceed the prior best.
+  - Therefore, cross-session resume MUST provide the **complete prior run directory** via `RESUME_FROM_RUN_DIR` (passing a bare external `resume_from` without a local `best.pt` is rejected explicitly).
+  - Before copying a single byte, `stage_resumed_run_directory_v2` validates:
+    1. All required source files exist (`checkpoints/best.pt`, `checkpoints/last.pt`, `best_val_summary.json`, `epoch_history.json`, `run_metadata.json`).
+    2. Exact parity of `run_id`, `manifest_structure_sha256`, model architecture/normalization, training config, fixed `max_epochs = 50` / `T_max = 50` schedule, internal `best_epoch`/`best_selection_score` consistency, and persisted `early_stopping_state`.
+    3. Zero conflicting core artifacts in `dest_run_dir` (refuses to overwrite another experiment or newer session).
+  - Atomically copies `best.pt`, `last.pt`, `best_val_summary.json`, `epoch_history.json`, `run_metadata.json`, and optional prior summaries/reports into the fresh writable `dest_run_dir`, cryptographically verifies every copied file's byte size and SHA-256, confirms the attached read-only source remains byte-identical, writes `resume_staging_verification.json`, and resumes cleanly without resetting best score, optimizer, scheduler, RNG, sampler, or early-stopping patience state.
+  - Resuming an already-early-stopped source stages all required checkpoints/summaries cleanly, detects `stopper.stopped == True` (`already_completed = True`), executes `0` additional epochs, and preserves the original `best.pt`, `last.pt`, `epochs_completed`, and `stop_reason`.
 - **Accurate checkpoint naming & run status:**
   - Reaches epoch 50 (`50/50`): `run_status = "completed"`, `stop_reason = "reached_max_epochs"`, `last.pt` labeled **`final_epoch`** (`final_val_summary.json`).
   - Stops early before epoch 50 (`K/50`): `run_status = "completed_early_stopped"`, `stop_reason = "early_stopping_patience_reached..."`, `last.pt` labeled **`last_completed_checkpoint`** (`last_completed_val_summary.json`, NOT called epoch-50 final).
