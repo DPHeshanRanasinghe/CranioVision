@@ -119,6 +119,40 @@ def _restore_sampler_state(
     sampler.set_epoch(int(sampler_state["epoch"]))
 
 
+def _extract_model_normalization_summary(model: nn.Module) -> Dict[str, Any]:
+    """Summarize actual normalization layers present in a live model for checkpoint guards."""
+    n_bn = sum(1 for m in model.modules() if isinstance(m, nn.BatchNorm3d))
+    n_in_aff = sum(
+        1 for m in model.modules() if isinstance(m, nn.InstanceNorm3d) and bool(getattr(m, "affine", False))
+    )
+    n_in_nonaff = sum(
+        1 for m in model.modules() if isinstance(m, nn.InstanceNorm3d) and not bool(getattr(m, "affine", False))
+    )
+    n_in_track = sum(
+        1 for m in model.modules() if isinstance(m, nn.InstanceNorm3d) and bool(getattr(m, "track_running_stats", False))
+    )
+    if n_bn > 0 and n_in_aff == 0:
+        norm_type = "batch"
+        norm_affine = True
+        norm_track = True
+    elif n_bn == 0 and n_in_aff > 0:
+        norm_type = "instance"
+        norm_affine = True
+        norm_track = bool(n_in_track > 0)
+    else:
+        norm_type = "custom"
+        norm_affine = bool(n_in_aff > 0)
+        norm_track = bool(n_bn > 0 or n_in_track > 0)
+    return {
+        "normalization": norm_type,
+        "norm_affine": norm_affine,
+        "norm_track_running_stats": norm_track,
+        "n_batchnorm3d": int(n_bn),
+        "n_instancenorm3d_affine": int(n_in_aff),
+        "n_instancenorm3d_nonaffine": int(n_in_nonaff),
+    }
+
+
 def save_checkpoint_v2(
     path: Path,
     *,
@@ -138,13 +172,14 @@ def save_checkpoint_v2(
 ) -> Path:
     """
     Atomically save a v2 training checkpoint containing full model, optimizer,
-    scheduler/scaler, step/epoch, RNG, sampler, configuration, commit, and
-    manifest provenance metadata.
+    scheduler/scaler, step/epoch, RNG, sampler, normalization metadata,
+    configuration, commit, and manifest provenance metadata.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     provenance = get_git_provenance_v2()
+    norm_meta = _extract_model_normalization_summary(model)
     payload: Dict[str, Any] = {
         "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION_V2,
         "saved_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -153,6 +188,8 @@ def save_checkpoint_v2(
         "label_schema_version": LABEL_SCHEMA_VERSION,
         "in_channels": len(MODALITY_ORDER_V2),
         "out_channels": NUM_CLASSES_V2,
+        "normalization": norm_meta["normalization"],
+        "normalization_metadata": norm_meta,
         "manifest_id": str(manifest_id),
         "manifest_structure_sha256": str(manifest_structure_sha256),
         "seed": int(seed),
@@ -214,6 +251,37 @@ def load_checkpoint_v2(
         raise ValueError(
             f"Checkpoint manifest_structure_sha256={ckpt.get('manifest_structure_sha256')!r} "
             f"does not match expected {expected_manifest_sha256!r}."
+        )
+
+    # Validate normalization compatibility BEFORE loading weights (backward compatible with M3A BatchNorm ckpts)
+    live_norm = _extract_model_normalization_summary(model)
+    ckpt_norm_meta = ckpt.get("normalization_metadata")
+    if ckpt_norm_meta is None:
+        # Legacy v2 checkpoints without explicit normalization_metadata were BatchNorm3d
+        ckpt_arch = (ckpt.get("config") or {}).get("model_architecture") or {}
+        ckpt_norm_type = str(ckpt.get("normalization") or ckpt_arch.get("normalization") or "batch")
+        ckpt_norm_affine = bool(ckpt_arch.get("norm_affine", True))
+        ckpt_norm_track = bool(ckpt_arch.get("norm_track_running_stats", ckpt_norm_type == "batch"))
+    else:
+        ckpt_norm_type = str(ckpt_norm_meta.get("normalization"))
+        ckpt_norm_affine = bool(ckpt_norm_meta.get("norm_affine"))
+        ckpt_norm_track = bool(ckpt_norm_meta.get("norm_track_running_stats"))
+
+    if (
+        live_norm["normalization"] != "custom"
+        and (
+            ckpt_norm_type != live_norm["normalization"]
+            or ckpt_norm_affine != live_norm["norm_affine"]
+            or ckpt_norm_track != live_norm["norm_track_running_stats"]
+        )
+    ):
+        raise ValueError(
+            "Checkpoint normalization mismatch: "
+            f"checkpoint=(normalization={ckpt_norm_type!r}, affine={ckpt_norm_affine}, "
+            f"track_running_stats={ckpt_norm_track}) != "
+            f"live_model=(normalization={live_norm['normalization']!r}, affine={live_norm['norm_affine']}, "
+            f"track_running_stats={live_norm['norm_track_running_stats']}). "
+            "Refusing to load incompatible normalization weights; use a matching architecture or separate run_dir."
         )
 
     model.load_state_dict(ckpt["model_state_dict"], strict=True)

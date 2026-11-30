@@ -36,6 +36,8 @@ V2_PROVENANCE_SOURCE_FILES: Tuple[str, ...] = (
     "src/cranovision/training/smoke_test_v2.py",
     "src/cranovision/training/capacity_check_v2.py",
     "src/cranovision/training/pilot_train_v2.py",
+    "src/cranovision/training/pilot_review_v2.py",
+    "src/cranovision/training/norm_ablation_v2.py",
     "src/cranovision/inference/sliding_window_v2.py",
 )
 

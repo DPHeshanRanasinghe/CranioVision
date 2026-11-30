@@ -102,7 +102,9 @@ from .smoke_test_v2 import (
     ATTENTION_UNET_PRESETS_V2,
     AttentionUNetV2Config,
     build_attention_unet_v2,
+    canonicalize_model_architecture_v2,
     count_model_parameters_v2,
+    inspect_model_normalization_v2,
 )
 
 PILOT_TRAIN_V2_VERSION = "cranovision_fold0_pilot_v2.0.0"
@@ -141,6 +143,7 @@ class Fold0PilotConfigV2:
     """Complete, explicitly documented hyperparameter contract for Milestone 3A."""
 
     # Scope & safety gates
+    run_id: str = "m3a_fold0_pilot"
     pilot_label: str = "Milestone 3A Fold 0 Development Pilot (NOT Final Benchmark)"
     is_development_pilot: bool = True
     fold: int = 0
@@ -219,15 +222,22 @@ class Fold0PilotConfigV2:
             )
 
     def to_dict(self) -> Dict[str, Any]:
+        arch_dict = ATTENTION_UNET_PRESETS_V2[self.model_preset].to_dict()
         return {
             "pilot_version": PILOT_TRAIN_V2_VERSION,
+            "run_id": self.run_id,
             "pilot_label": self.pilot_label,
             "is_development_pilot": self.is_development_pilot,
             "fold": int(self.fold),
             "outer_test_locked": bool(self.outer_test_locked),
             "run_training": bool(self.run_training),
             "model_preset": self.model_preset,
-            "model_architecture": ATTENTION_UNET_PRESETS_V2[self.model_preset].to_dict(),
+            "model_architecture": arch_dict,
+            "normalization": arch_dict["normalization"],
+            "normalization_options": {
+                "affine": bool(arch_dict["norm_affine"]),
+                "track_running_stats": bool(arch_dict["norm_track_running_stats"]),
+            },
             "patch_size": list(self.patch_size),
             "batch_size": int(self.batch_size),
             "grad_accum_steps": int(self.grad_accum_steps),
@@ -771,10 +781,23 @@ def validate_resume_compatibility_v2(
         if key not in ckpt_config or key not in live_config:
             incompatibilities.append(f"missing required config key {key!r}")
             continue
-        if ckpt_config[key] != live_config[key]:
+        if key == "model_architecture":
+            c_arch = canonicalize_model_architecture_v2(ckpt_config[key])
+            l_arch = canonicalize_model_architecture_v2(live_config[key])
+            if c_arch != l_arch:
+                incompatibilities.append(
+                    f"model_architecture (incl. normalization): checkpoint={c_arch!r} != live={l_arch!r}"
+                )
+        elif ckpt_config[key] != live_config[key]:
             incompatibilities.append(
                 f"{key}: checkpoint={ckpt_config[key]!r} != live={live_config[key]!r}"
             )
+
+    # Also validate explicit run_id if recorded in both configs (prevents cross-experiment resume)
+    if "run_id" in ckpt_config and "run_id" in live_config and ckpt_config["run_id"] != live_config["run_id"]:
+        incompatibilities.append(
+            f"run_id: checkpoint={ckpt_config['run_id']!r} != live={live_config['run_id']!r}"
+        )
 
     ckpt_dl = ckpt_config.get("dataloader", {})
     live_dl = live_config.get("dataloader", {})
@@ -1398,10 +1421,17 @@ def run_fold0_pilot_v2(
 
     model_cfg = model_config_override or ATTENTION_UNET_PRESETS_V2[config.model_preset]
     effective_config_dict = config.to_dict()
-    effective_config_dict["model_architecture"] = model_cfg.to_dict()
+    effective_arch_dict = model_cfg.to_dict()
+    effective_config_dict["model_architecture"] = effective_arch_dict
+    effective_config_dict["normalization"] = effective_arch_dict["normalization"]
+    effective_config_dict["normalization_options"] = {
+        "affine": bool(effective_arch_dict["norm_affine"]),
+        "track_running_stats": bool(effective_arch_dict["norm_track_running_stats"]),
+    }
 
     model = build_attention_unet_v2(model_cfg, seed=config.seed).to(device)
     param_stats = count_model_parameters_v2(model)
+    norm_inventory = inspect_model_normalization_v2(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=int(config.max_epochs), eta_min=float(config.eta_min)
@@ -1465,6 +1495,11 @@ def run_fold0_pilot_v2(
     best_val_summary_path = run_dir / "best_val_summary.json"
     if best_val_summary_path.is_file():
         best_val_summary = json.loads(best_val_summary_path.read_text(encoding="utf-8"))
+
+    final_val_summary: Optional[Dict[str, Any]] = None
+    final_val_summary_path = run_dir / "final_val_summary.json"
+    if final_val_summary_path.is_file():
+        final_val_summary = json.loads(final_val_summary_path.read_text(encoding="utf-8"))
 
     end_epoch_exclusive = int(config.max_epochs)
     if max_epochs_this_session is not None:
@@ -1533,8 +1568,11 @@ def run_fold0_pilot_v2(
                 best_selection_score = sel_score
                 best_epoch = epoch
                 is_new_best = True
-                best_val_summary = val_summary
-                _write_json_atomic(best_val_summary_path, {"best_epoch": best_epoch, **val_summary})
+                best_val_summary = {"best_epoch": best_epoch, **val_summary}
+                _write_json_atomic(best_val_summary_path, best_val_summary)
+            if (epoch + 1) == int(config.max_epochs):
+                final_val_summary = {"final_epoch": epoch, **val_summary}
+                _write_json_atomic(final_val_summary_path, final_val_summary)
 
         epoch_record: Dict[str, Any] = {
             "epoch": epoch,
@@ -1611,6 +1649,7 @@ def run_fold0_pilot_v2(
 
     run_metadata: Dict[str, Any] = {
         "pilot_version": PILOT_TRAIN_V2_VERSION,
+        "run_id": config.run_id,
         "pilot_label": config.pilot_label,
         "is_development_pilot": True,
         "outer_test_locked": True,
@@ -1624,12 +1663,19 @@ def run_fold0_pilot_v2(
         "resume_granularity": RESUME_GRANULARITY_POLICY,
         "partial_epoch_policy": PARTIAL_EPOCH_RESTART_NOTE,
         "model_parameters": param_stats,
+        "normalization_inventory": norm_inventory,
         "config": effective_config_dict,
         "epochs_completed": len(history),
         "global_step": global_step,
         "best_epoch": best_epoch,
+        "final_epoch": int(history[-1]["epoch"]) if history else -1,
         "best_selection_metric": SELECTION_METRIC_NAME,
         "best_selection_score": best_selection_score,
+        "final_selection_score": (
+            float(final_val_summary["selection_score"])
+            if final_val_summary is not None
+            else (float(history[-1]["val_selection_score"]) if history and history[-1].get("val_selection_score") is not None else None)
+        ),
         "last_checkpoint": str(last_ckpt_path) if last_ckpt_path.is_file() else None,
         "best_checkpoint": str(best_ckpt_path) if best_ckpt_path.is_file() else None,
         "total_wall_seconds": round(time.perf_counter() - t_run, 2),
@@ -1641,6 +1687,7 @@ def run_fold0_pilot_v2(
         "run_metadata": run_metadata,
         "history": history,
         "best_val_summary": best_val_summary,
+        "final_val_summary": final_val_summary,
     }
 
 

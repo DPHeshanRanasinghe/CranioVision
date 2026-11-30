@@ -170,6 +170,27 @@ SMOKE_TEST_CASE_SPECS_V2: Dict[str, Dict[str, Any]] = {
 # EXPLICIT 5-CLASS ATTENTION U-NET FACTORY (NO LEGACY 4-CLASS DEFAULTS)
 # ══════════════════════════════════════════════════════════════════════════════
 
+VALID_NORMALIZATIONS_V2: Tuple[str, ...] = ("batch", "instance")
+
+
+def canonicalize_model_architecture_v2(arch: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    Return a canonical model_architecture dictionary with explicit normalization
+    fields populated. Legacy Milestone 3A BatchNorm3d dicts (which predated
+    explicit normalization keys) default cleanly to ``batch`` (``affine=True``,
+    ``track_running_stats=True``) so backward-compatible checkpoint verification
+    remains intact while cross-normalization mismatches are strictly rejected.
+    """
+    d = dict(arch)
+    if "normalization" not in d:
+        d["normalization"] = "batch"
+    if "norm_affine" not in d:
+        d["norm_affine"] = True
+    if "norm_track_running_stats" not in d:
+        d["norm_track_running_stats"] = (str(d["normalization"]) == "batch")
+    return d
+
+
 @dataclass(frozen=True)
 class AttentionUNetV2Config:
     """Explicit 4-input / 5-output Attention U-Net configuration (fresh weights)."""
@@ -181,6 +202,9 @@ class AttentionUNetV2Config:
     channels: Tuple[int, ...] = (32, 64, 128, 256, 512)
     strides: Tuple[int, ...] = (2, 2, 2, 2)
     dropout: float = 0.1
+    normalization: str = "batch"                 # "batch" (MONAI default) or "instance"
+    norm_affine: bool = True
+    norm_track_running_stats: bool = True
 
     def __post_init__(self) -> None:
         if int(self.in_channels) != len(MODALITY_ORDER_V2):
@@ -193,6 +217,18 @@ class AttentionUNetV2Config:
         if len(self.strides) != len(self.channels) - 1:
             raise ValueError(
                 f"len(strides)={len(self.strides)} must equal len(channels)-1={len(self.channels) - 1}."
+            )
+        if self.normalization not in VALID_NORMALIZATIONS_V2:
+            raise ValueError(
+                f"Unsupported normalization={self.normalization!r}; expected one of {VALID_NORMALIZATIONS_V2}."
+            )
+        if self.normalization == "batch" and (not self.norm_affine or not self.norm_track_running_stats):
+            raise ValueError(
+                "BatchNorm3d variant preserves MONAI defaults and requires norm_affine=True, norm_track_running_stats=True."
+            )
+        if self.normalization == "instance" and (not self.norm_affine or self.norm_track_running_stats):
+            raise ValueError(
+                "InstanceNorm3d variant requires norm_affine=True and norm_track_running_stats=False."
             )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -212,8 +248,24 @@ ATTENTION_UNET_PRESETS_V2: Dict[str, AttentionUNetV2Config] = {
         channels=(16, 32, 64, 128),
         strides=(2, 2, 2),
         dropout=0.0,
+        normalization="batch",
+        norm_affine=True,
+        norm_track_running_stats=True,
     ),
-    # Full 5-level Attention U-Net intended for the eventual pilot baseline (16+ GB cloud GPU)
+    # Reduced InstanceNorm3d variant for fast unit tests (affine=True, track_running_stats=False)
+    "smoke_reduced_instancenorm": AttentionUNetV2Config(
+        preset_name="smoke_reduced_instancenorm",
+        is_baseline_architecture=False,
+        in_channels=4,
+        out_channels=5,
+        channels=(16, 32, 64, 128),
+        strides=(2, 2, 2),
+        dropout=0.0,
+        normalization="instance",
+        norm_affine=True,
+        norm_track_running_stats=False,
+    ),
+    # Full 5-level Attention U-Net BatchNorm3d baseline (Milestone 3A reference)
     "baseline_full": AttentionUNetV2Config(
         preset_name="baseline_full",
         is_baseline_architecture=True,
@@ -222,8 +274,162 @@ ATTENTION_UNET_PRESETS_V2: Dict[str, AttentionUNetV2Config] = {
         channels=(32, 64, 128, 256, 512),
         strides=(2, 2, 2, 2),
         dropout=0.1,
+        normalization="batch",
+        norm_affine=True,
+        norm_track_running_stats=True,
+    ),
+    # Full 5-level Attention U-Net InstanceNorm3d controlled ablation variant (Milestone 3C)
+    "baseline_full_instancenorm": AttentionUNetV2Config(
+        preset_name="baseline_full_instancenorm",
+        is_baseline_architecture=False,
+        in_channels=4,
+        out_channels=5,
+        channels=(32, 64, 128, 256, 512),
+        strides=(2, 2, 2, 2),
+        dropout=0.1,
+        normalization="instance",
+        norm_affine=True,
+        norm_track_running_stats=False,
     ),
 }
+
+
+def _classify_attention_unet_norm_role(module_name: str) -> str:
+    """Categorize a MONAI AttentionUnet normalization layer by architectural block."""
+    if ".attention." in module_name:
+        return "attention_gate"
+    if ".upconv." in module_name:
+        return "decoder_upconv"
+    if ".merge." in module_name:
+        return "decoder_merge_preexisting"
+    if ".submodule.conv." in module_name:
+        return "bottleneck_conv"
+    if ".conv." in module_name:
+        return "encoder_conv"
+    return "other"
+
+
+def inspect_model_normalization_v2(model: nn.Module) -> Dict[str, Any]:
+    """
+    Inventory every normalization layer in a 3D Attention U-Net, grouped by
+    type and architectural block (encoder, bottleneck, attention gates, decoder).
+    """
+    layers: List[Dict[str, Any]] = []
+    n_bn = 0
+    n_in = 0
+    n_in_affine = 0
+    n_in_nonaffine = 0
+    role_counts: Dict[str, int] = {}
+
+    for name, mod in model.named_modules():
+        if isinstance(mod, (nn.BatchNorm3d, nn.InstanceNorm3d, nn.GroupNorm, nn.LayerNorm)):
+            cls_name = type(mod).__name__
+            role = _classify_attention_unet_norm_role(name)
+            role_counts[role] = role_counts.get(role, 0) + 1
+            if isinstance(mod, nn.BatchNorm3d):
+                n_bn += 1
+            elif isinstance(mod, nn.InstanceNorm3d):
+                n_in += 1
+                if getattr(mod, "affine", False):
+                    n_in_affine += 1
+                else:
+                    n_in_nonaffine += 1
+            layers.append(
+                {
+                    "name": name,
+                    "type": cls_name,
+                    "role": role,
+                    "num_features": int(getattr(mod, "num_features", 0)),
+                    "eps": float(getattr(mod, "eps", 0.0)),
+                    "affine": bool(getattr(mod, "affine", False)),
+                    "track_running_stats": bool(getattr(mod, "track_running_stats", False)),
+                }
+            )
+
+    if n_bn > 0 and n_in_affine == 0:
+        detected_norm = "batch"
+        detected_affine = True
+        detected_track = True
+    elif n_bn == 0 and n_in_affine > 0:
+        detected_norm = "instance"
+        detected_affine = True
+        detected_track = False
+    else:
+        detected_norm = "custom"
+        detected_affine = bool(n_in_affine > 0)
+        detected_track = bool(n_bn > 0)
+
+    return {
+        "detected_normalization": detected_norm,
+        "detected_norm_affine": detected_affine,
+        "detected_norm_track_running_stats": detected_track,
+        "total_norm_layers": len(layers),
+        "n_batchnorm3d": n_bn,
+        "n_instancenorm3d_total": n_in,
+        "n_instancenorm3d_affine": n_in_affine,
+        "n_instancenorm3d_nonaffine_preexisting_merge": n_in_nonaffine,
+        "counts_by_role": role_counts,
+        "layers": layers,
+    }
+
+
+def replace_batchnorm3d_with_instancenorm3d_v2(
+    model: nn.Module,
+    *,
+    affine: bool = True,
+    track_running_stats: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Deterministically replace EVERY ``nn.BatchNorm3d`` layer in ``model``
+    (encoder convs, bottleneck convs, attention gates ``W_g``/``W_x``/``psi``,
+    and decoder ``upconv`` blocks) with ``nn.InstanceNorm3d(num_features,
+    eps=old.eps, affine=affine, track_running_stats=track_running_stats)``.
+
+    Preserves MONAI's pre-existing ``*.merge.adn.N`` ``InstanceNorm3d(affine=False,
+    track_running_stats=False)`` layers unchanged so total trainable parameter
+    count matches the BatchNorm3d baseline identically and initial conv/norm
+    parameters remain bit-for-bit matched under identical seeding.
+    """
+    replaced: List[Dict[str, Any]] = []
+    targets: List[Tuple[str, nn.BatchNorm3d]] = [
+        (name, mod) for name, mod in model.named_modules() if isinstance(mod, nn.BatchNorm3d)
+    ]
+    for full_name, old_bn in targets:
+        parts = full_name.split(".")
+        parent: nn.Module = model
+        for p in parts[:-1]:
+            parent = getattr(parent, p)
+        child_name = parts[-1]
+        new_in = nn.InstanceNorm3d(
+            num_features=int(old_bn.num_features),
+            eps=float(old_bn.eps),
+            affine=bool(affine),
+            track_running_stats=bool(track_running_stats),
+        )
+        if affine:
+            with torch.no_grad():
+                if old_bn.weight is not None and new_in.weight is not None:
+                    new_in.weight.copy_(old_bn.weight)
+                else:
+                    nn.init.ones_(new_in.weight)
+                if old_bn.bias is not None and new_in.bias is not None:
+                    new_in.bias.copy_(old_bn.bias)
+                else:
+                    nn.init.zeros_(new_in.bias)
+        setattr(parent, child_name, new_in)
+        replaced.append(
+            {
+                "name": full_name,
+                "role": _classify_attention_unet_norm_role(full_name),
+                "from_type": "BatchNorm3d",
+                "to_type": "InstanceNorm3d",
+                "num_features": int(old_bn.num_features),
+                "eps": float(old_bn.eps),
+                "affine": bool(affine),
+                "track_running_stats": bool(track_running_stats),
+            }
+        )
+    return replaced
 
 
 def build_attention_unet_v2(
@@ -233,7 +439,10 @@ def build_attention_unet_v2(
 ) -> AttentionUnet:
     """
     Construct a freshly initialized 3D Attention U-Net with EXPLICIT 4 input
-    channels and 5 output classes. Never relies on legacy 4-class defaults and
+    channels, 5 output classes, and explicit normalization configuration
+    (``batch`` preserving MONAI default vs. ``instance`` replacing all
+    ``BatchNorm3d`` layers with ``InstanceNorm3d(affine=True,
+    track_running_stats=False)``). Never relies on legacy 4-class defaults and
     never loads legacy checkpoints.
     """
     if seed is not None:
@@ -248,6 +457,12 @@ def build_attention_unet_v2(
         up_kernel_size=3,
         dropout=float(config.dropout),
     )
+    if config.normalization == "instance":
+        replace_batchnorm3d_with_instancenorm3d_v2(
+            model,
+            affine=bool(config.norm_affine),
+            track_running_stats=bool(config.norm_track_running_stats),
+        )
     return model
 
 

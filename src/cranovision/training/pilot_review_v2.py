@@ -88,6 +88,7 @@ from .pilot_train_v2 import SELECTION_METRIC_NAME
 from .smoke_test_v2 import (
     ATTENTION_UNET_PRESETS_V2,
     build_attention_unet_v2,
+    canonicalize_model_architecture_v2,
     count_model_parameters_v2,
 )
 
@@ -245,8 +246,9 @@ def verify_recovered_pilot_artifacts_v2(
         issues.append(f"Unknown model_preset in run_metadata.json: {preset_name!r}")
         expected_arch = None
     else:
-        expected_arch = ATTENTION_UNET_PRESETS_V2[preset_name].to_dict()
-        if cfg.get("model_architecture") != expected_arch:
+        expected_arch = canonicalize_model_architecture_v2(ATTENTION_UNET_PRESETS_V2[preset_name].to_dict())
+        actual_arch = canonicalize_model_architecture_v2(cfg.get("model_architecture") or {})
+        if actual_arch != expected_arch:
             issues.append("run_metadata model_architecture does not match ATTENTION_UNET_PRESETS_V2 preset.")
 
     if expected_training_commit is not None:
