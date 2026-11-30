@@ -18,13 +18,15 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict, List
 
 import nibabel as nib
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+
+import src.cranovision.inference.mc_dropout_v2 as mc_dropout_v2
 
 from src.cranovision.data.preprocessing_v2 import PreprocessConfigV2
 from src.cranovision.inference.mc_dropout_v2 import (
@@ -283,3 +285,220 @@ def test_native_geometry_comparison_and_visualization_on_synthetic_case(tmp_path
     )
     assert Path(viz["primary_panel_path"]).stat().st_size > 10_000
     assert Path(viz["uncertainty_panel_path"]).stat().st_size > 10_000
+
+
+def test_multi_gpu_rng_isolation_mocked_two_devices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Mocked two-GPU regression check (NOT physical two-GPU hardware verification).
+
+    Verifies that ``mc_dropout_sliding_window_infer_v2``:
+      1. NEVER calls global ``torch.manual_seed`` or ``torch.cuda.manual_seed_all``.
+      2. When targeting ``cuda:0``, snapshots/restores only GPU 0 and NEVER mutates
+         GPU 1's generator (verified both mid-pass and post-call).
+      3. When targeting ``cuda`` (implicit index) with ``current_device() == 1``,
+         snapshots/restores only GPU 1 and NEVER mutates GPU 0's generator.
+      4. When targeting ``cpu`` on a multi-GPU host, touches NEITHER GPU 0 nor GPU 1.
+    """
+    tiny_cfg = AttentionUNetV2Config(
+        preset_name="tiny_multi_gpu_rng",
+        is_baseline_architecture=False,
+        channels=(8, 16, 32),
+        strides=(2, 2),
+        dropout=0.2,
+        normalization="instance",
+        norm_affine=True,
+        norm_track_running_stats=False,
+    )
+    model = build_attention_unet_v2(tiny_cfg, seed=13)
+    x = torch.randn(1, 4, 16, 16, 16, generator=torch.Generator().manual_seed(21))
+    mc_cfg = MCDropoutConfigV2(
+        n_passes=3,
+        base_seed=20260401,
+        sw_config=SlidingWindowConfigV2(roi_size=(16, 16, 16), overlap=0.25, use_amp=False),
+    )
+
+    gen0 = torch.Generator().manual_seed(10001)
+    gen1 = torch.Generator().manual_seed(20002)
+    fake_gens = (gen0, gen1)
+    active_current_device = {"idx": 0}
+    observed_mid_pass: List[Dict[str, Any]] = []
+
+    def _resolve_idx(dev: Any) -> int:
+        if isinstance(dev, int):
+            return dev
+        if isinstance(dev, torch.device):
+            return active_current_device["idx"] if dev.index is None else int(dev.index)
+        return active_current_device["idx"]
+
+    def _forbid_global_manual_seed(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Global torch.manual_seed must not be called; it mutates all CUDA generators.")
+
+    def _forbid_cuda_manual_seed_all(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("torch.cuda.manual_seed_all must not be called; it mutates unselected GPUs.")
+
+    def _fake_blend_weight(roi: Any, **kwargs: Any) -> torch.Tensor:
+        return torch.ones((1, 1, *roi), dtype=torch.float32)
+
+    def _fake_sw_pass(
+        mdl: nn.Module,
+        vol: torch.Tensor,
+        *,
+        orig_spatial: tuple[int, int, int],
+        device: torch.device,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        # Snapshot both fake GPU states BEFORE advancing the targeted generator
+        g0_state = gen0.get_state().clone()
+        g1_state = gen1.get_state().clone()
+        if device.type == "cuda":
+            idx = _resolve_idx(device)
+            # Simulate CUDA dropout consuming random numbers from ONLY the selected GPU generator
+            draw = torch.rand((1, 5, *orig_spatial), generator=fake_gens[idx])
+        else:
+            # Simulate CPU dropout consuming random numbers from ONLY the CPU default generator
+            draw = torch.rand((1, 5, *orig_spatial))
+        observed_mid_pass.append(
+            {
+                "device": str(device),
+                "g0_state_before_draw": g0_state,
+                "g1_state_before_draw": g1_state,
+            }
+        )
+        probs = torch.softmax(draw, dim=1)
+        return probs
+
+    monkeypatch.setattr(torch, "manual_seed", _forbid_global_manual_seed)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", _forbid_cuda_manual_seed_all)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: active_current_device["idx"])
+    monkeypatch.setattr(torch.cuda, "init", lambda: None)
+    monkeypatch.setattr(torch.cuda, "default_generators", fake_gens)
+    monkeypatch.setattr(torch.cuda, "get_rng_state", lambda device="cuda": fake_gens[_resolve_idx(device)].get_state())
+    monkeypatch.setattr(
+        torch.cuda,
+        "set_rng_state",
+        lambda new_state, device="cuda": fake_gens[_resolve_idx(device)].set_state(new_state),
+    )
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(mc_dropout_v2, "make_blend_weight_3d", _fake_blend_weight)
+    monkeypatch.setattr(mc_dropout_v2, "_run_one_sliding_window_pass_v2", _fake_sw_pass)
+
+    # Pre-record exact caller RNG states & expected next draws for CPU, GPU 0, and GPU 1
+    def _snapshot_expected() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        cpu_st = torch.default_generator.get_state().clone()
+        g0_st = gen0.get_state().clone()
+        g1_st = gen1.get_state().clone()
+        exp_cpu = torch.rand(4)
+        exp_g0 = torch.rand(4, generator=gen0)
+        exp_g1 = torch.rand(4, generator=gen1)
+        torch.default_generator.set_state(cpu_st)
+        gen0.set_state(g0_st)
+        gen1.set_state(g1_st)
+        return g0_st, g1_st, exp_cpu, exp_g0, exp_g1
+
+    # --- Case A: explicit cuda:0 -> GPU 1 untouched even mid-pass; GPU 0 & CPU restored ---
+    torch.default_generator.manual_seed(5555)
+    g0_st, g1_st, exp_cpu, exp_g0, exp_g1 = _snapshot_expected()
+    observed_mid_pass.clear()
+
+    out_gpu0 = mc_dropout_sliding_window_infer_v2(model, x, config=mc_cfg, device=torch.device("cuda:0"))
+    assert len(observed_mid_pass) == mc_cfg.n_passes
+    for rec in observed_mid_pass:
+        assert torch.equal(rec["g1_state_before_draw"], g1_st), "Unselected GPU 1 was mutated mid-pass!"
+    assert torch.equal(torch.rand(4), exp_cpu)
+    assert torch.equal(torch.rand(4, generator=gen0), exp_g0)
+    assert torch.equal(torch.rand(4, generator=gen1), exp_g1)
+    assert float(out_gpu0["mutual_information_pp"].max()) > 0.0
+
+    # --- Case B: implicit cuda with current_device() == 1 -> GPU 0 untouched even mid-pass ---
+    active_current_device["idx"] = 1
+    g0_st, g1_st, exp_cpu, exp_g0, exp_g1 = _snapshot_expected()
+    observed_mid_pass.clear()
+
+    out_gpu1 = mc_dropout_sliding_window_infer_v2(model, x, config=mc_cfg, device=torch.device("cuda"))
+    assert len(observed_mid_pass) == mc_cfg.n_passes
+    for rec in observed_mid_pass:
+        assert torch.equal(rec["g0_state_before_draw"], g0_st), "Unselected GPU 0 was mutated mid-pass!"
+    assert torch.equal(torch.rand(4), exp_cpu)
+    assert torch.equal(torch.rand(4, generator=gen0), exp_g0)
+    assert torch.equal(torch.rand(4, generator=gen1), exp_g1)
+    # Same pass seeds on GPU 1 produce identical probabilities as GPU 0
+    assert np.array_equal(out_gpu0["mean_probabilities_pp"], out_gpu1["mean_probabilities_pp"])
+
+    # --- Case C: cpu device on multi-GPU host -> NEITHER GPU 0 nor GPU 1 touched ---
+    g0_st, g1_st, exp_cpu, exp_g0, exp_g1 = _snapshot_expected()
+    observed_mid_pass.clear()
+
+    mc_dropout_sliding_window_infer_v2(model, x, config=mc_cfg, device=torch.device("cpu"))
+    assert len(observed_mid_pass) == mc_cfg.n_passes
+    for rec in observed_mid_pass:
+        assert torch.equal(rec["g0_state_before_draw"], g0_st), "GPU 0 was mutated during CPU MC pass!"
+        assert torch.equal(rec["g1_state_before_draw"], g1_st), "GPU 1 was mutated during CPU MC pass!"
+    assert torch.equal(torch.rand(4), exp_cpu)
+    assert torch.equal(torch.rand(4, generator=gen0), exp_g0)
+    assert torch.equal(torch.rand(4, generator=gen1), exp_g1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No local CUDA device available")
+def test_local_real_cuda_rng_isolation_when_available() -> None:
+    """
+    Local single-GPU hardware check (verifies real CPU + cuda:0 RNG isolation;
+    does NOT substitute for physical two-GPU hardware verification when
+    ``torch.cuda.device_count() < 2``).
+    """
+    tiny_cfg = AttentionUNetV2Config(
+        preset_name="tiny_real_cuda_rng",
+        is_baseline_architecture=False,
+        channels=(8, 16, 32),
+        strides=(2, 2),
+        dropout=0.2,
+        normalization="instance",
+        norm_affine=True,
+        norm_track_running_stats=False,
+    )
+    model_cpu = build_attention_unet_v2(tiny_cfg, seed=19)
+    x = torch.randn(1, 4, 16, 16, 16, generator=torch.Generator().manual_seed(29))
+    mc_cfg_cpu = MCDropoutConfigV2(
+        n_passes=3,
+        base_seed=20260401,
+        sw_config=SlidingWindowConfigV2(roi_size=(16, 16, 16), overlap=0.25, use_amp=False),
+    )
+
+    # 1. Running on CPU must NOT mutate real cuda:0 RNG state
+    torch.cuda.init()
+    torch.cuda.default_generators[0].manual_seed(314159)
+    cuda0_state_before = torch.cuda.get_rng_state(0).clone()
+    exp_cuda0 = torch.rand(4, device="cuda:0")
+    torch.cuda.set_rng_state(cuda0_state_before, 0)
+
+    mc_dropout_sliding_window_infer_v2(model_cpu, x, config=mc_cfg_cpu, device=torch.device("cpu"))
+    assert torch.equal(torch.cuda.get_rng_state(0), cuda0_state_before)
+    assert torch.equal(torch.rand(4, device="cuda:0"), exp_cuda0)
+
+    # 2. Running on real cuda:0 must restore both CPU and cuda:0 RNG and be bit-reproducible
+    model_gpu = build_attention_unet_v2(tiny_cfg, seed=19).to("cuda:0")
+    mc_cfg_gpu = MCDropoutConfigV2(
+        n_passes=3,
+        base_seed=20260401,
+        sw_config=SlidingWindowConfigV2(roi_size=(16, 16, 16), overlap=0.25, use_amp=True),
+    )
+    torch.default_generator.manual_seed(8080)
+    torch.cuda.default_generators[0].manual_seed(9090)
+    cpu_st = torch.default_generator.get_state().clone()
+    gpu_st = torch.cuda.get_rng_state(0).clone()
+    exp_cpu = torch.rand(4)
+    exp_gpu = torch.rand(4, device="cuda:0")
+    torch.default_generator.set_state(cpu_st)
+    torch.cuda.set_rng_state(gpu_st, 0)
+
+    out1 = mc_dropout_sliding_window_infer_v2(model_gpu, x, config=mc_cfg_gpu, device=torch.device("cuda:0"))
+    assert torch.equal(torch.rand(4), exp_cpu)
+    assert torch.equal(torch.rand(4, device="cuda:0"), exp_gpu)
+    assert float(out1["mutual_information_pp"].max()) > 0.0
+
+    out2 = mc_dropout_sliding_window_infer_v2(model_gpu, x, config=mc_cfg_gpu, device=torch.device("cuda:0"))
+    assert np.array_equal(out1["mean_probabilities_pp"], out2["mean_probabilities_pp"])
+    assert np.array_equal(out1["pred_labels_pp"], out2["pred_labels_pp"])

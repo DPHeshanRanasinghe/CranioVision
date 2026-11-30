@@ -11,22 +11,29 @@ inference modules. Designed for bounded feasibility inspection ONLY:
      ``InstanceNorm*``, ``GroupNorm``, ``LayerNorm``) strictly in ``eval()``
      mode so normalization behavior remains 100% unchanged.
   3. Preserves model weights, buffers, original per-module ``.training`` modes
-     (even mixed modes), and the caller's global PyTorch/CUDA RNG state.
+     (even mixed modes), and the caller's CPU and CUDA RNG state across all
+     devices (seeding ONLY the CPU default generator and, when running on CUDA,
+     ONLY the single selected CUDA device generator saved/restored by
+     ``torch.random.fork_rng(...)``).
   4. Sampling policy (``per_pass_seeded_independent_window_dropout``):
-     pass ``t in {0, ..., T-1}`` seeds PyTorch CPU/CUDA RNG deterministically
-     with ``base_seed + t`` inside ``torch.random.fork_rng(...)``; within pass
-     ``t``, each overlapping ``128^3`` sliding window draws an independent
-     dropout mask under active nonzero-``p`` dropout, blends pass logits with
-     Gaussian weights, and converts to 5-class softmax probabilities ``P_t``.
+     pass ``t in {0, ..., T-1}`` seeds the CPU default generator and (if on
+     CUDA) the selected CUDA device generator deterministically with
+     ``base_seed + t`` inside ``torch.random.fork_rng(devices=fork_devices)``;
+     within pass ``t``, each overlapping ``128^3`` sliding window draws an
+     independent dropout mask under active nonzero-``p`` dropout, blends pass
+     logits with Gaussian weights, and converts to 5-class softmax
+     probabilities ``P_t``.
   5. Aggregates strictly via mean probabilities ``P_bar = mean_t(P_t)`` and
      ``argmax(P_bar)``, restoring valid 5-class probabilities (summing to 1.0
      at every native voxel), discrete ``uint8`` masks in ``{0..4}``, and
      continuous uncertainty maps (predictive entropy, epistemic mutual
      information / BALD, mean class-probability std, and inter-pass class
      variation ratio) to exact native NIfTI geometry.
-  6. Interpretive boundary: do NOT interpret ``1 - variation`` (or low entropy
-     / MI) as calibrated confidence or claim clinical safety. Do NOT tune
-     dropout rates, thresholds, or select a deployment method from a 3-case
+  6. Interpretive boundary: predictive entropy measures 5-class predictive
+     spread; calibration (over- or under-confidence) and its causes are NOT
+     established here. Do NOT interpret ``1 - variation`` (or low entropy / MI)
+     as calibrated confidence or claim clinical safety. Do NOT tune dropout
+     rates, thresholds, or select a deployment method from a 3-case
      feasibility check. Outer-test patients remain strictly locked.
 """
 from __future__ import annotations
@@ -132,8 +139,10 @@ class MCDropoutConfigV2:
             "base_seed": int(self.base_seed),
             "sampling_policy": self.sampling_policy,
             "sampling_policy_description": (
-                "For pass t in 0..n_passes-1, PyTorch CPU/CUDA RNG is seeded deterministically "
-                "with base_seed + t inside torch.random.fork_rng() (preserving caller RNG state). "
+                "For pass t in 0..n_passes-1, ONLY the CPU default generator and (when running "
+                "on CUDA) ONLY the single selected CUDA device generator are seeded deterministically "
+                "with base_seed + t inside torch.random.fork_rng(devices=fork_devices), preserving "
+                "caller CPU RNG and every CUDA device's RNG state without touching unselected GPUs. "
                 "Within pass t, all overlapping 128^3 sliding windows execute in fixed (x,y,z) "
                 "order with active nonzero-p dropout drawing fresh independent Bernoulli masks "
                 "per window forward pass while all normalization layers remain in eval() mode. "
@@ -144,8 +153,10 @@ class MCDropoutConfigV2:
             "sw_config": self.sw_config.to_dict(),
             "calibration_and_safety_disclaimer": (
                 "Uncertainty/variation summaries (predictive entropy, epistemic mutual information, "
-                "class-probability std, variation ratio) are raw stochastic-pass dispersion diagnostics. "
-                "Do NOT interpret 1 - variation or low entropy as calibrated confidence or claim clinical safety."
+                "class-probability std, variation ratio) are raw predictive-spread and stochastic-pass "
+                "dispersion diagnostics. Predictive entropy measures class-probability spread; calibration "
+                "(over- or under-confidence) and its causes are not established here. Do NOT interpret "
+                "1 - variation or low entropy as calibrated confidence or claim clinical safety."
             ),
         }
 
@@ -182,6 +193,22 @@ def inspect_dropout_and_norm_modules_v2(model: nn.Module) -> Dict[str, Any]:
         "zero_p_dropout_layers": zero_p_dropout,
         "norm_layers": norm_modules,
     }
+
+
+def _seed_scoped_generators_v2(seed: int, *, cuda_device_index: Optional[int]) -> None:
+    """
+    Seed ONLY the CPU default generator and, if ``cuda_device_index`` is not None,
+    ONLY that single CUDA device's default generator.
+
+    Deliberately avoids ``torch.manual_seed`` and ``torch.cuda.manual_seed_all``,
+    both of which mutate RNG state on every CUDA device (including devices not
+    snapshotted by ``torch.random.fork_rng(devices=fork_devices)``).
+    """
+    seed_int = int(seed)
+    torch.default_generator.manual_seed(seed_int)
+    if cuda_device_index is not None:
+        torch.cuda.init()
+        torch.cuda.default_generators[int(cuda_device_index)].manual_seed(seed_int)
 
 
 def _run_one_sliding_window_pass_v2(
@@ -359,9 +386,19 @@ def mc_dropout_sliding_window_infer_v2(
     pass_seconds: List[float] = []
     pass_fg_voxels: List[int] = []
 
-    fork_devices = [device.index if device.index is not None else 0] if (device.type == "cuda" and torch.cuda.is_available()) else []
-    if device.type == "cuda" and torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats(device)
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                f"CUDA device {device} requested for MC-dropout inference, but CUDA is not available."
+            )
+        cuda_device_index: Optional[int] = (
+            int(device.index) if device.index is not None else int(torch.cuda.current_device())
+        )
+        fork_devices: List[int] = [cuda_device_index]
+        torch.cuda.reset_peak_memory_stats(cuda_device_index)
+    else:
+        cuda_device_index = None
+        fork_devices = []
 
     try:
         if not (all_norms_eval and all_nonzero_dropout_active and all_zero_p_dropout_eval):
@@ -375,9 +412,7 @@ def mc_dropout_sliding_window_infer_v2(
                     tp0 = time.perf_counter()
                     p_seed = int(config.base_seed) + t
                     pass_seeds.append(p_seed)
-                    torch.manual_seed(p_seed)
-                    if device.type == "cuda" and torch.cuda.is_available():
-                        torch.cuda.manual_seed_all(p_seed)
+                    _seed_scoped_generators_v2(p_seed, cuda_device_index=cuda_device_index)
 
                     probs_t_tensor = _run_one_sliding_window_pass_v2(
                         model,
@@ -410,13 +445,13 @@ def mc_dropout_sliding_window_infer_v2(
             mod.train(orig_modes[name])
 
     peak_alloc_mb = (
-        round(torch.cuda.max_memory_allocated(device) / (1024 ** 2), 2)
-        if (device.type == "cuda" and torch.cuda.is_available())
+        round(torch.cuda.max_memory_allocated(cuda_device_index) / (1024 ** 2), 2)
+        if cuda_device_index is not None
         else 0.0
     )
     peak_res_mb = (
-        round(torch.cuda.max_memory_reserved(device) / (1024 ** 2), 2)
-        if (device.type == "cuda" and torch.cuda.is_available())
+        round(torch.cuda.max_memory_reserved(cuda_device_index) / (1024 ** 2), 2)
+        if cuda_device_index is not None
         else 0.0
     )
 
