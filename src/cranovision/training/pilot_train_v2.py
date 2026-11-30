@@ -1605,6 +1605,7 @@ def stage_resumed_run_directory_v2(
         "final_val_summary.json",
     )
     optional_report_rel = (
+        "m3e_ce_weighting_parity_check.json",
         "m3d_budget_parity_check.json",
         "experiment_parity_check.json",
         "preflight_benchmark.json",

@@ -33,6 +33,7 @@ import hashlib
 import json
 import math
 import statistics
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -56,6 +57,7 @@ from ..data.loaders_v2 import (
 )
 from ..data.patient_splits import DEFAULT_MANIFEST_PATH
 from ..data.preprocessing_v2 import load_verified_manifest_v2
+from .losses_v2 import DiceCELossConfigV2
 from .metrics_v2 import AUXILIARY_REGIONS_V2, PRIMARY_REGIONS_V2
 from .pilot_review_v2 import (
     MODALITY_DISPLAY_NAMES_V2,
@@ -94,6 +96,14 @@ M3D_DEFAULT_EARLY_STOPPING_MIN_DELTA = 0.002
 M3D_DEFAULT_LABEL = (
     "Milestone 3D Fold 0 InstanceNorm3d Max-50-Epoch Training-Budget & Cosine-Horizon Experiment "
     "(Max 5,900 Updates, T_max=50, Pragmatic Dev Early Stopping patience=10/min_delta=0.002; "
+    "Single-Seed Exploratory — NOT Final Benchmark)"
+)
+M3E_DEFAULT_RUN_ID = "m3e_fold0_instancenorm_cew5_50ep"
+M3E_DEFAULT_CE_CLASS_WEIGHTS: Tuple[float, float, float, float, float] = (1.0, 5.0, 1.0, 1.0, 1.0)
+M3E_DEFAULT_LABEL = (
+    "Milestone 3E Fold 0 InstanceNorm3d Single-Variable CE-Weighting Experiment "
+    "(Exploratory ce_class_weights=(1,5,1,1,1) on NETC only, Unweighted Dice, "
+    "Max 50 Epochs / T_max=50, Pragmatic Dev Early Stopping patience=10/min_delta=0.002; "
     "Single-Seed Exploratory — NOT Final Benchmark)"
 )
 # Verified empirical timings measured during Milestone 3C on Kaggle Tesla T4 (commit 27bff8e2)
@@ -2640,6 +2650,209 @@ def build_m3d_vs_m3c_comparison_v2(
     }
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 7. MILESTONE 3E — SINGLE-VARIABLE CE CLASS WEIGHTING (ce_class_weights=(1,5,1,1,1))
+# ══════════════════════════════════════════════════════════════════════════════
+
+def build_fold0_m3e_ce_weighted_config_v2(
+    *,
+    run_training: bool = False,
+    ce_class_weights: Sequence[float] = M3E_DEFAULT_CE_CLASS_WEIGHTS,
+    max_epochs: int = M3D_DEFAULT_MAX_EPOCHS,
+    early_stopping_enabled: bool = True,
+    early_stopping_patience: Optional[int] = M3D_DEFAULT_EARLY_STOPPING_PATIENCE,
+    early_stopping_min_delta: float = M3D_DEFAULT_EARLY_STOPPING_MIN_DELTA,
+    num_workers: int = 2,
+    pin_memory: bool = True,
+    cache_mode: str = "disk",
+    val_n_bootstrap: int = 500,
+    run_id: str = M3E_DEFAULT_RUN_ID,
+    model_preset: str = "baseline_full_instancenorm",
+) -> Fold0PilotConfigV2:
+    """
+    Construct the Milestone 3E Fold 0 ``Fold0PilotConfigV2`` by cloning the exact
+    Milestone 3D configuration and changing ONLY ``loss_config.ce_class_weights``
+    (default ``(1.0, 5.0, 1.0, 1.0, 1.0)`` — exploratory starting weight on
+    ``1:NETC`` only; does NOT guarantee improvement).
+
+    Dice loss remains strictly unweighted (``dice_class_weights=None``) and the
+    existing voxel-mean CE reduction (``F.cross_entropy(..., reduction='none').mean()``)
+    is preserved unchanged. All other M3D settings (fresh weights, seed 20260401,
+    manifest, preprocessing, sampling, augmentation, AdamW, LR, T_max=50,
+    early stopping, and sliding-window inference) remain identical to M3D.
+    """
+    weights_tuple = tuple(float(w) for w in ce_class_weights)
+    if len(weights_tuple) != 5:
+        raise ValueError(f"M3E ce_class_weights must have 5 class weights (BG, NETC, SNFH, ET, RC), got {weights_tuple}.")
+    base_m3d = build_fold0_instancenorm_50ep_config_v2(
+        run_training=run_training,
+        max_epochs=max_epochs,
+        early_stopping_enabled=early_stopping_enabled,
+        early_stopping_patience=early_stopping_patience,
+        early_stopping_min_delta=early_stopping_min_delta,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        cache_mode=cache_mode,
+        val_n_bootstrap=val_n_bootstrap,
+        run_id=run_id,
+        model_preset=model_preset,
+    )
+    m3e_loss_cfg = replace(base_m3d.loss_config, ce_class_weights=weights_tuple)
+    assert m3e_loss_cfg.dice_class_weights is None, "M3E must keep soft-Dice strictly unweighted."
+    return replace(
+        base_m3d,
+        run_id=run_id,
+        pilot_label=M3E_DEFAULT_LABEL,
+        loss_config=m3e_loss_cfg,
+    )
+
+
+def verify_m3e_vs_m3d_parity_v2(
+    *,
+    m3d_run_metadata_path: Optional[Path] = None,
+    m3d_epoch_history_path: Optional[Path] = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    ce_class_weights: Sequence[float] = M3E_DEFAULT_CE_CLASS_WEIGHTS,
+    max_epochs: int = M3D_DEFAULT_MAX_EPOCHS,
+    seed: int = 20260401,
+    model_preset: str = "baseline_full_instancenorm",
+) -> Dict[str, Any]:
+    """
+    Verify strict single-variable experimental parity between Milestone 3D
+    (comparator, ``ce_class_weights=None``) and Milestone 3E
+    (``ce_class_weights=(1,5,1,1,1)``):
+      1. The ONLY experimental config diff is ``loss_config.ce_class_weights``
+         (plus run metadata identifiers ``run_id``, ``pilot_label``, ``run_training``).
+      2. Soft-Dice remains 100% unweighted (``dice_class_weights=None``) and all
+         other loss, model, optimizer, scheduler, early-stopping, preprocessing,
+         sampling, augmentation, and inference settings match M3D identically.
+      3. Fresh model initialization matches M3D identically (23,628,677 params,
+         0 BatchNorm3d, 30 InstanceNorm3d).
+      4. Reconstructed patient-balanced sampling plans match M3D's recovered
+         ``epoch_history.json`` SHA-256 hashes across all 26 completed epochs
+         (lightweight hash verification; does NOT replay preprocessing or patches).
+    """
+    cfg_m3e = build_fold0_m3e_ce_weighted_config_v2(
+        run_training=False,
+        ce_class_weights=ce_class_weights,
+        max_epochs=int(max_epochs),
+        model_preset=model_preset,
+    ).to_dict()
+
+    if m3d_run_metadata_path is not None and Path(m3d_run_metadata_path).is_file():
+        m3d_meta = json.loads(Path(m3d_run_metadata_path).read_text(encoding="utf-8"))
+        ref_cfg = dict(m3d_meta["config"])
+        comparator_source = str(m3d_run_metadata_path)
+    else:
+        ref_cfg = build_fold0_instancenorm_50ep_config_v2(
+            run_training=False, max_epochs=int(max_epochs), model_preset=model_preset
+        ).to_dict()
+        comparator_source = "build_fold0_instancenorm_50ep_config_v2()"
+
+    # Fresh model initialization & normalization check
+    model = build_attention_unet_v2(ATTENTION_UNET_PRESETS_V2[model_preset], seed=seed)
+    param_stats = count_model_parameters_v2(model)
+    norm_inv = inspect_model_normalization_v2(model)
+    del model
+
+    # Strict single-variable diff check: ONLY run identifiers + loss_config.ce_class_weights may differ
+    intended_top_keys = {"run_id", "pilot_label", "run_training"}
+    recorded_intended: Dict[str, Any] = {}
+    unexpected_diffs: Dict[str, Any] = {}
+
+    for k in sorted(set(ref_cfg.keys()) | set(cfg_m3e.keys())):
+        rv = ref_cfg.get(k)
+        mv = cfg_m3e.get(k)
+        if k == "loss_config" and isinstance(rv, Mapping) and isinstance(mv, Mapping):
+            loss_intended: Dict[str, Any] = {}
+            loss_unexpected: Dict[str, Any] = {}
+            for lk in sorted(set(rv.keys()) | set(mv.keys())):
+                if rv.get(lk) != mv.get(lk):
+                    if lk == "ce_class_weights":
+                        loss_intended[lk] = {"m3d": rv.get(lk), "m3e": mv.get(lk)}
+                    else:
+                        loss_unexpected[lk] = {"m3d": rv.get(lk), "m3e": mv.get(lk)}
+            if loss_intended:
+                recorded_intended["loss_config"] = loss_intended
+            if loss_unexpected:
+                unexpected_diffs["loss_config"] = loss_unexpected
+        elif k == "model_architecture" and isinstance(rv, Mapping) and isinstance(mv, Mapping):
+            if canonicalize_model_architecture_v2(rv) != canonicalize_model_architecture_v2(mv):
+                unexpected_diffs[k] = {"m3d": rv, "m3e": mv}
+        elif k == "early_stopping":
+            if canonicalize_early_stopping_config_v2(rv) != canonicalize_early_stopping_config_v2(mv):
+                unexpected_diffs[k] = {"m3d": rv, "m3e": mv}
+        elif rv != mv:
+            if k in intended_top_keys:
+                recorded_intended[k] = {"m3d": rv, "m3e": mv}
+            else:
+                unexpected_diffs[k] = {"m3d": rv, "m3e": mv}
+
+    # Lightweight sampling-plan SHA-256 parity check against M3D's 26 completed epochs
+    sampling_check: Dict[str, Any] = {"checked": False, "epochs_planned": 0, "matched_m3d_epochs": None}
+    if manifest_path is not None and Path(manifest_path).is_file():
+        manifest = load_verified_manifest_v2(manifest_path)
+        fold0_cases = manifest["folds"][0]["train_cases"]
+        case_dicts = [
+            {"case_id": cid, "patient_id": cid.rsplit("-", 1)[0], "fold": 0, "partition": "train"}
+            for cid in fold0_cases
+        ]
+        sampler = PatientBalancedScanSamplerV2(
+            case_dicts,
+            config=PatientBalancedSamplerConfigV2(samples_per_epoch=None, base_seed=seed),
+        )
+        plan_shas = [hash_sampling_plan_v2(sampler.plan_epoch(ep)) for ep in range(int(max_epochs))]
+        sampling_check["checked"] = True
+        sampling_check["epochs_planned"] = len(plan_shas)
+        if m3d_epoch_history_path is not None and Path(m3d_epoch_history_path).is_file():
+            m3d_hist = json.loads(Path(m3d_epoch_history_path).read_text(encoding="utf-8")).get("history", [])
+            m3d_shas = [str(h["sampling_plan_sha256"]) for h in m3d_hist]
+            matches = [a == b for a, b in zip(plan_shas[: len(m3d_shas)], m3d_shas)]
+            sampling_check["m3d_history_epochs_compared"] = len(m3d_shas)
+            sampling_check["n_epochs_matched_m3d"] = int(sum(matches))
+            sampling_check["matched_m3d_epochs"] = bool(len(m3d_shas) > 0 and all(matches))
+
+    expected_w = [float(w) for w in ce_class_weights]
+    all_passed = bool(
+        param_stats["total"] == 23_628_677
+        and norm_inv["n_batchnorm3d"] == 0
+        and len(unexpected_diffs) == 0
+        and cfg_m3e["loss_config"]["ce_class_weights"] == expected_w
+        and cfg_m3e["loss_config"]["dice_class_weights"] is None
+        and cfg_m3e["outer_test_locked"] is True
+        and sampling_check.get("matched_m3d_epochs") in (None, True)
+    )
+
+    return {
+        "ablation_version": NORM_ABLATION_V2_VERSION,
+        "experiment_id": cfg_m3e["run_id"],
+        "comparator_source": comparator_source,
+        "all_parity_checks_passed": all_passed,
+        "only_experimental_change": {
+            "parameter": "loss_config.ce_class_weights",
+            "m3d_value": None,
+            "m3e_value": expected_w,
+            "class_mapping": {CLASS_CODES_V2[i]: expected_w[i] for i in range(len(expected_w))},
+            "dice_class_weights": None,
+            "ce_reduction": "voxel_mean: F.cross_entropy(..., weight=ce_w, reduction='none').mean()",
+            "exploratory_disclaimer": (
+                "Weight 5.0 on class 1 (NETC) is an exploratory starting value motivated by the M3D "
+                "Fold 0 training-only gradient audit; it is NOT a tuned optimum and does NOT guarantee improvement."
+            ),
+        },
+        "seed": int(seed),
+        "model_preset": model_preset,
+        "planned_max_epochs": int(max_epochs),
+        "model_parameters": param_stats,
+        "normalization_inventory": {k: v for k, v in norm_inv.items() if k != "layers"},
+        "config_parity": {
+            "intended_differences": recorded_intended,
+            "unexpected_differences": unexpected_diffs,
+        },
+        "sampling_plan_parity": sampling_check,
+    }
+
+
 __all__ = [
     "M3A_VERIFIED_KAGGLE_DATA_DIR",
     "M3C_DEFAULT_LABEL",
@@ -2650,10 +2863,14 @@ __all__ = [
     "M3D_DEFAULT_LABEL",
     "M3D_DEFAULT_MAX_EPOCHS",
     "M3D_DEFAULT_RUN_ID",
+    "M3E_DEFAULT_CE_CLASS_WEIGHTS",
+    "M3E_DEFAULT_LABEL",
+    "M3E_DEFAULT_RUN_ID",
     "NORM_ABLATION_V2_VERSION",
     "assert_distinct_run_directories_v2",
     "build_fold0_instancenorm_50ep_config_v2",
     "build_fold0_instancenorm_config_v2",
+    "build_fold0_m3e_ce_weighted_config_v2",
     "build_m3d_vs_m3c_comparison_v2",
     "build_predeclared_norm_comparison_v2",
     "compute_netc_spatial_overlap_summary_v2",
@@ -2666,6 +2883,7 @@ __all__ = [
     "plot_norm_matched_case_overlay_v2",
     "resolve_local_prediction_path_v2",
     "verify_50ep_budget_parity_v2",
+    "verify_m3e_vs_m3d_parity_v2",
     "verify_normalization_experiment_parity_v2",
     "verify_recovered_m3a_m3c_identity_v2",
 ]
