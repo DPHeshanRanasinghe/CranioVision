@@ -913,16 +913,29 @@ def plot_norm_comparison_curves_v2(
     bn_history: Sequence[Mapping[str, Any]],
     in_history: Sequence[Mapping[str, Any]],
     output_path: Path,
+    *,
+    baseline_short_label: str = "BN",
+    candidate_short_label: str = "IN",
+    baseline_legend_label: str = "BatchNorm3d",
+    candidate_legend_label: str = "InstanceNorm3d",
+    loss_panel_subtitle: str = "(BatchNorm3d Dashed vs InstanceNorm3d Solid)",
+    loss_panel_note: Optional[str] = None,
+    suptitle: str = (
+        "Milestone 3C — Controlled Fold 0 Normalization Comparison: "
+        "BatchNorm3d vs InstanceNorm3d (Single-Seed Exploratory; Outer Test Locked)"
+    ),
+    subtitle: Optional[str] = None,
 ) -> str:
     """
-    Render 3-panel side-by-side learning-curve comparison between Milestone 3A
-    (BatchNorm3d) and Milestone 3C (InstanceNorm3d):
+    Render 3-panel side-by-side learning-curve comparison between a baseline
+    run and candidate run (defaults preserve Milestone 3C BatchNorm3d vs.
+    InstanceNorm3d reporting unchanged):
       A. Training total, soft-Dice, and CE loss.
       B. Inner-validation patient-averaged Primary Macro-4 Dice (best markers).
       C. Inner-validation per-region Dice (WT, RC, ET, NETC all-state*).
     """
     if not bn_history or not in_history:
-        raise ValueError("Both bn_history and in_history must be non-empty.")
+        raise ValueError("Both baseline and candidate histories must be non-empty.")
     import matplotlib
 
     matplotlib.use("Agg")
@@ -931,29 +944,47 @@ def plot_norm_comparison_curves_v2(
     ep_bn = [int(h["epoch"]) + 1 for h in bn_history]
     ep_in = [int(h["epoch"]) + 1 for h in in_history]
 
-    fig, axes = plt.subplots(1, 3, figsize=(18.0, 5.4), dpi=170)
-    fig.subplots_adjust(left=0.055, right=0.975, top=0.79, bottom=0.14, wspace=0.27)
+    fig, axes = plt.subplots(1, 3, figsize=(18.4, 6.1 if loss_panel_note else (5.7 if subtitle else 5.4)), dpi=170)
+    fig.subplots_adjust(
+        left=0.055,
+        right=0.975,
+        top=0.75 if subtitle else 0.79,
+        bottom=0.22 if loss_panel_note else 0.14,
+        wspace=0.27,
+    )
 
     # Panel A: Training Loss (Total, Dice, CE)
     ax = axes[0]
-    ax.plot(ep_bn, [float(h["train_loss"]) for h in bn_history], "--o", color="#1D4ED8", lw=1.9, ms=4.0, label="BN Total")
-    ax.plot(ep_in, [float(h["train_loss"]) for h in in_history], "-o", color="#DC2626", lw=2.2, ms=4.5, label="IN Total")
-    ax.plot(ep_bn, [float(h["train_dice_loss"]) for h in bn_history], ":^", color="#60A5FA", lw=1.5, ms=3.5, label="BN Soft-Dice")
-    ax.plot(ep_in, [float(h["train_dice_loss"]) for h in in_history], "-^", color="#F97316", lw=1.8, ms=4.0, label="IN Soft-Dice")
-    ax.plot(ep_bn, [float(h["train_ce_loss"]) for h in bn_history], ":s", color="#93C5FD", lw=1.5, ms=3.5, label="BN CE")
-    ax.plot(ep_in, [float(h["train_ce_loss"]) for h in in_history], "-s", color="#10B981", lw=1.8, ms=4.0, label="IN CE")
+    ax.plot(ep_bn, [float(h["train_loss"]) for h in bn_history], "--o", color="#1D4ED8", lw=1.9, ms=4.0, label=f"{baseline_short_label} Total")
+    ax.plot(ep_in, [float(h["train_loss"]) for h in in_history], "-o", color="#DC2626", lw=2.2, ms=4.5, label=f"{candidate_short_label} Total")
+    ax.plot(ep_bn, [float(h["train_dice_loss"]) for h in bn_history], ":^", color="#60A5FA", lw=1.5, ms=3.5, label=f"{baseline_short_label} Soft-Dice")
+    ax.plot(ep_in, [float(h["train_dice_loss"]) for h in in_history], "-^", color="#F97316", lw=1.8, ms=4.0, label=f"{candidate_short_label} Soft-Dice")
+    ax.plot(ep_bn, [float(h["train_ce_loss"]) for h in bn_history], ":s", color="#93C5FD", lw=1.5, ms=3.5, label=f"{baseline_short_label} CE")
+    ax.plot(ep_in, [float(h["train_ce_loss"]) for h in in_history], "-s", color="#10B981", lw=1.8, ms=4.0, label=f"{candidate_short_label} CE")
     ax.set_xlabel("Epoch (1-indexed)")
     ax.set_ylabel("Mean Training Loss")
-    ax.set_title("A. Training Loss Decomposition\n(BatchNorm3d Dashed vs InstanceNorm3d Solid)", fontweight="bold", fontsize=9.8)
+    ax.set_title(f"A. Training Loss Decomposition\n{loss_panel_subtitle}", fontweight="bold", fontsize=9.6)
     ax.grid(alpha=0.35, ls="--")
-    ax.legend(fontsize=7.4, ncol=2)
+    ax.legend(fontsize=7.3, ncol=2, loc="upper right")
+    if loss_panel_note:
+        ax.text(
+            0.5,
+            -0.27,
+            loss_panel_note,
+            transform=ax.transAxes,
+            fontsize=7.3,
+            va="top",
+            ha="center",
+            color="#7C2D12",
+            bbox={"boxstyle": "round,pad=0.32", "facecolor": "#FEF3C7", "edgecolor": "#D97706", "alpha": 0.95},
+        )
 
     # Panel B: Inner-val Macro-4 Dice
     ax = axes[1]
     bn_m4 = [float(h["val_selection_score"]) for h in bn_history]
     in_m4 = [float(h["val_selection_score"]) for h in in_history]
-    ax.plot(ep_bn, bn_m4, "--s", color="#1D4ED8", lw=2.0, ms=4.8, label=f"BatchNorm3d (best={max(bn_m4):.4f}, final={bn_m4[-1]:.4f})")
-    ax.plot(ep_in, in_m4, "-o", color="#DC2626", lw=2.4, ms=5.2, label=f"InstanceNorm3d (best={max(in_m4):.4f}, final={in_m4[-1]:.4f})")
+    ax.plot(ep_bn, bn_m4, "--s", color="#1D4ED8", lw=2.0, ms=4.8, label=f"{baseline_legend_label} (best={max(bn_m4):.4f}, last={bn_m4[-1]:.4f})")
+    ax.plot(ep_in, in_m4, "-o", color="#DC2626", lw=2.4, ms=5.2, label=f"{candidate_legend_label} (best={max(in_m4):.4f}, last={in_m4[-1]:.4f})")
     b_bi = int(np.argmax(bn_m4))
     i_bi = int(np.argmax(in_m4))
     ax.scatter([ep_bn[b_bi]], [bn_m4[b_bi]], s=130, marker="*", color="#3B82F6", edgecolor="#0F172A", zorder=5)
@@ -961,9 +992,9 @@ def plot_norm_comparison_curves_v2(
     ax.set_ylim(0.0, 0.90)
     ax.set_xlabel("Epoch (1-indexed)")
     ax.set_ylabel("Patient-Avg Inner-Val Macro-4 Dice (All)")
-    ax.set_title("B. Inner-Validation Macro-4 Trajectory\n(Best & Final Epoch Reported Separately)", fontweight="bold", fontsize=9.8)
+    ax.set_title("B. Inner-Validation Macro-4 Trajectory\n(Best & Last Epoch Reported Separately)", fontweight="bold", fontsize=9.6)
     ax.grid(alpha=0.35, ls="--")
-    ax.legend(fontsize=7.8, loc="lower right")
+    ax.legend(fontsize=7.4, loc="lower right")
 
     # Panel C: Per-region trajectories
     ax = axes[2]
@@ -971,21 +1002,22 @@ def plot_norm_comparison_curves_v2(
         col = REGION_COLORS_V2[rname]
         b_v = [float(h["val_per_region_patient_avg_dice_all"][rname]) for h in bn_history]
         i_v = [float(h["val_per_region_patient_avg_dice_all"][rname]) for h in in_history]
-        ax.plot(ep_bn, b_v, "--", color=col, lw=1.4, alpha=0.75, label=f"BN {rname}")
-        ax.plot(ep_in, i_v, "-o", color=col, lw=2.0, ms=3.5, label=f"IN {rname}")
+        ax.plot(ep_bn, b_v, "--", color=col, lw=1.4, alpha=0.75, label=f"{baseline_short_label} {rname}")
+        ax.plot(ep_in, i_v, "-o", color=col, lw=2.0, ms=3.5, label=f"{candidate_short_label} {rname}")
     ax.set_ylim(-0.02, 0.90)
     ax.set_xlabel("Epoch (1-indexed)")
     ax.set_ylabel("Patient-Avg Inner-Val Dice (All Scans)")
-    ax.set_title("C. Per-Region Trajectories (Dashed=BN, Solid=IN)\n(Check Present-Ref Table for NETC)", fontweight="bold", fontsize=9.8)
+    ax.set_title(
+        f"C. Per-Region Trajectories (Dashed={baseline_short_label}, Solid={candidate_short_label})\n(Check Present-Ref Table for NETC)",
+        fontweight="bold",
+        fontsize=9.6,
+    )
     ax.grid(alpha=0.35, ls="--")
     ax.legend(fontsize=7.2, ncol=2, loc="upper left")
 
-    fig.suptitle(
-        "Milestone 3C — Controlled Fold 0 Normalization Comparison: BatchNorm3d vs InstanceNorm3d (Single-Seed Exploratory; Outer Test Locked)",
-        fontsize=11.4,
-        fontweight="bold",
-        y=0.96,
-    )
+    fig.suptitle(suptitle, fontsize=11.3, fontweight="bold", y=0.965)
+    if subtitle:
+        fig.text(0.5, 0.905, subtitle, ha="center", va="top", fontsize=9.0, color="#334155")
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=170)
@@ -2853,6 +2885,138 @@ def verify_m3e_vs_m3d_parity_v2(
     }
 
 
+def build_m3e_vs_m3d_comparison_v2(
+    m3d_diag: Mapping[str, Any],
+    m3e_diag: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """
+    Build the Milestone 3E (NETC-weighted CE ``(1,5,1,1,1)``) vs. Milestone 3D
+    (unweighted CE) continuous comparison JSON.
+
+    Both runs use ``InstanceNorm3d``, ``T_max=50``, identical maximum 50-epoch
+    budget, unweighted 4-class soft-Dice, and pragmatic dev early stopping
+    (``patience=10, min_delta=0.002``). Reuses metric extraction from
+    ``build_m3d_vs_m3c_comparison_v2`` while preserving M3C/M3D reporting
+    unchanged and replacing all labels and protocol framing cleanly for M3E vs. M3D.
+    """
+    raw = build_m3d_vs_m3c_comparison_v2(m3d_diag, m3e_diag)
+
+    def _remap_pair(blk: Mapping[str, Any]) -> Dict[str, Any]:
+        remapped_rows = [
+            {
+                "metric": r["metric"],
+                "category": r["category"],
+                "m3d_unweighted_ce": r["m3c_10ep"],
+                "m3e_netc_weighted_ce": r["m3d_50ep"],
+                "delta_m3e_minus_m3d": r["delta_m3d_minus_m3c"],
+            }
+            for r in blk["comparison_rows"]
+        ]
+        return {
+            "m3d_epoch_index": blk["m3c_epoch_index"],
+            "m3e_epoch_index": blk["m3d_epoch_index"],
+            "m3e_checkpoint_role": blk["m3d_checkpoint_role"],
+            "comparison_rows": remapped_rows,
+        }
+
+    remapped_patients = [
+        {
+            "patient_id": r["patient_id"],
+            "n_visits": r["n_visits"],
+            "m3d_unweighted_ce_macro4_all": r["m3c_10ep_macro4_all"],
+            "m3e_netc_weighted_ce_macro4_all": r["m3d_50ep_macro4_all"],
+            "delta_m3e_minus_m3d": r["delta_m3d_minus_m3c"],
+            "improved": r["improved"],
+        }
+        for r in raw["patient_level_best_comparison"]["rows"]
+    ]
+
+    return {
+        "ablation_version": NORM_ABLATION_V2_VERSION,
+        "comparison_id": "m3e_vs_m3d_ce_weighting",
+        "outer_test_locked": True,
+        "baseline_label": "M3D: unweighted CE (InstanceNorm, T_max=50, max 50 epochs)",
+        "candidate_label": "M3E: NETC-weighted CE (1,5,1,1,1) (InstanceNorm, T_max=50, max 50 epochs)",
+        "m3e_run_status": raw["m3d_run_status"],
+        "m3e_stop_reason": raw["m3d_stop_reason"],
+        "m3e_stopped_early": raw["m3d_stopped_early"],
+        "m3e_is_partial_run": raw["m3d_is_partial_run"],
+        "m3e_epochs_completed": raw["m3d_epochs_completed"],
+        "m3e_planned_max_epochs": raw["m3d_planned_max_epochs"],
+        "m3e_latest_checkpoint_role": raw["m3d_latest_checkpoint_role"],
+        "m3e_early_stopping_state": raw["m3d_early_stopping_state"],
+        "partial_run_warning": raw["partial_run_warning"],
+        "protocol_framing": {
+            "single_variable_change_note": (
+                "Milestone 3E compares M3E (NETC-weighted CE (1,5,1,1,1), voxel-mean reduction) "
+                "against M3D (unweighted CE). Both runs use InstanceNorm3d, T_max=50, identical "
+                "maximum 50-epoch budget (5,900 updates), fresh weights (seed=20260401), unweighted "
+                "4-class soft-Dice, and pragmatic dev early stopping (patience=10, min_delta=0.002)."
+            ),
+            "training_loss_comparability_note": (
+                "Weighted CE (1,5,1,1,1) and unweighted CE optimize different training objectives; "
+                "therefore absolute training total and CE loss values are NOT directly comparable "
+                "between M3D and M3E. Evaluate performance via inner-validation metrics."
+            ),
+            "exploratory_weight_note": (
+                "Weight 5.0 on class 1 (NETC) is an exploratory starting value motivated by the M3D "
+                "training-only gradient audit; it is NOT a validated optimum and does NOT guarantee improvement."
+            ),
+            "macro_score_caution": (
+                "Do NOT treat an improved patient-averaged Macro-4 Dice or high all-state NETC Dice "
+                "from empty-reference scans as successful NETC segmentation: inspect NETC present-reference "
+                "Dice, spatial overlap TP voxels, and NETC/ET/RC empty-reference false positives."
+            ),
+            "netc_terminology_note": (
+                "Do NOT equate nonempty NETC prediction presence (both_present) with lesion detection; "
+                "both-present masks can be spatially disjoint (zero overlap TP voxels, Dice = 0.0)."
+            ),
+        },
+        "best_checkpoint_comparison": _remap_pair(raw["best_checkpoint_comparison"]),
+        "final_or_latest_checkpoint_comparison": _remap_pair(raw["final_or_latest_checkpoint_comparison"]),
+        "patient_level_best_comparison": {
+            "n_patients": len(remapped_patients),
+            "n_improved": raw["patient_level_best_comparison"]["n_improved"],
+            "n_worsened": raw["patient_level_best_comparison"]["n_worsened"],
+            "rows": remapped_patients,
+        },
+        "m3e_best_netc_spatial_overlap": raw["m3d_best_netc_spatial_overlap"],
+        "m3e_final_or_latest_netc_spatial_overlap": raw["m3d_final_or_latest_netc_spatial_overlap"],
+    }
+
+
+def plot_m3e_vs_m3d_comparison_curves_v2(
+    m3d_history: Sequence[Mapping[str, Any]],
+    m3e_history: Sequence[Mapping[str, Any]],
+    output_path: Path,
+) -> str:
+    """
+    Render 3-panel learning-curve comparison for Milestone 3E vs. Milestone 3D
+    with accurate CE-weighting labels and an explicit warning that weighted and
+    unweighted training losses have different objectives and are not directly
+    comparable in absolute value.
+    """
+    return plot_norm_comparison_curves_v2(
+        m3d_history,
+        m3e_history,
+        output_path,
+        baseline_short_label="M3D",
+        candidate_short_label="M3E",
+        baseline_legend_label="M3D: unweighted CE",
+        candidate_legend_label="M3E: NETC-weighted CE (1,5,1,1,1)",
+        loss_panel_subtitle="(Dashed=M3D Unweighted CE | Solid=M3E Weighted CE)",
+        loss_panel_note=(
+            "Different objectives: weighted (1,5,1,1,1) vs unweighted\n"
+            "training losses are NOT directly comparable in absolute value."
+        ),
+        suptitle="Milestone 3E vs. M3D — Fold 0 Single-Variable CE-Weighting Comparison (Outer Test Locked)",
+        subtitle=(
+            "M3D: unweighted CE  |  M3E: NETC-weighted CE (1,5,1,1,1)  |  "
+            "Both: InstanceNorm, T_max=50, identical max 50-epoch budget"
+        ),
+    )
+
+
 __all__ = [
     "M3A_VERIFIED_KAGGLE_DATA_DIR",
     "M3C_DEFAULT_LABEL",
@@ -2872,6 +3036,7 @@ __all__ = [
     "build_fold0_instancenorm_config_v2",
     "build_fold0_m3e_ce_weighted_config_v2",
     "build_m3d_vs_m3c_comparison_v2",
+    "build_m3e_vs_m3d_comparison_v2",
     "build_predeclared_norm_comparison_v2",
     "compute_netc_spatial_overlap_summary_v2",
     "demonstrate_batch_size_1_norm_equivalence_v2",
@@ -2879,6 +3044,7 @@ __all__ = [
     "evaluate_ablation_run_diagnostics_v2",
     "load_saved_norm_comparison_v2",
     "plot_m3c_patient_and_fp_deltas_v2",
+    "plot_m3e_vs_m3d_comparison_curves_v2",
     "plot_norm_comparison_curves_v2",
     "plot_norm_matched_case_overlay_v2",
     "resolve_local_prediction_path_v2",
