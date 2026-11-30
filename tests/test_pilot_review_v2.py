@@ -30,17 +30,22 @@ from src.cranovision.data.preprocessing_v2 import PreprocessConfigV2
 from src.cranovision.training.checkpoints_v2 import save_checkpoint_v2
 from src.cranovision.training.pilot_review_v2 import (
     analyze_pilot_weaknesses_v2,
+    audit_all_four_zero_predictions_v2,
     compare_reproduced_vs_saved_v2,
+    inspect_checkpoint_batchnorm_and_zero_probe_v2,
     plot_all_vs_present_dice_v2,
     plot_failure_diagnostics_v2,
     plot_patient_level_review_v2,
     plot_review_learning_curves_v2,
     plot_review_triplanar_overlay_v2,
+    plot_zero_background_diagnostic_v2,
     reproduce_inner_validation_review_v2,
     select_review_overlay_cases_v2,
+    trace_zero_background_pipeline_v2,
     verify_original_artifacts_unmodified_v2,
     verify_recovered_pilot_artifacts_v2,
 )
+from src.cranovision.inference.sliding_window_v2 import SlidingWindowConfigV2
 from src.cranovision.training.pilot_train_v2 import Fold0PilotConfigV2, evaluate_inner_validation_v2
 from src.cranovision.training.smoke_test_v2 import (
     ATTENTION_UNET_PRESETS_V2,
@@ -420,3 +425,92 @@ def test_m3a_notebook_post_training_visualization_cell_executes_cleanly(tmp_path
     assert len(overlays) >= 1, "Cell 8 must render at least one measured inner-val overlay PNG."
     for ov in overlays:
         assert ov.stat().st_size > 10_000
+
+
+def test_zero_background_diagnostics_preserve_buffers_and_dropout_eval(tmp_path: Path) -> None:
+    """
+    Verify the Milestone 3B inference-only zero-background diagnostic extension:
+      - Audits all-four-zero MRI predictions across synthetic validation scans.
+      - Inspects BatchNorm3d stats + pure-zero probe without mutating weights/buffers.
+      - Traces coordinates through preprocessing, raw windows, blending, and restoration.
+      - Runs the exploratory BN batch-stat probe with Dropout strictly disabled and
+        zero mutation to original model weights or BatchNorm buffers.
+      - Renders the 3-panel diagnostic figure cleanly.
+    """
+    fx = _make_synthetic_recovered_run(tmp_path)
+    out_dir = tmp_path / "m3b_diag_out"
+    repro = reproduce_inner_validation_review_v2(
+        checkpoint_path=fx["run_dir"] / "checkpoints" / "best.pt",
+        run_metadata=fx["run_meta"],
+        data_dir=fx["data_dir"],
+        output_dir=out_dir,
+        device=torch.device("cpu"),
+        manifest_path=fx["manifest_path"],
+        save_predictions=True,
+        case_dicts_override=fx["cases"],
+        allow_synthetic_override=True,
+    )
+
+    z4_audit = audit_all_four_zero_predictions_v2(repro["case_diagnostics"], fx["data_dir"])
+    assert z4_audit["n_scans_total"] == 4
+    assert z4_audit["n_scans_with_outside_crop_pred"] == 0
+    assert "Not a clinically verified brain mask" in z4_audit["mask_definition"]
+
+    ck = torch.load(fx["run_dir"] / "checkpoints" / "best.pt", map_location="cpu", weights_only=False)
+    model = build_attention_unet_v2(ATTENTION_UNET_PRESETS_V2["smoke_reduced"])
+    model.load_state_dict(ck["model_state_dict"], strict=True)
+    model.eval()
+
+    bn_probe = inspect_checkpoint_batchnorm_and_zero_probe_v2(
+        model,
+        torch.device("cpu"),
+        patch_size=(32, 32, 32),
+        use_amp=False,
+    )
+    assert bn_probe["n_batchnorm3d_layers"] > 0
+    assert bn_probe["all_dropout_layers_eval"] is True
+    assert bn_probe["all_parameters_finite"] is True
+    assert bn_probe["all_buffers_finite"] is True
+    assert bn_probe["batchnorm_buffers_unchanged"] is True
+    assert bn_probe["pure_zero_input_probes"]["fp32"]["all_logits_finite"] is True
+
+    sw_cfg = SlidingWindowConfigV2(
+        roi_size=(32, 32, 32),
+        overlap=0.25,
+        blend_mode="gaussian",
+        sw_batch_size=1,
+        use_amp=False,
+    )
+    trace = trace_zero_background_pipeline_v2(
+        model=model,
+        case_ids=[fx["cases"][0]["case_id"], fx["cases"][-1]["case_id"]],
+        data_dir=fx["data_dir"],
+        preprocess_config=fx["pilot_cfg"].preprocess_config,
+        sw_config=sw_cfg,
+        device=torch.device("cpu"),
+        include_exploratory_bn_probe=True,
+    )
+    assert trace["original_weights_unchanged"] is True
+    assert trace["original_batchnorm_buffers_unchanged"] is True
+    assert len(trace["traced_cases"]) == 2
+    for tc in trace["traced_cases"]:
+        assert tc["restoration_stage"]["exact_count_preserved"] is True
+        coord = tc["traced_coordinate"]
+        assert all(v == 0.0 for v in coord["raw_native_intensities"].values())
+        assert all(v == 0.0 for v in coord["preprocessed_intensities"].values())
+        assert coord["post_blend_pred_class"] == coord["restored_native_pred_class"]
+        ep = tc["exploratory_bn_batchstat_probe"]
+        assert ep is not None
+        assert ep["all_dropout_layers_eval"] is True
+        assert "NOT a valid trained normalization ablation" in ep["disclaimer"]
+
+    diag_png = Path(
+        plot_zero_background_diagnostic_v2(
+            z4_audit,
+            bn_probe,
+            trace,
+            out_dir / "figures" / "m3b_zero_background_diagnostic.png",
+        )
+    )
+    assert diag_png.is_file() and diag_png.stat().st_size > 10_000
+

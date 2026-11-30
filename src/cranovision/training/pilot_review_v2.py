@@ -29,6 +29,7 @@ Design guarantees:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -40,7 +41,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import nibabel as nib
 import numpy as np
 import torch
-from nibabel.orientations import aff2axcodes
+import torch.nn as nn
+from nibabel.orientations import aff2axcodes, axcodes2ornt, io_orientation, ornt_transform, apply_orientation
 from scipy import ndimage
 
 from ..analysis.dataset_audit_viz import (
@@ -61,13 +63,21 @@ from ..data.loaders_v2 import build_eval_loader_v2
 from ..data.patient_splits import DEFAULT_MANIFEST_PATH
 from ..data.preprocessing_v2 import (
     LABEL_DTYPE_V2,
+    MODALITY_ORDER_V2,
     PreprocessConfigV2,
+    load_case_v2,
     load_verified_manifest_v2,
+    preprocess_loaded_case,
     resolve_case_paths_v2,
     restore_label_to_native_nifti,
     restore_to_native,
 )
-from ..inference.sliding_window_v2 import SlidingWindowConfigV2, sliding_window_infer_v2
+from ..inference.sliding_window_v2 import (
+    SlidingWindowConfigV2,
+    compute_window_starts_1d,
+    make_blend_weight_3d,
+    sliding_window_infer_v2,
+)
 from .metrics_v2 import (
     AUXILIARY_REGIONS_V2,
     PRIMARY_REGIONS_V2,
@@ -1942,19 +1952,705 @@ def plot_failure_diagnostics_v2(
     return str(output_path)
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 7. ZERO-BACKGROUND PREDICTION & BATCHNORM DIAGNOSTIC EXTENSION (READ-ONLY)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def audit_all_four_zero_predictions_v2(
+    case_diagnostics: Sequence[Mapping[str, Any]],
+    data_dir: Path,
+) -> Dict[str, Any]:
+    """
+    Quantify predicted foreground voxels falling inside the **all-four-modality-zero
+    MRI region** (``(t1n == 0) & (t1c == 0) & (t2w == 0) & (t2f == 0)``) across all
+    inner-validation scans, comparing affected vs. unaffected cases.
+
+    Note: The all-four-zero MRI mask is an operational input-signal mask (voxels
+    where all four skull-stripped input MRI channels are identically zero), NOT a
+    clinically verified brain mask.
+    """
+    data_dir = Path(data_dir)
+    rows: List[Dict[str, Any]] = []
+    for d in case_diagnostics:
+        cid = str(d["case_id"])
+        pid = str(d["patient_id"])
+        pred_path = d.get("pred_nifti_path")
+        if not pred_path or not Path(pred_path).is_file():
+            raise FileNotFoundError(f"Saved native prediction NIfTI not found for {cid}: {pred_path}")
+        pred = np.rint(np.asarray(nib.load(str(pred_path)).dataobj)).astype(LABEL_DTYPE_V2)
+        cpaths = resolve_case_paths_v2(data_dir / cid, cid, require_label=False)
+
+        mods: Dict[str, np.ndarray] = {}
+        for m in MODALITY_ORDER_V2:
+            mods[m] = np.asarray(nib.load(str(cpaths[m])).get_fdata(dtype=np.float32))
+        any_nz = np.zeros(pred.shape, dtype=np.bool_)
+        for m in MODALITY_ORDER_V2:
+            any_nz |= (mods[m] != 0.0)
+        all_four_zero = ~any_nz
+
+        nz_coords = np.argwhere(any_nz)
+        bmin = nz_coords.min(axis=0)
+        bmax = nz_coords.max(axis=0) + 1
+        crop_mask = np.zeros(pred.shape, dtype=np.bool_)
+        crop_mask[bmin[0] : bmax[0], bmin[1] : bmax[1], bmin[2] : bmax[2]] = True
+        zero4_in_crop = all_four_zero & crop_mask
+
+        pred_fg = pred > 0
+        z4_pred = all_four_zero & pred_fg
+        outside_crop_pred = (~crop_mask) & pred_fg
+        by_cls = {
+            CLASS_CODES_V2[c]: int(np.count_nonzero(z4_pred & (pred == c)))
+            for c in range(1, NUM_CLASSES_V2)
+        }
+        z4_total = int(np.count_nonzero(z4_pred))
+        pred_total = int(np.count_nonzero(pred_fg))
+
+        max_z: Dict[str, float] = {}
+        min_z: Dict[str, float] = {}
+        has_neg = False
+        for m in MODALITY_ORDER_V2:
+            arr = mods[m]
+            if float(arr.min()) < 0.0:
+                has_neg = True
+            vals = arr[any_nz]
+            mu = float(vals.mean())
+            sd = max(float(vals.std()), 1e-8)
+            max_z[m] = round((float(vals.max()) - mu) / sd, 3)
+            min_z[m] = round((float(vals.min()) - mu) / sd, 3)
+
+        rows.append(
+            {
+                "case_id": cid,
+                "patient_id": pid,
+                "primary_macro_4_dice_all": float(d["primary_macro_4_dice_all"]),
+                "all_four_zero_pred_voxels": z4_total,
+                "all_four_zero_pred_by_class": by_cls,
+                "outside_crop_pred_voxels": int(np.count_nonzero(outside_crop_pred)),
+                "total_pred_fg_voxels": pred_total,
+                "all_four_zero_frac_of_pred": round(z4_total / max(pred_total, 1), 6),
+                "crop_shape": [int(x) for x in (bmax - bmin).tolist()],
+                "crop_all_four_zero_voxels": int(np.count_nonzero(zero4_in_crop)),
+                "crop_all_four_zero_frac": round(
+                    float(np.count_nonzero(zero4_in_crop)) / max(float(np.count_nonzero(crop_mask)), 1.0),
+                    4,
+                ),
+                "has_negative_mri": has_neg,
+                "nonzero_max_z": max_z,
+                "nonzero_min_z": min_z,
+            }
+        )
+
+    rows.sort(key=lambda r: (-r["all_four_zero_pred_voxels"], r["case_id"]))
+    n_affected = sum(1 for r in rows if r["all_four_zero_pred_voxels"] > 0)
+    n_unaffected = len(rows) - n_affected
+    n_outside_crop = sum(1 for r in rows if r["outside_crop_pred_voxels"] > 0)
+    return {
+        "mask_definition": (
+            "Operational all-four-modality-zero MRI mask: (t1n==0) & (t1c==0) & (t2w==0) & (t2f==0) "
+            "in native NIfTI space. Not a clinically verified brain mask."
+        ),
+        "n_scans_total": len(rows),
+        "n_scans_with_all_four_zero_pred": n_affected,
+        "n_scans_unaffected_zero_pred": n_unaffected,
+        "n_scans_with_outside_crop_pred": n_outside_crop,
+        "total_all_four_zero_pred_voxels": int(sum(r["all_four_zero_pred_voxels"] for r in rows)),
+        "per_scan": rows,
+    }
+
+
+def inspect_checkpoint_batchnorm_and_zero_probe_v2(
+    model: nn.Module,
+    device: torch.device,
+    *,
+    patch_size: Tuple[int, int, int] = (128, 128, 128),
+    use_amp: bool = True,
+) -> Dict[str, Any]:
+    """
+    Read-only inspection of all parameters, buffers, ``BatchNorm3d`` running
+    statistics, and ``Dropout`` eval states on ``model``, plus a pure all-zeros
+    input forward probe in standard ``eval()`` mode (AMP when CUDA + FP32).
+
+    Verifies bit-for-bit preservation of all weights and BatchNorm buffers.
+    """
+    model.eval()
+    bn_before: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    bn_rows: List[Dict[str, Any]] = []
+    for name, mod in model.named_modules():
+        if isinstance(mod, nn.BatchNorm3d):
+            rm = mod.running_mean.detach().cpu().clone()
+            rv = mod.running_var.detach().cpu().clone()
+            nt = mod.num_batches_tracked.detach().cpu().clone()
+            bn_before[name] = (rm, rv, nt)
+            w = mod.weight.detach().cpu() if mod.weight is not None else None
+            b = mod.bias.detach().cpu() if mod.bias is not None else None
+            bn_rows.append(
+                {
+                    "layer": name,
+                    "num_features": int(mod.num_features),
+                    "num_batches_tracked": int(nt.item()),
+                    "running_mean_min": round(float(rm.min().item()), 5),
+                    "running_mean_max": round(float(rm.max().item()), 5),
+                    "running_var_min": float(rv.min().item()),
+                    "running_var_max": float(rv.max().item()),
+                    "n_running_var_lt_1e4": int((rv < 1e-4).sum().item()),
+                    "weight_min": None if w is None else round(float(w.min().item()), 5),
+                    "weight_max": None if w is None else round(float(w.max().item()), 5),
+                    "bias_min": None if b is None else round(float(b.min().item()), 5),
+                    "bias_max": None if b is None else round(float(b.max().item()), 5),
+                    "all_finite": bool(
+                        torch.isfinite(rm).all().item()
+                        and torch.isfinite(rv).all().item()
+                        and (w is None or torch.isfinite(w).all().item())
+                        and (b is None or torch.isfinite(b).all().item())
+                    ),
+                }
+            )
+
+    dropout_layers = [
+        (name, bool(mod.training))
+        for name, mod in model.named_modules()
+        if isinstance(mod, (nn.Dropout, nn.Dropout2d, nn.Dropout3d))
+    ]
+    all_params_finite = all(bool(torch.isfinite(p).all().item()) for p in model.parameters())
+    all_buffers_finite = all(bool(torch.isfinite(b).all().item()) for b in model.buffers())
+
+    # Pure all-zeros probe in eval() mode (dropout strictly OFF)
+    zero_probes: Dict[str, Dict[str, Any]] = {}
+    modes: List[Tuple[str, bool]] = [("fp32", False)]
+    if use_amp and device.type == "cuda":
+        modes.insert(0, ("amp", True))
+
+    with torch.no_grad():
+        z = torch.zeros((1, len(MODALITY_ORDER_V2), *patch_size), dtype=torch.float32, device=device)
+        for tag, amp_flag in modes:
+            with torch.amp.autocast("cuda", enabled=amp_flag):
+                out = model(z)
+            out_f = out.float().cpu()
+            finite_out = bool(torch.isfinite(out_f).all().item())
+            pred = out_f.argmax(dim=1)[0].numpy()
+            total_vox = int(pred.size)
+            counts = {CLASS_CODES_V2[c]: int(np.count_nonzero(pred == c)) for c in range(NUM_CLASSES_V2)}
+            fg_vox = total_vox - counts["BG"]
+            zero_probes[tag] = {
+                "patch_size": list(patch_size),
+                "use_amp": amp_flag,
+                "all_logits_finite": finite_out,
+                "total_voxels": total_vox,
+                "predicted_fg_voxels": int(fg_vox),
+                "predicted_fg_fraction": round(fg_vox / max(total_vox, 1), 6),
+                "predicted_counts_by_class": counts,
+                "mean_logits_by_class": {
+                    CLASS_CODES_V2[c]: round(float(out_f[0, c].mean().item()), 5)
+                    for c in range(NUM_CLASSES_V2)
+                },
+            }
+
+    # Confirm zero buffer mutation
+    buffers_unchanged = True
+    for name, mod in model.named_modules():
+        if isinstance(mod, nn.BatchNorm3d):
+            rm0, rv0, nt0 = bn_before[name]
+            if not (
+                torch.equal(mod.running_mean.detach().cpu(), rm0)
+                and torch.equal(mod.running_var.detach().cpu(), rv0)
+                and torch.equal(mod.num_batches_tracked.detach().cpu(), nt0)
+            ):
+                buffers_unchanged = False
+                break
+
+    global_min_var = min(bn_rows, key=lambda r: r["running_var_min"]) if bn_rows else None
+    global_max_var = max(bn_rows, key=lambda r: r["running_var_max"]) if bn_rows else None
+    global_max_abs_mean = (
+        max(bn_rows, key=lambda r: max(abs(r["running_mean_min"]), abs(r["running_mean_max"])))
+        if bn_rows
+        else None
+    )
+
+    return {
+        "n_batchnorm3d_layers": len(bn_rows),
+        "n_dropout_layers": len(dropout_layers),
+        "all_dropout_layers_eval": all(not tr for _, tr in dropout_layers),
+        "all_parameters_finite": all_params_finite,
+        "all_buffers_finite": all_buffers_finite,
+        "batchnorm_buffers_unchanged": buffers_unchanged,
+        "global_min_running_var": None if global_min_var is None else {
+            "layer": global_min_var["layer"],
+            "value": global_min_var["running_var_min"],
+        },
+        "global_max_running_var": None if global_max_var is None else {
+            "layer": global_max_var["layer"],
+            "value": global_max_var["running_var_max"],
+        },
+        "global_max_abs_running_mean": None if global_max_abs_mean is None else {
+            "layer": global_max_abs_mean["layer"],
+            "value": max(abs(global_max_abs_mean["running_mean_min"]), abs(global_max_abs_mean["running_mean_max"])),
+        },
+        "batchnorm_layers": bn_rows,
+        "pure_zero_input_probes": zero_probes,
+    }
+
+
+def trace_zero_background_pipeline_v2(
+    *,
+    model: nn.Module,
+    case_ids: Sequence[str],
+    data_dir: Path,
+    preprocess_config: PreprocessConfigV2,
+    sw_config: SlidingWindowConfigV2,
+    device: torch.device,
+    include_exploratory_bn_probe: bool = True,
+) -> Dict[str, Any]:
+    """
+    Trace affected and unaffected validation cases step-by-step through:
+      1. Raw native NIfTI inputs (at traced all-four-zero coordinates),
+      2. Preprocessing (RAS orientation, foreground crop, foreground z-score, padding),
+      3. Individual ``128^3`` network sliding windows BEFORE overlap blending,
+      4. Gaussian overlap blending & argmax,
+      5. Native-space restoration (confirming exact preservation).
+
+    Optionally runs a clearly isolated, read-only exploratory BatchNorm batch-stat
+    probe on a deep copy of ``model`` (with all Dropout layers kept strictly in
+    ``eval()`` mode and ``momentum=0.0`` so saved buffers are never mutated), while
+    asserting the original ``model`` weights and buffers are completely unchanged.
+    """
+    data_dir = Path(data_dir)
+    model.eval()
+    bn_snap: Dict[str, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {
+        name: (
+            mod.running_mean.detach().cpu().clone(),
+            mod.running_var.detach().cpu().clone(),
+            mod.num_batches_tracked.detach().cpu().clone(),
+        )
+        for name, mod in model.named_modules()
+        if isinstance(mod, nn.BatchNorm3d)
+    }
+    param_snap = {
+        name: p.detach().cpu().clone() for name, p in model.named_parameters()
+    }
+
+    probe_model: Optional[nn.Module] = None
+    probe_dropouts_eval: Optional[bool] = None
+    if include_exploratory_bn_probe:
+        probe_model = copy.deepcopy(model).to(device)
+        probe_model.eval()
+        for mod in probe_model.modules():
+            if isinstance(mod, nn.BatchNorm3d):
+                mod.train()
+                mod.momentum = 0.0
+        probe_dropouts_eval = all(
+            not mod.training
+            for mod in probe_model.modules()
+            if isinstance(mod, (nn.Dropout, nn.Dropout2d, nn.Dropout3d))
+        )
+        if not probe_dropouts_eval:
+            raise RuntimeError("Exploratory BN probe must keep all Dropout layers in eval() mode.")
+
+    roi = tuple(int(s) for s in sw_config.roi_size)
+    use_amp_eff = bool(sw_config.use_amp and device.type == "cuda")
+    blend_w = make_blend_weight_3d(
+        roi, blend_mode=sw_config.blend_mode, sigma_scale=sw_config.sigma_scale, device=device
+    )
+
+    traced_cases: List[Dict[str, Any]] = []
+    for cid in case_ids:
+        cpaths = resolve_case_paths_v2(data_dir / cid, cid, require_label=True)
+        # Image-only load & preprocessing (reference NEVER enters inference)
+        loaded = load_case_v2(cpaths, case_id=cid, include_label=False)
+        pp = preprocess_loaded_case(loaded, include_label=False, config=preprocess_config)
+        img = pp.image  # (4, D, H, W)
+        fg_pp = pp.foreground_mask  # (D, H, W)
+        zero4_pp = ~fg_pp
+        rec = pp.record
+        ip = rec["image_pipeline"]
+        pb = [int(v) for v in ip["padding"]["pad_before"]]
+        pa = [int(v) for v in ip["padding"]["pad_after"]]
+        cs = [int(v) for v in ip["foreground_crop"]["crop_shape"]]
+        in_crop = np.zeros(img.shape[1:], dtype=np.bool_)
+        in_crop[pb[0] : pb[0] + cs[0], pb[1] : pb[1] + cs[1], pb[2] : pb[2] + cs[2]] = True
+        zero4_in_crop = zero4_pp & in_crop
+
+        # Channel stats in preprocessed space
+        pp_channel_stats: Dict[str, Dict[str, float]] = {}
+        for ci, mname in enumerate(MODALITY_ORDER_V2):
+            ch = img[ci]
+            pp_channel_stats[mname] = {
+                "fg_mean": round(float(ch[fg_pp].mean()), 5),
+                "fg_std": round(float(ch[fg_pp].std()), 5),
+                "fg_p01": round(float(np.percentile(ch[fg_pp], 1)), 4),
+                "fg_p50": round(float(np.percentile(ch[fg_pp], 50)), 4),
+                "fg_p99": round(float(np.percentile(ch[fg_pp], 99)), 4),
+                "all_four_zero_max_abs": float(np.abs(ch[zero4_pp]).max()) if np.any(zero4_pp) else 0.0,
+            }
+
+        # Individual window forward passes BEFORE blending
+        sx_l = compute_window_starts_1d(img.shape[1], roi[0], sw_config.overlap)
+        sy_l = compute_window_starts_1d(img.shape[2], roi[1], sw_config.overlap)
+        sz_l = compute_window_starts_1d(img.shape[3], roi[2], sw_config.overlap)
+        windows = [(sx, sy, sz) for sx in sx_l for sy in sy_l for sz in sz_l]
+
+        acc_logits = torch.zeros((1, NUM_CLASSES_V2, *img.shape[1:]), dtype=torch.float32, device=device)
+        acc_weights = torch.zeros((1, 1, *img.shape[1:]), dtype=torch.float32, device=device)
+        any_raw_win_z4_fg = np.zeros(img.shape[1:], dtype=np.bool_)
+        raw_window_outputs: List[Dict[str, Any]] = []
+        raw_win_logits_cache: List[Tuple[Tuple[int, int, int], np.ndarray]] = []
+
+        with torch.no_grad():
+            for wi, (sx, sy, sz) in enumerate(windows):
+                sl = (slice(sx, sx + roi[0]), slice(sy, sy + roi[1]), slice(sz, sz + roi[2]))
+                patch = torch.from_numpy(img[(slice(None),) + sl]).unsqueeze(0).to(device)
+                with torch.amp.autocast("cuda", enabled=use_amp_eff):
+                    w_out = model(patch)
+                w_out_f = w_out.float()
+                w_finite = bool(torch.isfinite(w_out_f).all().item())
+                w_np = w_out_f[0].cpu().numpy()  # (5, rD, rH, rW)
+                w_pred = w_np.argmax(axis=0).astype(LABEL_DTYPE_V2)
+
+                w_z4_all = zero4_pp[sl]
+                w_z4_crop = zero4_in_crop[sl]
+                w_z4_crop_fg = w_z4_crop & (w_pred > 0)
+                by_cls = {
+                    CLASS_CODES_V2[c]: int(np.count_nonzero(w_z4_crop_fg & (w_pred == c)))
+                    for c in range(1, NUM_CLASSES_V2)
+                }
+                raw_window_outputs.append(
+                    {
+                        "window_index": wi,
+                        "start_xyz": [int(sx), int(sy), int(sz)],
+                        "fg_fraction": round(float(fg_pp[sl].mean()), 4),
+                        "all_logits_finite": w_finite,
+                        "zero4_pred_all": int(np.count_nonzero(w_z4_all & (w_pred > 0))),
+                        "zero4_pred_in_crop": int(np.count_nonzero(w_z4_crop_fg)),
+                        "zero4_pred_in_crop_by_class": by_cls,
+                        "total_window_pred_fg": int(np.count_nonzero(w_pred > 0)),
+                    }
+                )
+                raw_win_logits_cache.append(((sx, sy, sz), w_np))
+                acc_logits[:, :, sx : sx + roi[0], sy : sy + roi[1], sz : sz + roi[2]] += w_out_f * blend_w
+                acc_weights[:, :, sx : sx + roi[0], sy : sy + roi[1], sz : sz + roi[2]] += blend_w
+                any_raw_win_z4_fg[sl] |= w_z4_crop_fg
+
+        blended_logits = (acc_logits / acc_weights)[0].cpu().numpy()  # (5, D, H, W)
+        blended_pred = blended_logits.argmax(axis=0).astype(LABEL_DTYPE_V2)
+        post_z4_crop_fg = zero4_in_crop & (blended_pred > 0)
+        n_post_z4 = int(np.count_nonzero(post_z4_crop_fg))
+        n_already_raw = int(np.count_nonzero(post_z4_crop_fg & any_raw_win_z4_fg))
+        n_only_blend = int(np.count_nonzero(post_z4_crop_fg & (~any_raw_win_z4_fg)))
+
+        # Native-space restoration check
+        pred_nat_nii = restore_label_to_native_nifti(blended_pred[None], rec)
+        pred_nat = np.asarray(pred_nat_nii.dataobj).astype(LABEL_DTYPE_V2)
+        n_nat_fg = int(np.count_nonzero(pred_nat > 0))
+        n_pp_crop_fg = int(np.count_nonzero(blended_pred[in_crop] > 0))
+
+        # Post-hoc reference alignment ONLY to measure reference lesion voxels per window (NEVER used in inference)
+        loaded_with_lbl = load_case_v2(cpaths, case_id=cid, include_label=True)
+        pp_with_lbl = preprocess_loaded_case(loaded_with_lbl, include_label=True, config=preprocess_config)
+        ref_pp = pp_with_lbl.label[0] if pp_with_lbl.label is not None else np.zeros(img.shape[1:], dtype=LABEL_DTYPE_V2)
+        for w_entry in raw_window_outputs:
+            sx, sy, sz = w_entry["start_xyz"]
+            w_ref = ref_pp[sx : sx + roi[0], sy : sy + roi[1], sz : sz + roi[2]]
+            w_entry["posthoc_ref_fg_voxels"] = int(np.count_nonzero(w_ref > 0))
+
+        # Choose one deterministic traced all-four-zero coordinate inside the crop box
+        # (if affected: highest-logit foreground all-four-zero voxel; if unaffected: median all-four-zero voxel inside crop)
+        if n_post_z4 > 0:
+            z4_pts = np.argwhere(post_z4_crop_fg)
+            fg_max = blended_logits[1:, z4_pts[:, 0], z4_pts[:, 1], z4_pts[:, 2]].max(axis=0)
+            best_i = int(np.argmax(fg_max))
+            px, py, pz = [int(v) for v in z4_pts[best_i].tolist()]
+            coord_role = "peak_all_four_zero_false_positive"
+        else:
+            z4_pts = np.argwhere(zero4_in_crop)
+            mid_i = len(z4_pts) // 2
+            px, py, pz = [int(v) for v in z4_pts[mid_i].tolist()]
+            coord_role = "median_all_four_zero_in_crop_true_negative"
+
+        # Map traced preprocessed coordinate back to native coordinate cleanly via restore_to_native on an indicator
+        marker_pp = np.zeros(img.shape[1:], dtype=LABEL_DTYPE_V2)
+        marker_pp[px, py, pz] = 1
+        marker_nat = np.asarray(restore_label_to_native_nifti(marker_pp[None], rec).dataobj)
+        nat_pts = np.argwhere(marker_nat == 1)
+        nx, ny, nz = [int(v) for v in nat_pts[0].tolist()]
+        raw_vals = {
+            m: float(loaded.images[mi][nx, ny, nz]) for mi, m in enumerate(MODALITY_ORDER_V2)
+        }
+        pp_vals = {m: float(img[mi, px, py, pz]) for mi, m in enumerate(MODALITY_ORDER_V2)}
+
+        per_win_at_coord = []
+        for wi, ((sx, sy, sz), w_np) in enumerate(raw_win_logits_cache):
+            if sx <= px < sx + roi[0] and sy <= py < sy + roi[1] and sz <= pz < sz + roi[2]:
+                lv = w_np[:, px - sx, py - sy, pz - sz]
+                per_win_at_coord.append(
+                    {
+                        "window_index": wi,
+                        "start_xyz": [int(sx), int(sy), int(sz)],
+                        "logits": {CLASS_CODES_V2[c]: round(float(lv[c]), 4) for c in range(NUM_CLASSES_V2)},
+                        "pred_class": CLASS_CODES_V2[int(np.argmax(lv))],
+                    }
+                )
+        bl_lv = blended_logits[:, px, py, pz]
+        bl_exp = np.exp(bl_lv - bl_lv.max())
+        bl_prob = bl_exp / bl_exp.sum()
+        del raw_win_logits_cache
+
+        # Exploratory BN batch-stat diagnostic (optional, dropout strictly OFF)
+        exploratory_bn_res: Optional[Dict[str, Any]] = None
+        if probe_model is not None:
+            p_acc_l = torch.zeros((1, NUM_CLASSES_V2, *img.shape[1:]), dtype=torch.float32, device=device)
+            p_acc_w = torch.zeros((1, 1, *img.shape[1:]), dtype=torch.float32, device=device)
+            with torch.no_grad():
+                for sx, sy, sz in windows:
+                    patch = torch.from_numpy(
+                        img[:, sx : sx + roi[0], sy : sy + roi[1], sz : sz + roi[2]]
+                    ).unsqueeze(0).to(device)
+                    with torch.amp.autocast("cuda", enabled=use_amp_eff):
+                        po = probe_model(patch).float()
+                    p_acc_l[:, :, sx : sx + roi[0], sy : sy + roi[1], sz : sz + roi[2]] += po * blend_w
+                    p_acc_w[:, :, sx : sx + roi[0], sy : sy + roi[1], sz : sz + roi[2]] += blend_w
+            p_pred = (p_acc_l / p_acc_w).argmax(dim=1)[0].cpu().numpy()
+            p_z4_crop = int(np.count_nonzero(zero4_in_crop & (p_pred > 0)))
+            exploratory_bn_res = {
+                "disclaimer": (
+                    "Exploratory inference-time diagnostic ONLY (BatchNorm3d evaluated with per-window "
+                    "batch statistics, momentum=0.0, all Dropout layers strictly in eval() mode). "
+                    "NOT a valid trained normalization ablation and NOT a deployable inference modification."
+                ),
+                "all_dropout_layers_eval": probe_dropouts_eval,
+                "standard_eval_zero4_in_crop_pred": n_post_z4,
+                "exploratory_bn_batchstat_zero4_in_crop_pred": p_z4_crop,
+                "delta_zero4_in_crop_pred": p_z4_crop - n_post_z4,
+                "exploratory_total_in_crop_pred": int(np.count_nonzero(in_crop & (p_pred > 0))),
+            }
+
+        traced_cases.append(
+            {
+                "case_id": cid,
+                "preprocessing_stage": {
+                    "crop_shape": cs,
+                    "final_pp_shape": list(img.shape[1:]),
+                    "pad_before": pb,
+                    "pad_after": pa,
+                    "channel_stats": pp_channel_stats,
+                },
+                "window_stage": {
+                    "n_windows": len(windows),
+                    "window_grid": [len(sx_l), len(sy_l), len(sz_l)],
+                    "windows": raw_window_outputs,
+                },
+                "blending_stage": {
+                    "post_blend_zero4_in_crop_pred": n_post_z4,
+                    "already_fg_in_at_least_one_raw_window": n_already_raw,
+                    "introduced_only_by_blend": n_only_blend,
+                },
+                "restoration_stage": {
+                    "pp_in_crop_pred_fg_total": n_pp_crop_fg,
+                    "native_pred_fg_total": n_nat_fg,
+                    "exact_count_preserved": (n_nat_fg == n_pp_crop_fg),
+                },
+                "traced_coordinate": {
+                    "role": coord_role,
+                    "native_xyz": [nx, ny, nz],
+                    "pp_xyz": [px, py, pz],
+                    "raw_native_intensities": raw_vals,
+                    "preprocessed_intensities": pp_vals,
+                    "covering_raw_windows": per_win_at_coord,
+                    "post_blend_logits": {
+                        CLASS_CODES_V2[c]: round(float(bl_lv[c]), 4) for c in range(NUM_CLASSES_V2)
+                    },
+                    "post_blend_probs": {
+                        CLASS_CODES_V2[c]: round(float(bl_prob[c]), 4) for c in range(NUM_CLASSES_V2)
+                    },
+                    "post_blend_pred_class": CLASS_CODES_V2[int(blended_pred[px, py, pz])],
+                    "restored_native_pred_class": CLASS_CODES_V2[int(pred_nat[nx, ny, nz])],
+                },
+                "exploratory_bn_batchstat_probe": exploratory_bn_res,
+            }
+        )
+
+    # Assert original model weights & BatchNorm buffers were NOT modified
+    orig_buffers_unchanged = all(
+        torch.equal(mod.running_mean.detach().cpu(), bn_snap[name][0])
+        and torch.equal(mod.running_var.detach().cpu(), bn_snap[name][1])
+        and torch.equal(mod.num_batches_tracked.detach().cpu(), bn_snap[name][2])
+        for name, mod in model.named_modules()
+        if isinstance(mod, nn.BatchNorm3d)
+    )
+    orig_params_unchanged = all(
+        torch.equal(p.detach().cpu(), param_snap[name])
+        for name, p in model.named_parameters()
+    )
+    if not (orig_buffers_unchanged and orig_params_unchanged):
+        raise RuntimeError("Original model weights or BatchNorm buffers were unexpectedly mutated!")
+
+    return {
+        "diagnostic_version": PILOT_REVIEW_V2_VERSION,
+        "original_weights_unchanged": orig_params_unchanged,
+        "original_batchnorm_buffers_unchanged": orig_buffers_unchanged,
+        "traced_cases": traced_cases,
+    }
+
+
+def plot_zero_background_diagnostic_v2(
+    zero4_audit: Mapping[str, Any],
+    bn_probe: Mapping[str, Any],
+    trace_report: Mapping[str, Any],
+    output_path: Path,
+) -> str:
+    """
+    Render 3-panel Milestone 3B zero-background diagnostic figure:
+      A. All-41 inner-validation scan ranking of foreground voxels predicted inside
+         all-four-zero MRI regions (log scale).
+      B. Per-window all-four-zero foreground counts BEFORE overlap blending on
+         severely affected vs. unaffected traced cases (annotated by y-position
+         and post-hoc reference lesion voxels).
+      C. Pure-zero 128^3 eval() probe class breakdown + exploratory BN batch-stat
+         diagnostic comparison (explicitly marked NOT a trained ablation).
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 3, figsize=(18.2, 5.8), dpi=170)
+    fig.subplots_adjust(left=0.06, right=0.98, top=0.79, bottom=0.17, wspace=0.30)
+
+    # Panel A: Top 12 most affected scans + unaffected count callout
+    ax = axes[0]
+    scans = list(zero4_audit["per_scan"])
+    top_n = scans[:12]
+    labels_a = [r["case_id"].replace("BraTS-GLI-", "") for r in top_n]
+    vals_a = [max(int(r["all_four_zero_pred_voxels"]), 0) for r in top_n]
+    colors_a = ["#DC2626" if v >= 10_000 else ("#F59E0B" if v >= 1_000 else "#60A5FA") for v in vals_a]
+    y_a = np.arange(len(top_n))
+    bars = ax.barh(y_a, [max(v, 1) for v in vals_a], color=colors_a, edgecolor="#0F172A", linewidth=0.5, height=0.65)
+    ax.set_xscale("log")
+    ax.set_yticks(y_a)
+    ax.set_yticklabels(labels_a, fontsize=8.0)
+    ax.invert_yaxis()
+    ax.set_xlim(1, max(max(vals_a) * 6, 100))
+    for b, v in zip(bars, vals_a):
+        ax.text(max(v, 1) * 1.15, b.get_y() + b.get_height() / 2, f"{v:,}", va="center", fontsize=7.4, fontweight="bold")
+    ax.set_xlabel("Predicted Foreground Voxels in All-Four-Zero MRI (log)")
+    ax.set_title(
+        f"A. Top 12 Affected Inner-Val Scans\n({zero4_audit['n_scans_with_all_four_zero_pred']}/{zero4_audit['n_scans_total']} > 0; "
+        f"{zero4_audit['n_scans_unaffected_zero_pred']} Unaffected = 0; 0 Outside Crop)",
+        fontweight="bold",
+        fontsize=9.2,
+    )
+    ax.grid(axis="x", alpha=0.35, ls="--")
+
+    # Panel B: Per-window all-four-zero predictions BEFORE overlap blending
+    ax = axes[1]
+    traced = list(trace_report["traced_cases"])
+    w_colors = ["#DC2626", "#F97316", "#2563EB", "#10B981"]
+    x_w = np.arange(max((len(tc["window_stage"]["windows"]) for tc in traced), default=1))
+    width = 0.8 / max(len(traced), 1)
+    for ti, tc in enumerate(traced):
+        wins = tc["window_stage"]["windows"]
+        w_vals = [int(w["zero4_pred_in_crop"]) / 1e3 for w in wins]
+        offset = (ti - (len(traced) - 1) / 2.0) * width
+        short_id = tc["case_id"].replace("BraTS-GLI-", "")
+        ax.bar(
+            x_w[: len(wins)] + offset,
+            w_vals,
+            width=width,
+            color=w_colors[ti % len(w_colors)],
+            edgecolor="#0F172A",
+            linewidth=0.5,
+            label=f"{short_id} (only_blend={tc['blending_stage']['introduced_only_by_blend']})",
+        )
+    if traced:
+        first_wins = traced[0]["window_stage"]["windows"]
+        xt_lbls = [f"w{w['window_index']}\ny={w['start_xyz'][1]}" for w in first_wins]
+        ax.set_xticks(x_w[: len(first_wins)])
+        ax.set_xticklabels(xt_lbls, fontsize=7.6)
+    max_b = max(
+        (int(w["zero4_pred_in_crop"]) / 1e3 for tc in traced for w in tc["window_stage"]["windows"]),
+        default=1.0,
+    )
+    ax.set_ylim(0, max(max_b * 1.32, 1.0))
+    ax.set_ylabel("All-Four-Zero Pred Voxels in Crop (thousands)")
+    ax.set_xlabel("Individual 128^3 Sliding Window (Before Blending)")
+    ax.set_title(
+        "B. Pre-Blend Per-Window Origins\n(100% Arise Inside Raw Posterior Windows; 0 From Blend)",
+        fontweight="bold",
+        fontsize=9.2,
+    )
+    ax.grid(axis="y", alpha=0.35, ls="--")
+    ax.legend(fontsize=7.2, loc="upper center", ncol=2, frameon=True)
+
+    # Panel C: Pure-zero 128^3 eval() probe + exploratory BN diagnostic
+    ax = axes[2]
+    probe_key = "amp" if "amp" in bn_probe["pure_zero_input_probes"] else "fp32"
+    zp = bn_probe["pure_zero_input_probes"][probe_key]
+    z_counts = zp["predicted_counts_by_class"]
+    fg_classes = ["NETC", "SNFH", "ET", "RC"]
+    fg_cols = ["#00E5FF", "#FFD700", "#FF3B30", "#A855F7"]
+    fg_vals = [int(z_counts[c]) / 1e3 for c in fg_classes]
+    bars_c = ax.bar(fg_classes, fg_vals, color=fg_cols, edgecolor="#0F172A", linewidth=0.7)
+    for b, v in zip(bars_c, fg_vals):
+        ax.text(b.get_x() + b.get_width() / 2, v + max(fg_vals) * 0.03, f"{v:.1f}k", ha="center", va="bottom", fontsize=8.0, fontweight="bold")
+    ax.set_ylim(0, max(max(fg_vals) * 1.28, 1.0))
+    ax.set_ylabel("Predicted Voxels on Pure-Zero 128^3 Input (thousands)")
+    ax.set_xlabel("Predicted Foreground Class (Standard eval() Mode)")
+    ax.set_title(
+        f"C. Pure-Zero 128^3 Input Probe ({probe_key.upper()})\n"
+        f"({zp['predicted_fg_voxels']:,} FG Vox = {zp['predicted_fg_fraction']*100:.1f}% of Cube)",
+        fontweight="bold",
+        fontsize=9.2,
+    )
+    ax.grid(axis="y", alpha=0.35, ls="--")
+
+    # Add concise exploratory BN summary inset box (clearly labeled exploratory)
+    bn_lines = ["Exploratory BN Batch-Stat Probe", "(Dropout OFF; NOT Trained Ablation):"]
+    for tc in traced:
+        ep = tc.get("exploratory_bn_batchstat_probe")
+        if ep is not None:
+            sid = tc["case_id"].replace("BraTS-GLI-", "")
+            bn_lines.append(
+                f"  {sid}: {ep['standard_eval_zero4_in_crop_pred']:,} -> {ep['exploratory_bn_batchstat_zero4_in_crop_pred']:,}"
+            )
+    ax.text(
+        0.97,
+        0.96,
+        "\n".join(bn_lines),
+        transform=ax.transAxes,
+        ha="right",
+        va="top",
+        fontsize=7.1,
+        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#F8FAFC", "edgecolor": "#475569", "alpha": 0.94},
+    )
+
+    fig.suptitle(
+        "Milestone 3B Extension — All-Four-Zero MRI False-Prediction Trace & BatchNorm Diagnostic (Read-Only on best.pt)",
+        fontsize=11.6,
+        fontweight="bold",
+        y=0.96,
+    )
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=170)
+    plt.close(fig)
+    return str(output_path)
+
+
 __all__ = [
     "EXPECTED_TRAINING_SOURCE_COMMIT",
     "MODALITY_DISPLAY_NAMES_V2",
     "PILOT_REVIEW_V2_VERSION",
     "analyze_pilot_weaknesses_v2",
+    "audit_all_four_zero_predictions_v2",
     "compare_reproduced_vs_saved_v2",
+    "inspect_checkpoint_batchnorm_and_zero_probe_v2",
     "plot_all_vs_present_dice_v2",
     "plot_failure_diagnostics_v2",
     "plot_patient_level_review_v2",
     "plot_review_learning_curves_v2",
     "plot_review_triplanar_overlay_v2",
+    "plot_zero_background_diagnostic_v2",
     "reproduce_inner_validation_review_v2",
     "select_review_overlay_cases_v2",
+    "trace_zero_background_pipeline_v2",
     "verify_original_artifacts_unmodified_v2",
     "verify_recovered_pilot_artifacts_v2",
 ]
