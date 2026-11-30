@@ -65,6 +65,7 @@ from .pilot_review_v2 import (
 )
 from .pilot_train_v2 import (
     Fold0PilotConfigV2,
+    canonicalize_early_stopping_config_v2,
     hash_sampling_plan_v2,
 )
 from .smoke_test_v2 import (
@@ -88,9 +89,12 @@ M3A_VERIFIED_KAGGLE_DATA_DIR = (
 )
 M3D_DEFAULT_RUN_ID = "m3d_fold0_instancenorm_50ep"
 M3D_DEFAULT_MAX_EPOCHS = 50
+M3D_DEFAULT_EARLY_STOPPING_PATIENCE = 10
+M3D_DEFAULT_EARLY_STOPPING_MIN_DELTA = 0.002
 M3D_DEFAULT_LABEL = (
-    "Milestone 3D Fold 0 InstanceNorm3d 50-Epoch Training-Budget & Cosine-Horizon Experiment "
-    "(5,900 Updates, T_max=50; Single-Seed Exploratory — NOT Final Benchmark)"
+    "Milestone 3D Fold 0 InstanceNorm3d Max-50-Epoch Training-Budget & Cosine-Horizon Experiment "
+    "(Max 5,900 Updates, T_max=50, Pragmatic Dev Early Stopping patience=10/min_delta=0.002; "
+    "Single-Seed Exploratory — NOT Final Benchmark)"
 )
 # Verified empirical timings measured during Milestone 3C on Kaggle Tesla T4 (commit 27bff8e2)
 M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2: Dict[str, Any] = {
@@ -302,6 +306,12 @@ def verify_normalization_experiment_parity_v2(
             iv_c = canonicalize_model_architecture_v2(iv)
             if rv_c != iv_c:
                 recorded_intended_diffs[k] = {"baseline": rv_c, "candidate": iv_c}
+        elif k == "early_stopping":
+            if canonicalize_early_stopping_config_v2(rv) != canonicalize_early_stopping_config_v2(iv):
+                unexpected_config_diffs[k] = {
+                    "baseline": canonicalize_early_stopping_config_v2(rv),
+                    "candidate": canonicalize_early_stopping_config_v2(iv),
+                }
         elif rv != iv:
             if k in expected_diff_keys:
                 recorded_intended_diffs[k] = {"baseline": rv, "candidate": iv}
@@ -639,9 +649,31 @@ def evaluate_ablation_run_diagnostics_v2(
     final_ep = int(ck_last.get("epoch", int(run_meta.get("epochs_completed", 1)) - 1))
     planned_max_epochs = int(cfg.get("max_epochs", run_meta.get("planned_max_epochs", final_ep + 1)))
     epochs_completed = int(run_meta.get("epochs_completed", final_ep + 1))
-    is_partial_run = bool(epochs_completed < planned_max_epochs)
-    run_status = "interrupted_partial" if is_partial_run else "completed"
-    latest_role = "interrupted_partial_latest_epoch" if is_partial_run else "final_epoch"
+    es_state = run_meta.get("early_stopping_state") or ck_last.get("extra", {}).get("early_stopping_state")
+    reached_max = bool(epochs_completed >= planned_max_epochs)
+    stopped_early = bool(
+        run_meta.get("stopped_early", bool(es_state and es_state.get("stopped"))) and not reached_max
+    )
+    is_partial_run = bool(not reached_max and not stopped_early)
+    if reached_max:
+        run_status = "completed"
+        stop_reason = str(run_meta.get("stop_reason") or "reached_max_epochs")
+        latest_role = "final_epoch"
+    elif stopped_early:
+        run_status = "completed_early_stopped"
+        stop_reason = str(
+            run_meta.get("stop_reason")
+            or (es_state.get("stop_reason") if es_state else None)
+            or "early_stopping_patience_reached"
+        )
+        latest_role = "last_completed_checkpoint"
+    else:
+        run_status = "interrupted_partial"
+        stop_reason = str(
+            run_meta.get("stop_reason")
+            or f"interrupted_partial (completed {epochs_completed}/{planned_max_epochs} epochs)"
+        )
+        latest_role = "interrupted_partial_last_completed_checkpoint"
 
     # Check if best.pt and last.pt have identical weights
     same_keys = (set(ck_best["model_state_dict"].keys()) == set(ck_last["model_state_dict"].keys()))
@@ -707,10 +739,13 @@ def evaluate_ablation_run_diagnostics_v2(
         },
         "outer_test_locked": True,
         "run_status": run_status,
+        "stop_reason": stop_reason,
+        "stopped_early": stopped_early,
         "is_partial_run": is_partial_run,
         "planned_max_epochs": planned_max_epochs,
         "epochs_completed": epochs_completed,
         "latest_checkpoint_role": latest_role,
+        "early_stopping_state": es_state,
         "best_epoch": best_ep,
         "final_epoch": final_ep,
         "best_and_final_weights_identical": weights_identical,
@@ -1927,6 +1962,9 @@ def build_fold0_instancenorm_50ep_config_v2(
     *,
     run_training: bool = False,
     max_epochs: int = M3D_DEFAULT_MAX_EPOCHS,
+    early_stopping_enabled: bool = True,
+    early_stopping_patience: Optional[int] = M3D_DEFAULT_EARLY_STOPPING_PATIENCE,
+    early_stopping_min_delta: float = M3D_DEFAULT_EARLY_STOPPING_MIN_DELTA,
     num_workers: int = 2,
     pin_memory: bool = True,
     cache_mode: str = "disk",
@@ -1935,13 +1973,16 @@ def build_fold0_instancenorm_50ep_config_v2(
     model_preset: str = "baseline_full_instancenorm",
 ) -> Fold0PilotConfigV2:
     """
-    Construct the Milestone 3D 50-epoch (5,900-update) InstanceNorm3d
+    Construct the Milestone 3D max-50-epoch (max 5,900-update) InstanceNorm3d
     ``Fold0PilotConfigV2`` from fresh weights in a separate run directory.
 
     Preserves the entire M3C architecture, seed, manifest, preprocessing,
     sampling, augmentation, optimizer (AdamW), initial LR (1e-4), eta_min
     (1e-6), loss, and sliding-window inference settings unchanged while
-    extending the training budget and cosine-decay horizon (``T_max=50``).
+    extending the training budget and cosine-decay horizon (``T_max=50``) and
+    enabling pragmatic development early stopping on patient-averaged
+    validation macro-4 Dice (``patience=10`` checks, ``min_delta=0.002`` —
+    pragmatic development settings, NOT validated optimal values).
     Defaults strictly to ``run_training=False``.
     """
     if model_preset not in ATTENTION_UNET_PRESETS_V2:
@@ -1977,6 +2018,9 @@ def build_fold0_instancenorm_50ep_config_v2(
         num_workers=int(num_workers),
         pin_memory=bool(pin_memory),
         cache_mode=str(cache_mode),
+        early_stopping_enabled=bool(early_stopping_enabled),
+        early_stopping_patience=early_stopping_patience if early_stopping_enabled else None,
+        early_stopping_min_delta=float(early_stopping_min_delta) if early_stopping_enabled else 0.0,
         sw_roi_size=(128, 128, 128),
         sw_overlap=0.5,
         sw_blend_mode="gaussian",
@@ -2030,7 +2074,7 @@ def verify_50ep_budget_parity_v2(
     norm_inv = inspect_model_normalization_v2(model)
     del model
 
-    intended_diff_keys = {"run_id", "pilot_label", "run_training", "max_epochs", "scheduler"}
+    intended_diff_keys = {"run_id", "pilot_label", "run_training", "max_epochs", "scheduler", "early_stopping"}
     recorded_intended: Dict[str, Any] = {}
     unexpected_diffs: Dict[str, Any] = {}
     for k in sorted(set(ref_cfg.keys()) | set(cfg_m3d.keys())):
@@ -2039,6 +2083,11 @@ def verify_50ep_budget_parity_v2(
         if k == "model_architecture" and isinstance(rv, Mapping) and isinstance(mv, Mapping):
             if canonicalize_model_architecture_v2(rv) != canonicalize_model_architecture_v2(mv):
                 unexpected_diffs[k] = {"m3c": rv, "m3d": mv}
+        elif k == "early_stopping":
+            c_rv = canonicalize_early_stopping_config_v2(rv)
+            c_mv = canonicalize_early_stopping_config_v2(mv)
+            if c_rv != c_mv:
+                recorded_intended[k] = {"m3c": c_rv, "m3d": c_mv}
         elif rv != mv:
             if k in intended_diff_keys:
                 recorded_intended[k] = {"m3c": rv, "m3d": mv}
@@ -2225,11 +2274,42 @@ def estimate_training_budget_runtime_v2(
             "session_2_epochs": ep_s2,
             "session_2_est_hours_incl_post_eval_2x": round(s2_h, 2),
             "note": (
-                "Single Kaggle Save & Run All (12h commit limit) comfortably fits ~7.7h on Tesla T4; "
-                "if interactive timeouts or slower hardware occur, set MAX_EPOCHS_THIS_SESSION=25 "
-                "and resume from checkpoints/last.pt under the fixed 50-epoch cosine schedule."
+                "Single Kaggle Save & Run All (12h commit limit) fits the full 50-epoch ceiling "
+                "(~7.75h on Tesla T4 incl. 2x post-eval); early stopping (patience=10, min_delta=0.002) "
+                "may finish earlier if macro-4 plateaus. If interactive timeouts or slower hardware occur, "
+                "set MAX_EPOCHS_THIS_SESSION=25 and resume from checkpoints/last.pt with fixed T_max=50."
             ),
         },
+        "early_stopping_wall_time_scenarios": [
+            {
+                "stopped_at_epochs_completed": ep_k,
+                "updates_completed": ep_k * int(steps_per_epoch),
+                "est_total_hours_mean_incl_2x_post_eval": round(
+                    (
+                        cold_tr
+                        + cold_val
+                        + max(0, ep_k - 1) * (warm_tr_mean + warm_val_mean)
+                        + post_eval_2x_total_s
+                        + setup_preflight_overhead_s
+                    )
+                    / 3600.0,
+                    2,
+                ),
+                "est_total_hours_median_incl_2x_post_eval": round(
+                    (
+                        cold_tr
+                        + cold_val
+                        + max(0, ep_k - 1) * (warm_tr_med + warm_val_med)
+                        + post_eval_2x_total_s
+                        + setup_preflight_overhead_s
+                    )
+                    / 3600.0,
+                    2,
+                ),
+            }
+            for ep_k in (20, 25, 30, 35, 40, int(max_epochs))
+            if ep_k <= int(max_epochs)
+        ],
         "storage_estimate_gb": {
             "local_ssd_preproc_cache_gb": round(159 * float(M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2["avg_cache_entry_mb"]) / 1024.0, 2),
             "persistent_checkpoints_2x_gb": round(2 * float(M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2["single_checkpoint_mb"]) / 1024.0, 2),
@@ -2444,9 +2524,13 @@ def build_m3d_vs_m3c_comparison_v2(
         }
 
     m3d_status = str(m3d_diag.get("run_status", "completed"))
+    m3d_stop_reason = str(m3d_diag.get("stop_reason") or ("reached_max_epochs" if m3d_status == "completed" else m3d_status))
+    m3d_stopped_early = bool(m3d_diag.get("stopped_early", m3d_status == "completed_early_stopped"))
     m3d_is_partial = bool(m3d_diag.get("is_partial_run", False))
     m3d_planned = int(m3d_diag.get("planned_max_epochs", M3D_DEFAULT_MAX_EPOCHS))
     m3d_completed = int(m3d_diag.get("epochs_completed", int(m3d_diag.get("final_epoch", 0)) + 1))
+    m3d_latest_role = str(m3d_diag.get("latest_checkpoint_role") or ("final_epoch" if m3d_completed >= m3d_planned else "last_completed_checkpoint"))
+    m3d_es_state = m3d_diag.get("early_stopping_state")
 
     # Patient-level comparison on best checkpoint when patient_rows are available
     patient_deltas: List[Dict[str, Any]] = []
@@ -2486,20 +2570,39 @@ def build_m3d_vs_m3c_comparison_v2(
         "ablation_version": NORM_ABLATION_V2_VERSION,
         "outer_test_locked": True,
         "m3d_run_status": m3d_status,
+        "m3d_stop_reason": m3d_stop_reason,
+        "m3d_stopped_early": m3d_stopped_early,
         "m3d_is_partial_run": m3d_is_partial,
         "m3d_epochs_completed": m3d_completed,
         "m3d_planned_max_epochs": m3d_planned,
+        "m3d_latest_checkpoint_role": m3d_latest_role,
+        "m3d_early_stopping_state": m3d_es_state,
         "partial_run_warning": (
             f"INTERRUPTED / PARTIAL RUN: completed {m3d_completed}/{m3d_planned} epochs only. "
-            "Latest checkpoint is NOT a completed 50-epoch final checkpoint."
+            "last.pt is an interrupted partial checkpoint, NOT a completed final checkpoint."
             if m3d_is_partial
-            else None
+            else (
+                f"EARLY-STOPPED RUN: completed {m3d_completed}/{m3d_planned} epochs ({m3d_stop_reason}). "
+                "last.pt is labeled last_completed_checkpoint (stopped before epoch 50)."
+                if m3d_stopped_early
+                else None
+            )
         ),
         "protocol_framing": {
             "coupled_budget_and_schedule_note": (
-                "Milestone 3D extends both training budget (10 -> 50 epochs / 1,180 -> 5,900 updates) "
+                "Milestone 3D extends both maximum training budget (10 -> max 50 epochs / 1,180 -> max 5,900 updates) "
                 "and the CosineAnnealingLR decay horizon (T_max: 10 -> 50), changing the LR trajectory. "
                 "This is NOT a pure duration-only comparison."
+            ),
+            "early_stopping_pragmatic_note": (
+                "Early stopping (patience=10 validation checks, min_delta=0.002 on patient-averaged Macro-4 Dice; "
+                "rule: val_score > reference_score + min_delta, decoupled from highest-score best.pt saving) "
+                "uses pragmatic development settings, NOT validated optimal values."
+            ),
+            "macro_score_caution": (
+                "Do NOT treat an improved patient-averaged Macro-4 Dice as resolution of all failures: "
+                "always inspect NETC present-reference spatial overlap, ET/RC empty-reference false positives, "
+                "patient-level regressions, and operational all-four-zero MRI diagnostics."
             ),
             "exploratory_goals_note": (
                 "Numeric benchmarks such as patient-averaged Macro-4 Dice 0.58 and NETC present-reference "
@@ -2542,6 +2645,8 @@ __all__ = [
     "M3C_DEFAULT_LABEL",
     "M3C_DEFAULT_RUN_ID",
     "M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2",
+    "M3D_DEFAULT_EARLY_STOPPING_MIN_DELTA",
+    "M3D_DEFAULT_EARLY_STOPPING_PATIENCE",
     "M3D_DEFAULT_LABEL",
     "M3D_DEFAULT_MAX_EPOCHS",
     "M3D_DEFAULT_RUN_ID",

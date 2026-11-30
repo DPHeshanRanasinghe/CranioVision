@@ -138,6 +138,186 @@ HARMLESS_RESUME_RUNTIME_KEYS: Tuple[str, ...] = (
 # EXPLICIT HYPERPARAMETER CONFIGURATION (REQ 3, 4)
 # ══════════════════════════════════════════════════════════════════════════════
 
+EARLY_STOPPING_IMPROVEMENT_RULE_V2 = "val_score > reference_score + min_delta"
+
+
+def canonicalize_early_stopping_config_v2(raw: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
+    """
+    Canonicalize an early-stopping config dict so legacy M3A/M3C checkpoints
+    (lacking the ``early_stopping`` key) map unambiguously to ``enabled=False``,
+    while enabled runs enforce strict patience/min_delta/metric parity on resume.
+    """
+    if not raw or not bool(raw.get("enabled", False)):
+        return {
+            "enabled": False,
+            "metric": SELECTION_METRIC_NAME,
+            "patience": None,
+            "min_delta": 0.0,
+            "improvement_rule": EARLY_STOPPING_IMPROVEMENT_RULE_V2,
+            "best_checkpoint_decoupled": True,
+            "setting_status": "disabled",
+        }
+    patience = raw.get("patience")
+    if patience is None or int(patience) < 1:
+        raise ValueError(f"early_stopping.patience must be >= 1 when enabled, got {patience!r}.")
+    min_delta = float(raw.get("min_delta", 0.0))
+    if min_delta < 0.0:
+        raise ValueError(f"early_stopping.min_delta must be >= 0.0, got {min_delta!r}.")
+    metric = str(raw.get("metric", SELECTION_METRIC_NAME))
+    return {
+        "enabled": True,
+        "metric": metric,
+        "patience": int(patience),
+        "min_delta": min_delta,
+        "improvement_rule": EARLY_STOPPING_IMPROVEMENT_RULE_V2,
+        "best_checkpoint_decoupled": True,
+        "setting_status": "pragmatic_development_setting_not_validated_optimal",
+    }
+
+
+@dataclass
+class EarlyStoppingTrackerV2:
+    """
+    Stateful validation-check early stopper on patient-averaged Macro-4 Dice.
+
+    Precise improvement & reset rule (strictly decoupled from highest-score ``best.pt`` saving):
+      1. First validation check establishes ``reference_score = val_score``,
+         ``reference_epoch = epoch``, ``no_improve_checks = 0``.
+      2. Each subsequent validation check tests ``val_score > reference_score + min_delta``:
+         - If True: updates ``reference_score = val_score``, ``reference_epoch = epoch``,
+           and resets ``no_improve_checks = 0``.
+         - If False: keeps ``reference_score`` unchanged and increments
+           ``no_improve_checks += 1`` (even if ``val_score > best_selection_score``
+           updated ``best.pt`` by ``<= min_delta``).
+      3. Triggers early stop when ``no_improve_checks >= patience``.
+
+    Note: ``patience=10, min_delta=0.002`` are pragmatic development settings,
+    NOT validated optimal values.
+    """
+
+    enabled: bool = False
+    patience: Optional[int] = None
+    min_delta: float = 0.0
+    metric_name: str = SELECTION_METRIC_NAME
+    reference_score: Optional[float] = None
+    reference_epoch: int = -1
+    no_improve_checks: int = 0
+    checks_completed: int = 0
+    stopped: bool = False
+    stop_epoch: Optional[int] = None
+    stop_reason: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.enabled:
+            if self.patience is None or int(self.patience) < 1:
+                raise ValueError(f"EarlyStoppingTrackerV2 patience must be >= 1 when enabled, got {self.patience!r}.")
+            if float(self.min_delta) < 0.0:
+                raise ValueError(f"EarlyStoppingTrackerV2 min_delta must be >= 0.0, got {self.min_delta!r}.")
+            self.patience = int(self.patience)
+            self.min_delta = float(self.min_delta)
+        else:
+            self.patience = None
+            self.min_delta = 0.0
+
+    def update(self, val_score: float, epoch: int) -> Dict[str, Any]:
+        """Record one validation check and return material-improvement / stop status."""
+        if not self.enabled:
+            return {
+                "enabled": False,
+                "material_improvement": False,
+                "triggered_stop": False,
+                "no_improve_checks": 0,
+                "reference_score": None,
+                "reference_epoch": -1,
+            }
+        if self.stopped:
+            return {
+                "enabled": True,
+                "material_improvement": False,
+                "triggered_stop": True,
+                "no_improve_checks": int(self.no_improve_checks),
+                "reference_score": self.reference_score,
+                "reference_epoch": int(self.reference_epoch),
+            }
+
+        score = float(val_score)
+        ep = int(epoch)
+        self.checks_completed += 1
+        material_improvement = False
+
+        if self.reference_score is None:
+            self.reference_score = score
+            self.reference_epoch = ep
+            self.no_improve_checks = 0
+            material_improvement = True
+        elif score > float(self.reference_score) + float(self.min_delta):
+            self.reference_score = score
+            self.reference_epoch = ep
+            self.no_improve_checks = 0
+            material_improvement = True
+        else:
+            self.no_improve_checks += 1
+
+        triggered_stop = False
+        assert self.patience is not None
+        if self.no_improve_checks >= self.patience:
+            self.stopped = True
+            self.stop_epoch = ep
+            self.stop_reason = (
+                f"early_stopping_patience_reached: no improvement > min_delta={self.min_delta} "
+                f"for {self.no_improve_checks}/{self.patience} consecutive validation checks "
+                f"after ref_epoch={self.reference_epoch} (ref_score={self.reference_score:.6f})"
+            )
+            triggered_stop = True
+
+        return {
+            "enabled": True,
+            "material_improvement": material_improvement,
+            "triggered_stop": triggered_stop,
+            "no_improve_checks": int(self.no_improve_checks),
+            "checks_completed": int(self.checks_completed),
+            "reference_score": float(self.reference_score),
+            "reference_epoch": int(self.reference_epoch),
+        }
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "patience": None if self.patience is None else int(self.patience),
+            "min_delta": float(self.min_delta),
+            "metric_name": str(self.metric_name),
+            "improvement_rule": EARLY_STOPPING_IMPROVEMENT_RULE_V2,
+            "reference_score": None if self.reference_score is None else float(self.reference_score),
+            "reference_epoch": int(self.reference_epoch),
+            "no_improve_checks": int(self.no_improve_checks),
+            "checks_completed": int(self.checks_completed),
+            "stopped": bool(self.stopped),
+            "stop_epoch": None if self.stop_epoch is None else int(self.stop_epoch),
+            "stop_reason": self.stop_reason,
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        if bool(state.get("enabled", False)) != bool(self.enabled):
+            raise ValueError(
+                f"EarlyStoppingTrackerV2 enabled mismatch: checkpoint={state.get('enabled')!r} != live={self.enabled!r}."
+            )
+        if self.enabled:
+            if int(state["patience"]) != int(self.patience) or float(state["min_delta"]) != float(self.min_delta):
+                raise ValueError(
+                    f"EarlyStoppingTrackerV2 settings mismatch: checkpoint=(patience={state.get('patience')}, "
+                    f"min_delta={state.get('min_delta')}) != live=(patience={self.patience}, min_delta={self.min_delta})."
+                )
+        ref_s = state.get("reference_score")
+        self.reference_score = None if ref_s is None else float(ref_s)
+        self.reference_epoch = int(state.get("reference_epoch", -1))
+        self.no_improve_checks = int(state.get("no_improve_checks", 0))
+        self.checks_completed = int(state.get("checks_completed", 0))
+        self.stopped = bool(state.get("stopped", False))
+        se = state.get("stop_epoch")
+        self.stop_epoch = None if se is None else int(se)
+        self.stop_reason = None if state.get("stop_reason") is None else str(state["stop_reason"])
+
+
 @dataclass(frozen=True)
 class Fold0PilotConfigV2:
     """Complete, explicitly documented hyperparameter contract for Milestone 3A."""
@@ -175,6 +355,11 @@ class Fold0PilotConfigV2:
     num_workers: int = 2
     pin_memory: bool = True
     cache_mode: str = "disk"
+
+    # Early stopping on existing patient-averaged validation macro-4 Dice (opt-in; pragmatic dev settings)
+    early_stopping_enabled: bool = False
+    early_stopping_patience: Optional[int] = None
+    early_stopping_min_delta: float = 0.0
 
     # Full-volume inner-validation sliding window & selection metric
     sw_roi_size: Tuple[int, int, int] = (128, 128, 128)
@@ -220,6 +405,25 @@ class Fold0PilotConfigV2:
             raise ValueError(
                 f"sampling_config.patch_size={self.sampling_config.patch_size} must match patch_size={self.patch_size}."
             )
+        # Validate early-stopping settings via canonicalizer
+        canonicalize_early_stopping_config_v2(
+            {
+                "enabled": self.early_stopping_enabled,
+                "metric": self.selection_metric,
+                "patience": self.early_stopping_patience,
+                "min_delta": self.early_stopping_min_delta,
+            }
+        )
+
+    def early_stopping_config_dict(self) -> Dict[str, Any]:
+        return canonicalize_early_stopping_config_v2(
+            {
+                "enabled": self.early_stopping_enabled,
+                "metric": self.selection_metric,
+                "patience": self.early_stopping_patience,
+                "min_delta": self.early_stopping_min_delta,
+            }
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         arch_dict = ATTENTION_UNET_PRESETS_V2[self.model_preset].to_dict()
@@ -271,6 +475,7 @@ class Fold0PilotConfigV2:
                 "sw_batch_size": int(self.sw_batch_size),
             },
             "selection_metric": self.selection_metric,
+            "early_stopping": self.early_stopping_config_dict(),
             "val_n_bootstrap": int(self.val_n_bootstrap),
             "resume_granularity": RESUME_GRANULARITY_POLICY,
             "partial_epoch_policy": PARTIAL_EPOCH_RESTART_NOTE,
@@ -792,6 +997,14 @@ def validate_resume_compatibility_v2(
             incompatibilities.append(
                 f"{key}: checkpoint={ckpt_config[key]!r} != live={live_config[key]!r}"
             )
+
+    # Validate canonical early-stopping config (legacy checkpoints without the key map to enabled=False)
+    c_es = canonicalize_early_stopping_config_v2(ckpt_config.get("early_stopping"))
+    l_es = canonicalize_early_stopping_config_v2(live_config.get("early_stopping"))
+    if c_es != l_es:
+        incompatibilities.append(
+            f"early_stopping: checkpoint={c_es!r} != live={l_es!r}"
+        )
 
     # Also validate explicit run_id if recorded in both configs (prevents cross-experiment resume)
     if "run_id" in ckpt_config and "run_id" in live_config and ckpt_config["run_id"] != live_config["run_id"]:
@@ -1455,6 +1668,13 @@ def run_fold0_pilot_v2(
     resumed_from_path: Optional[str] = None
     resume_compatibility: Optional[Dict[str, Any]] = None
 
+    stopper = EarlyStoppingTrackerV2(
+        enabled=bool(config.early_stopping_enabled),
+        patience=config.early_stopping_patience,
+        min_delta=float(config.early_stopping_min_delta),
+        metric_name=config.selection_metric,
+    )
+
     effective_resume = resume_from if resume_from is not None else (last_ckpt_path if (auto_resume_last and last_ckpt_path.is_file()) else None)
     if effective_resume is not None:
         # Validate config compatibility BEFORE restoring any training state
@@ -1482,8 +1702,15 @@ def run_fold0_pilot_v2(
         best_selection_score = float(extra.get("best_selection_score", -1.0))
         best_epoch = int(extra.get("best_epoch", -1))
         history = list(extra.get("history", []))
+        if "early_stopping_state" in extra:
+            stopper.load_state_dict(extra["early_stopping_state"])
+        elif stopper.enabled:
+            raise ValueError(
+                "Early stopping is enabled in live config, but resumed checkpoint lacks "
+                "extra['early_stopping_state']; refusing to resume with reset patience state."
+            )
         expected_plan_sha = extra.get("next_epoch_sampling_plan_sha256")
-        if expected_plan_sha is not None and start_epoch < int(config.max_epochs):
+        if expected_plan_sha is not None and start_epoch < int(config.max_epochs) and not stopper.stopped:
             actual_plan_sha = hash_sampling_plan_v2(train_sampler.plan_epoch(start_epoch))
             if actual_plan_sha != expected_plan_sha:
                 raise RuntimeError(
@@ -1491,6 +1718,8 @@ def run_fold0_pilot_v2(
                     f"actual={actual_plan_sha}, expected={expected_plan_sha}."
                 )
         resumed_from_path = str(Path(effective_resume))
+
+    already_completed = bool(start_epoch >= int(config.max_epochs) or stopper.stopped)
 
     best_val_summary: Optional[Dict[str, Any]] = None
     best_val_summary_path = run_dir / "best_val_summary.json"
@@ -1507,8 +1736,10 @@ def run_fold0_pilot_v2(
     if latest_val_summary_path.is_file():
         latest_val_summary = json.loads(latest_val_summary_path.read_text(encoding="utf-8"))
 
-    end_epoch_exclusive = int(config.max_epochs)
-    if max_epochs_this_session is not None:
+    last_completed_val_summary_path = run_dir / "last_completed_val_summary.json"
+
+    end_epoch_exclusive = start_epoch if already_completed else int(config.max_epochs)
+    if max_epochs_this_session is not None and not already_completed:
         if int(max_epochs_this_session) < 1:
             raise ValueError(f"max_epochs_this_session must be >= 1, got {max_epochs_this_session}.")
         end_epoch_exclusive = min(int(config.max_epochs), start_epoch + int(max_epochs_this_session))
@@ -1541,6 +1772,7 @@ def run_fold0_pilot_v2(
         should_val = ((epoch + 1) % int(config.val_every_n_epochs) == 0) or ((epoch + 1) == int(config.max_epochs))
         val_summary: Optional[Dict[str, Any]] = None
         is_new_best = False
+        es_step_info: Optional[Dict[str, Any]] = None
 
         if should_val:
             val_res = evaluate_inner_validation_v2(
@@ -1575,23 +1807,48 @@ def run_fold0_pilot_v2(
                 "peak_allocated_mb": val_res["peak_allocated_mb"],
                 "peak_reserved_mb": val_res["peak_reserved_mb"],
             }
+            # 1. Highest-score best.pt saving (strictly decoupled from early-stopping min_delta)
             if sel_score > best_selection_score:
                 best_selection_score = sel_score
                 best_epoch = epoch
                 is_new_best = True
                 best_val_summary = {"best_epoch": best_epoch, **val_summary}
                 _write_json_atomic(best_val_summary_path, best_val_summary)
+
+            # 2. Early-stopping update (uses val_score > reference_score + min_delta)
+            if stopper.enabled:
+                es_step_info = stopper.update(sel_score, epoch)
+
             is_final_planned = ((epoch + 1) == int(config.max_epochs))
+            if is_final_planned:
+                ep_run_status = "completed"
+                ep_ckpt_role = "final_epoch"
+            elif stopper.stopped:
+                ep_run_status = "completed_early_stopped"
+                ep_ckpt_role = "last_completed_checkpoint"
+            else:
+                ep_run_status = "interrupted_partial"
+                ep_ckpt_role = "interrupted_partial_last_completed_checkpoint"
+
             latest_val_summary = {
                 "latest_epoch": epoch,
                 "planned_max_epochs": int(config.max_epochs),
                 "is_final_planned_epoch": is_final_planned,
-                "run_status": "completed" if is_final_planned else "interrupted_partial",
+                "stopped_early": bool(stopper.stopped),
+                "run_status": ep_run_status,
+                "checkpoint_role": ep_ckpt_role,
                 **val_summary,
             }
             _write_json_atomic(latest_val_summary_path, latest_val_summary)
+            if stopper.stopped and not is_final_planned:
+                _write_json_atomic(last_completed_val_summary_path, latest_val_summary)
             if is_final_planned:
-                final_val_summary = {"final_epoch": epoch, "run_status": "completed", **val_summary}
+                final_val_summary = {
+                    "final_epoch": epoch,
+                    "run_status": "completed",
+                    "checkpoint_role": "final_epoch",
+                    **val_summary,
+                }
                 _write_json_atomic(final_val_summary_path, final_val_summary)
 
         ckpt_save_status = "last+best" if is_new_best else "last"
@@ -1618,6 +1875,7 @@ def run_fold0_pilot_v2(
             "val_seconds": val_summary["val_seconds"] if val_summary is not None else None,
             "is_new_best": is_new_best,
             "ckpt_save_status": ckpt_save_status,
+            "early_stopping_step": es_step_info,
             "epoch_wall_seconds": ep_elapsed_s,
             "session_elapsed_seconds": cum_elapsed_s,
         }
@@ -1637,6 +1895,7 @@ def run_fold0_pilot_v2(
             "best_selection_score": best_selection_score,
             "best_epoch": best_epoch,
             "selection_metric": SELECTION_METRIC_NAME,
+            "early_stopping_state": stopper.state_dict(),
             "history": history,
         }
 
@@ -1676,20 +1935,47 @@ def run_fold0_pilot_v2(
 
         val_str = f"{val_summary['selection_score']:.4f}" if val_summary is not None else "skipped"
         val_t_str = f"{val_summary['val_seconds']:.1f}s" if val_summary is not None else "0.0s"
+        es_str = ""
+        if stopper.enabled and es_step_info is not None:
+            if es_step_info["triggered_stop"]:
+                es_str = f" | es=STOP({es_step_info['no_improve_checks']}/{stopper.patience}, ref={es_step_info['reference_score']:.4f}@ep{es_step_info['reference_epoch'] + 1})"
+            else:
+                es_str = f" | es={es_step_info['no_improve_checks']}/{stopper.patience}(ref={es_step_info['reference_score']:.4f}@ep{es_step_info['reference_epoch'] + 1})"
         log_line = (
             f"[Epoch {epoch + 1:02d}/{int(config.max_epochs):02d} | step {global_step}/{planned_total_updates}] "
             f"loss={tr['mean_loss']:.4f} (dice={tr['mean_dice_loss']:.4f}, ce={tr['mean_ce_loss']:.4f}) | "
             f"val_macro4={val_str} | lr={lr_before:.2e} | "
             f"ep={ep_elapsed_s:.1f}s (tr={tr['train_seconds']:.1f}s, val={val_t_str}) | "
-            f"elapsed={cum_elapsed_s / 60.0:.1f}m | ckpt={ckpt_save_status}"
+            f"elapsed={cum_elapsed_s / 60.0:.1f}m | ckpt={ckpt_save_status}{es_str}"
         )
         epoch_log_lines.append(log_line)
         if verbose_epoch_log:
             print(log_line, flush=True)
 
+        if stopper.stopped:
+            break
+
     epochs_completed_count = len(history)
-    is_partial_run = bool(epochs_completed_count < int(config.max_epochs))
-    run_status = "interrupted_partial" if is_partial_run else "completed"
+    reached_max = bool(epochs_completed_count >= int(config.max_epochs))
+    stopped_early = bool(stopper.stopped and not reached_max)
+    is_partial_run = bool(not reached_max and not stopped_early)
+    if reached_max:
+        run_status = "completed"
+        stop_reason = "reached_max_epochs"
+        latest_ckpt_role = "final_epoch"
+    elif stopped_early:
+        run_status = "completed_early_stopped"
+        stop_reason = str(stopper.stop_reason or "early_stopping_patience_reached")
+        latest_ckpt_role = "last_completed_checkpoint"
+    else:
+        run_status = "interrupted_partial"
+        stop_reason = (
+            f"session_epoch_cap_reached (max_epochs_this_session={max_epochs_this_session}; "
+            f"completed {epochs_completed_count}/{int(config.max_epochs)} epochs)"
+            if max_epochs_this_session is not None
+            else f"interrupted_partial (completed {epochs_completed_count}/{int(config.max_epochs)} epochs)"
+        )
+        latest_ckpt_role = "interrupted_partial_last_completed_checkpoint"
 
     run_metadata: Dict[str, Any] = {
         "pilot_version": PILOT_TRAIN_V2_VERSION,
@@ -1698,6 +1984,8 @@ def run_fold0_pilot_v2(
         "is_development_pilot": True,
         "outer_test_locked": True,
         "run_status": run_status,
+        "stop_reason": stop_reason,
+        "stopped_early": stopped_early,
         "is_partial_run": is_partial_run,
         "planned_max_epochs": int(config.max_epochs),
         "planned_total_updates": planned_total_updates,
@@ -1707,23 +1995,24 @@ def run_fold0_pilot_v2(
         "manifest_structure_sha256": manifest_sha,
         "resumed_from": resumed_from_path,
         "resume_compatibility": resume_compatibility,
-        "already_completed": bool(start_epoch >= int(config.max_epochs)),
+        "already_completed": already_completed,
         "resume_granularity": RESUME_GRANULARITY_POLICY,
         "partial_epoch_policy": PARTIAL_EPOCH_RESTART_NOTE,
+        "early_stopping_state": stopper.state_dict(),
         "model_parameters": param_stats,
         "normalization_inventory": norm_inventory,
         "config": effective_config_dict,
         "epochs_completed": epochs_completed_count,
         "global_step": global_step,
         "best_epoch": best_epoch,
-        "final_epoch": int(history[-1]["epoch"]) if (history and not is_partial_run) else None,
+        "final_epoch": int(history[-1]["epoch"]) if (history and reached_max) else None,
         "latest_completed_epoch": int(history[-1]["epoch"]) if history else -1,
-        "latest_checkpoint_role": "final_epoch" if not is_partial_run else "interrupted_partial_latest_epoch",
+        "latest_checkpoint_role": latest_ckpt_role,
         "best_selection_metric": SELECTION_METRIC_NAME,
         "best_selection_score": best_selection_score,
         "final_selection_score": (
             float(final_val_summary["selection_score"])
-            if (final_val_summary is not None and not is_partial_run)
+            if (final_val_summary is not None and reached_max)
             else None
         ),
         "latest_selection_score": (
@@ -1742,6 +2031,7 @@ def run_fold0_pilot_v2(
         "run_metadata": run_metadata,
         "history": history,
         "epoch_log_lines": epoch_log_lines,
+        "early_stopping_state": stopper.state_dict(),
         "best_val_summary": best_val_summary,
         "final_val_summary": final_val_summary,
         "latest_val_summary": latest_val_summary,

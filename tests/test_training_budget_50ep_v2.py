@@ -33,6 +33,8 @@ import torch
 from src.cranovision.data.loaders_v2 import AugmentationConfigV2, PatchSamplingConfigV2
 from src.cranovision.data.preprocessing_v2 import PreprocessConfigV2
 from src.cranovision.training.norm_ablation_v2 import (
+    M3D_DEFAULT_EARLY_STOPPING_MIN_DELTA,
+    M3D_DEFAULT_EARLY_STOPPING_PATIENCE,
     M3D_DEFAULT_MAX_EPOCHS,
     M3D_DEFAULT_RUN_ID,
     assert_distinct_run_directories_v2,
@@ -44,6 +46,7 @@ from src.cranovision.training.norm_ablation_v2 import (
     verify_50ep_budget_parity_v2,
 )
 from src.cranovision.training.pilot_train_v2 import (
+    EarlyStoppingTrackerV2,
     Fold0PilotConfigV2,
     run_fold0_pilot_v2,
     validate_resume_compatibility_v2,
@@ -108,6 +111,11 @@ def test_50ep_config_directory_guards_and_coupled_cosine_parity(tmp_path: Path) 
     assert d["outer_test_locked"] is True
     assert d["normalization"] == "instance"
     assert d["normalization_options"] == {"affine": True, "track_running_stats": False}
+    assert d["early_stopping"]["enabled"] is True
+    assert d["early_stopping"]["patience"] == M3D_DEFAULT_EARLY_STOPPING_PATIENCE == 10
+    assert d["early_stopping"]["min_delta"] == M3D_DEFAULT_EARLY_STOPPING_MIN_DELTA == pytest.approx(0.002)
+    assert d["early_stopping"]["best_checkpoint_decoupled"] is True
+    assert "pragmatic_development_setting" in d["early_stopping"]["setting_status"]
 
     # Separate directory guard must block BOTH M3A and M3C collisions
     m3a_dir = tmp_path / "m3a_fold0_pilot"
@@ -217,6 +225,11 @@ def test_runtime_estimator_combines_m3c_warm_epochs_and_live_preflight() -> None
     assert emp["fits_kaggle_commit_12h"] is True
     assert emp["recommended_two_session_resume_split"]["session_1_epochs"] == 25
     assert emp["recommended_two_session_resume_split"]["session_2_epochs"] == 25
+    scenarios = emp["early_stopping_wall_time_scenarios"]
+    assert len(scenarios) >= 5
+    assert scenarios[0]["stopped_at_epochs_completed"] == 20
+    assert scenarios[-1]["stopped_at_epochs_completed"] == 50
+    assert scenarios[0]["est_total_hours_mean_incl_2x_post_eval"] < scenarios[-1]["est_total_hours_mean_incl_2x_post_eval"]
     assert pf is not None
     assert pf["val_scaled_warm_est_total_hours_incl_2x_post_eval"] > 0.0
     assert pf["raw_preflight_est_total_hours_incl_2x_post_eval"] > emp["est_total_hours_mean_best_ne_final"]
@@ -301,7 +314,7 @@ def test_epoch_logging_partial_run_labeling_and_fixed_schedule_resume(tmp_path: 
     )
     assert diag_partial["run_status"] == "interrupted_partial"
     assert diag_partial["is_partial_run"] is True
-    assert diag_partial["latest_checkpoint_role"] == "interrupted_partial_latest_epoch"
+    assert diag_partial["latest_checkpoint_role"] == "interrupted_partial_last_completed_checkpoint"
     comp_partial = build_m3d_vs_m3c_comparison_v2(diag_partial, diag_partial)
     assert comp_partial["m3d_is_partial_run"] is True
     assert comp_partial["partial_run_warning"] is not None
@@ -327,3 +340,240 @@ def test_epoch_logging_partial_run_labeling_and_fixed_schedule_resume(tmp_path: 
     assert meta2["final_epoch"] == 1
     assert (run_dir / "final_val_summary.json").is_file()
     assert M3D_NOTEBOOK_PATH.is_file()
+
+
+def test_early_stopping_improvement_reset_rule_and_resume_config_guards() -> None:
+    tracker = EarlyStoppingTrackerV2(enabled=True, patience=3, min_delta=0.002)
+
+    # Track independent highest-score best saving vs early-stopping min_delta rule
+    best_score = -1.0
+    best_updates: list[int] = []
+
+    def _step(ep: int, score: float) -> Dict[str, Any]:
+        nonlocal best_score
+        if score > best_score:
+            best_score = score
+            best_updates.append(ep)
+        return tracker.update(score, ep)
+
+    # Epoch 0: initializes reference_score=0.500, no_improve=0
+    r0 = _step(0, 0.5000)
+    assert r0["material_improvement"] is True and r0["no_improve_checks"] == 0 and r0["triggered_stop"] is False
+
+    # Epoch 1: +0.0010 updates best.pt (0.5010 > 0.5000), but <= min_delta -> no_improve=1, ref stays 0.5000!
+    r1 = _step(1, 0.5010)
+    assert best_updates == [0, 1]
+    assert r1["material_improvement"] is False and r1["no_improve_checks"] == 1 and r1["reference_score"] == pytest.approx(0.5000)
+
+    # Epoch 2: exact boundary 0.5020 == ref + min_delta -> strict '>' rule means no_improve=2, ref stays 0.5000!
+    r2 = _step(2, 0.5020)
+    assert best_updates == [0, 1, 2]
+    assert r2["material_improvement"] is False and r2["no_improve_checks"] == 2 and r2["reference_score"] == pytest.approx(0.5000)
+
+    # Epoch 3: cumulative creep 0.5021 > 0.5000 + 0.002 -> resets patience to 0, updates ref to 0.5021!
+    r3 = _step(3, 0.5021)
+    assert r3["material_improvement"] is True and r3["no_improve_checks"] == 0 and r3["reference_score"] == pytest.approx(0.5021)
+
+    # Round-trip checkpoint state_dict serialization & restoration
+    saved_state = tracker.state_dict()
+    restored = EarlyStoppingTrackerV2(enabled=True, patience=3, min_delta=0.002)
+    restored.load_state_dict(saved_state)
+    assert restored.state_dict() == saved_state
+
+    # Three consecutive non-material checks (ep 4, 5, 6) trigger early stop at epoch 6
+    assert restored.update(0.5030, 4)["triggered_stop"] is False  # +0.0009 <= 0.002 -> 1/3
+    assert restored.update(0.5010, 5)["triggered_stop"] is False  # drop -> 2/3
+    r6 = restored.update(0.5040, 6)  # +0.0019 <= 0.002 -> 3/3 -> STOP!
+    assert r6["triggered_stop"] is True
+    assert restored.stopped is True
+    assert restored.stop_epoch == 6
+    assert "early_stopping_patience_reached" in str(restored.stop_reason)
+
+    # Resume config compatibility rejects changing early_stopping settings, preserves legacy checkpoints
+    cfg_es10 = build_fold0_instancenorm_50ep_config_v2(early_stopping_patience=10, early_stopping_min_delta=0.002).to_dict()
+    cfg_es5 = build_fold0_instancenorm_50ep_config_v2(early_stopping_patience=5, early_stopping_min_delta=0.002).to_dict()
+    cfg_no_es = build_fold0_instancenorm_50ep_config_v2(early_stopping_enabled=False).to_dict()
+    legacy_no_es = dict(cfg_no_es)
+    legacy_no_es.pop("early_stopping")
+
+    assert validate_resume_compatibility_v2(legacy_no_es, cfg_no_es)["compatible"] is True
+    with pytest.raises(ValueError, match="early_stopping"):
+        validate_resume_compatibility_v2(cfg_es10, cfg_es5)
+    with pytest.raises(ValueError, match="early_stopping"):
+        validate_resume_compatibility_v2(legacy_no_es, cfg_es10)
+
+
+def test_uninterrupted_versus_resumed_early_stopping_equivalence(tmp_path: Path) -> None:
+    """
+    Prove that an uninterrupted early-stopped run and a multi-session resumed
+    run (interrupted twice before stopping) stop at the EXACT same epoch with
+    identical stop_reason, stopper state, cosine LR schedule (fixed T_max=6),
+    best checkpoint, and last_completed_checkpoint weights — and that resuming
+    again after early stop executes 0 additional epochs.
+    """
+    data_dir = tmp_path / "data"
+    train_cases = [
+        _write_synthetic_case(data_dir, "BraTS-SYN-0001-101", partition="train", seed=31),
+        _write_synthetic_case(data_dir, "BraTS-SYN-0002-101", partition="train", seed=32),
+    ]
+    val_cases = [
+        _write_synthetic_case(data_dir, "BraTS-SYN-0003-101", partition="val", seed=33),
+        _write_synthetic_case(data_dir, "BraTS-SYN-0004-101", partition="val", seed=34),
+    ]
+
+    pp_cfg = PreprocessConfigV2(pad_divisor=16, min_spatial_size=(32, 32, 32))
+    samp_cfg = PatchSamplingConfigV2(patch_size=(32, 32, 32))
+    aug_cfg = AugmentationConfigV2(enabled=False)
+
+    # max_epochs=6, patience=2, min_delta=0.5 guarantees early stop at epoch 2 (3 epochs completed)
+    cfg = Fold0PilotConfigV2(
+        run_id="syn_es_equiv",
+        run_training=True,
+        model_preset="smoke_reduced_instancenorm",
+        patch_size=(32, 32, 32),
+        max_epochs=6,
+        samples_per_epoch=2,
+        use_amp=False,
+        seed=123,
+        num_workers=0,
+        pin_memory=False,
+        early_stopping_enabled=True,
+        early_stopping_patience=2,
+        early_stopping_min_delta=0.5,
+        sw_roi_size=(32, 32, 32),
+        sw_overlap=0.25,
+        val_n_bootstrap=10,
+        preprocess_config=pp_cfg,
+        sampling_config=samp_cfg,
+        aug_config=aug_cfg,
+    )
+
+    cache_dir = tmp_path / "cache"
+    unint_dir = tmp_path / "uninterrupted"
+    resum_dir = tmp_path / "resumed"
+
+    # 1. Uninterrupted run
+    out_u = run_fold0_pilot_v2(
+        config=cfg,
+        data_dir=data_dir,
+        run_dir=unint_dir,
+        cache_dir=cache_dir,
+        device=torch.device("cpu"),
+        verbose_epoch_log=False,
+        train_case_dicts_override=train_cases,
+        val_case_dicts_override=val_cases,
+        allow_synthetic_override=True,
+    )
+    meta_u = out_u["run_metadata"]
+    assert meta_u["run_status"] == "completed_early_stopped"
+    assert meta_u["stopped_early"] is True
+    assert meta_u["is_partial_run"] is False
+    assert meta_u["epochs_completed"] == 3
+    assert meta_u["final_epoch"] is None
+    assert meta_u["latest_checkpoint_role"] == "last_completed_checkpoint"
+    assert "early_stopping_patience_reached" in meta_u["stop_reason"]
+    assert (unint_dir / "last_completed_val_summary.json").is_file()
+    assert not (unint_dir / "final_val_summary.json").exists()
+
+    # 2. Multi-session resumed run (stop after ep 0 -> resume ep 1 -> resume & early-stop at ep 2)
+    s1 = run_fold0_pilot_v2(
+        config=cfg,
+        data_dir=data_dir,
+        run_dir=resum_dir,
+        cache_dir=cache_dir,
+        device=torch.device("cpu"),
+        max_epochs_this_session=1,
+        verbose_epoch_log=False,
+        train_case_dicts_override=train_cases,
+        val_case_dicts_override=val_cases,
+        allow_synthetic_override=True,
+    )
+    assert s1["run_metadata"]["run_status"] == "interrupted_partial"
+    assert s1["run_metadata"]["early_stopping_state"]["no_improve_checks"] == 0
+
+    s2 = run_fold0_pilot_v2(
+        config=cfg,
+        data_dir=data_dir,
+        run_dir=resum_dir,
+        cache_dir=cache_dir,
+        device=torch.device("cpu"),
+        auto_resume_last=True,
+        max_epochs_this_session=1,
+        verbose_epoch_log=False,
+        train_case_dicts_override=train_cases,
+        val_case_dicts_override=val_cases,
+        allow_synthetic_override=True,
+    )
+    assert s2["run_metadata"]["run_status"] == "interrupted_partial"
+    assert s2["run_metadata"]["early_stopping_state"]["no_improve_checks"] == 1
+
+    s3 = run_fold0_pilot_v2(
+        config=cfg,
+        data_dir=data_dir,
+        run_dir=resum_dir,
+        cache_dir=cache_dir,
+        device=torch.device("cpu"),
+        auto_resume_last=True,
+        verbose_epoch_log=False,
+        train_case_dicts_override=train_cases,
+        val_case_dicts_override=val_cases,
+        allow_synthetic_override=True,
+    )
+    meta_r = s3["run_metadata"]
+
+    # Exact equivalence between uninterrupted and resumed early stopping
+    assert meta_r["run_status"] == meta_u["run_status"] == "completed_early_stopped"
+    assert meta_r["epochs_completed"] == meta_u["epochs_completed"] == 3
+    assert meta_r["best_epoch"] == meta_u["best_epoch"]
+    assert meta_r["latest_checkpoint_role"] == "last_completed_checkpoint"
+    assert meta_r["early_stopping_state"]["stop_epoch"] == meta_u["early_stopping_state"]["stop_epoch"] == 2
+    assert meta_r["early_stopping_state"]["no_improve_checks"] == meta_u["early_stopping_state"]["no_improve_checks"] == 2
+    assert meta_r["early_stopping_state"]["reference_score"] == pytest.approx(meta_u["early_stopping_state"]["reference_score"], abs=1e-5)
+    assert [h["lr"] for h in s3["history"]] == pytest.approx([h["lr"] for h in out_u["history"]], abs=1e-12)
+    assert [h["train_loss"] for h in s3["history"]] == pytest.approx([h["train_loss"] for h in out_u["history"]], abs=1e-5)
+
+    ck_u = torch.load(unint_dir / "checkpoints" / "last.pt", map_location="cpu", weights_only=False)
+    ck_r = torch.load(resum_dir / "checkpoints" / "last.pt", map_location="cpu", weights_only=False)
+    max_w_diff = max(
+        float((ck_u["model_state_dict"][k].float() - ck_r["model_state_dict"][k].float()).abs().max().item())
+        for k in ck_u["model_state_dict"]
+    )
+    assert max_w_diff <= 1e-4
+
+    # 3. Re-invoking resume AFTER early stop must run 0 additional epochs and preserve stop_reason
+    s4 = run_fold0_pilot_v2(
+        config=cfg,
+        data_dir=data_dir,
+        run_dir=resum_dir,
+        cache_dir=cache_dir,
+        device=torch.device("cpu"),
+        auto_resume_last=True,
+        verbose_epoch_log=False,
+        train_case_dicts_override=train_cases,
+        val_case_dicts_override=val_cases,
+        allow_synthetic_override=True,
+    )
+    assert s4["run_metadata"]["already_completed"] is True
+    assert s4["run_metadata"]["epochs_completed"] == 3
+    assert s4["run_metadata"]["run_status"] == "completed_early_stopped"
+    assert len(s4["epoch_log_lines"]) == 0
+
+    # 4. Diagnostics & M3D-vs-M3C comparison accurately label last.pt as last_completed_checkpoint
+    diag_es = evaluate_ablation_run_diagnostics_v2(
+        run_dir=resum_dir,
+        data_dir=data_dir,
+        eval_output_dir=resum_dir / "post_eval",
+        device=torch.device("cpu"),
+        cache_dir=cache_dir,
+        save_predictions=True,
+        case_dicts_override=val_cases,
+        allow_synthetic_override=True,
+    )
+    assert diag_es["run_status"] == "completed_early_stopped"
+    assert diag_es["stopped_early"] is True
+    assert diag_es["latest_checkpoint_role"] == "last_completed_checkpoint"
+    comp_es = build_m3d_vs_m3c_comparison_v2(diag_es, diag_es)
+    assert comp_es["m3d_stopped_early"] is True
+    assert comp_es["m3d_epochs_completed"] == 3
+    assert comp_es["m3d_latest_checkpoint_role"] == "last_completed_checkpoint"
+    assert "last_completed_checkpoint" in str(comp_es["partial_run_warning"])
