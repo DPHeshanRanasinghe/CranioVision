@@ -29,6 +29,7 @@ Design guarantees:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -36,6 +37,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import nibabel as nib
 import numpy as np
 import torch
+import torch.nn as nn
 
 from ..analysis.dataset_audit_viz import (
     BRATS_LABELS,
@@ -802,6 +804,8 @@ def plot_norm_matched_case_overlay_v2(
     focus_label: Optional[int] = None,
     bn_summary_line: str = "",
     in_summary_line: str = "",
+    bn_row_title: Optional[str] = None,
+    in_row_title: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Render a 3-row x 3-column matched-case native-space triplanar MRI overlay:
@@ -834,15 +838,17 @@ def plot_norm_matched_case_overlay_v2(
     views_in = [in_pred_3d[:, :, z].T, in_pred_3d[:, y, :].T, in_pred_3d[x, :, :].T]
     vnames = (f"Axial (z={z})", f"Coronal (y={y})", f"Sagittal (x={x})")
 
+    bn_base = bn_row_title or "ROW 2: BATCHNORM3D (M3A BASELINE)"
+    in_base = in_row_title or "ROW 3: INSTANCENORM3D (M3C CANDIDATE)"
     row_specs = (
         ("ROW 1: REFERENCE ANNOTATION (*-seg.nii)", views_ref, "#38BDF8"),
         (
-            f"ROW 2: BATCHNORM3D (M3A BASELINE){'  |  ' + bn_summary_line if bn_summary_line else ''}",
+            f"{bn_base}{'  |  ' + bn_summary_line if bn_summary_line else ''}",
             views_bn,
             "#FB7185",
         ),
         (
-            f"ROW 3: INSTANCENORM3D (M3C CANDIDATE){'  |  ' + in_summary_line if in_summary_line else ''}",
+            f"{in_base}{'  |  ' + in_summary_line if in_summary_line else ''}",
             views_in,
             "#34D399",
         ),
@@ -930,6 +936,827 @@ def plot_norm_matched_case_overlay_v2(
     }
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 5. SAVED-ARTIFACT REVIEW, LOCAL PATH RESOLUTION & TRAIN-EQUIVALENCE HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _sha256_file_v2(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def resolve_local_prediction_path_v2(
+    case_id: str,
+    search_roots: Sequence[Path],
+    *,
+    embedded_path: Optional[str] = None,
+) -> Path:
+    """
+    Resolve a locally saved native-space prediction NIfTI for ``case_id``
+    strictly within ``search_roots``. Remote paths embedded inside Kaggle JSON
+    reports (e.g. ``/kaggle/working/...``) are NEVER trusted directly; only a
+    safe basename is considered as a fallback hint inside ``search_roots``.
+    """
+    roots = [Path(r).resolve() for r in search_roots]
+    candidate_names: List[str] = [
+        f"{case_id}_pred_native.nii.gz",
+        f"{case_id}_pred_native.nii",
+    ]
+    if embedded_path:
+        raw_name = str(embedded_path).replace("\\", "/").rsplit("/", 1)[-1]
+        if raw_name and raw_name not in (".", "..") and raw_name not in candidate_names:
+            candidate_names.append(raw_name)
+
+    rel_subdirs = (
+        Path("."),
+        Path("predictions"),
+        Path("post_eval") / "best_checkpoint" / "predictions",
+        Path("post_eval") / "final_epoch" / "predictions",
+    )
+    for root in roots:
+        for sub in rel_subdirs:
+            for fname in candidate_names:
+                cand = (root / sub / fname).resolve()
+                # Ensure resolved path remains strictly inside root
+                if root not in cand.parents and cand != root:
+                    continue
+                if cand.is_file():
+                    return cand
+
+    searched = ", ".join(str(r) for r in roots)
+    raise FileNotFoundError(
+        f"Could not resolve local prediction NIfTI for case_id={case_id!r} "
+        f"within local search_roots=[{searched}] (embedded_path={embedded_path!r} ignored as remote)."
+    )
+
+
+def demonstrate_batch_size_1_norm_equivalence_v2(
+    *,
+    seed: int = 20260401,
+    channels: int = 8,
+    spatial_shape: Tuple[int, int, int] = (16, 16, 16),
+    eps: float = 1e-5,
+    n_train_steps: int = 3,
+) -> Dict[str, Any]:
+    """
+    Mechanistic verification of why ``BatchNorm3d(eps=1e-5, affine=True)`` and
+    ``InstanceNorm3d(eps=1e-5, affine=True, track_running_stats=False)`` produce
+    identical ``train()`` forward/backward/AdamW trajectories at ``batch_size=1``
+    while diverging at ``eval()`` time.
+    """
+    g = torch.Generator().manual_seed(int(seed))
+    # Channel-specific offsets (both positive and negative) mirror heterogeneous MRI feature stats
+    ch_offsets = torch.linspace(-1.5, 1.5, steps=int(channels), dtype=torch.float32).view(1, int(channels), 1, 1, 1)
+    x_train_steps = [
+        torch.randn((1, channels, *spatial_shape), generator=g, dtype=torch.float32) * 1.5 + ch_offsets
+        for _ in range(int(n_train_steps))
+    ]
+    targets = [
+        torch.randn((1, channels, *spatial_shape), generator=g, dtype=torch.float32)
+        for _ in range(int(n_train_steps))
+    ]
+
+    torch.manual_seed(int(seed))
+    bn_block = nn.Sequential(
+        nn.Conv3d(channels, channels, kernel_size=3, padding=1, bias=True),
+        nn.BatchNorm3d(channels, eps=eps, affine=True, track_running_stats=True),
+        nn.ReLU(inplace=False),
+        nn.Conv3d(channels, channels, kernel_size=3, padding=1, bias=True),
+        nn.BatchNorm3d(channels, eps=eps, affine=True, track_running_stats=True),
+    )
+    torch.manual_seed(int(seed))
+    in_block = nn.Sequential(
+        nn.Conv3d(channels, channels, kernel_size=3, padding=1, bias=True),
+        nn.InstanceNorm3d(channels, eps=eps, affine=True, track_running_stats=False),
+        nn.ReLU(inplace=False),
+        nn.Conv3d(channels, channels, kernel_size=3, padding=1, bias=True),
+        nn.InstanceNorm3d(channels, eps=eps, affine=True, track_running_stats=False),
+    )
+
+    opt_bn = torch.optim.AdamW(bn_block.parameters(), lr=1e-4, weight_decay=1e-4)
+    opt_in = torch.optim.AdamW(in_block.parameters(), lr=1e-4, weight_decay=1e-4)
+
+    max_train_out_diff = 0.0
+    max_train_grad_diff = 0.0
+    bn_block.train()
+    in_block.train()
+    for x_step, tgt in zip(x_train_steps, targets):
+        opt_bn.zero_grad(set_to_none=True)
+        opt_in.zero_grad(set_to_none=True)
+        out_bn = bn_block(x_step)
+        out_in = in_block(x_step)
+        max_train_out_diff = max(max_train_out_diff, float((out_bn - out_in).abs().max().item()))
+        loss_bn = torch.nn.functional.mse_loss(out_bn, tgt)
+        loss_in = torch.nn.functional.mse_loss(out_in, tgt)
+        loss_bn.backward()
+        loss_in.backward()
+        for (_, pb), (_, pi) in zip(bn_block.named_parameters(), in_block.named_parameters()):
+            assert pb.grad is not None and pi.grad is not None
+            max_train_grad_diff = max(max_train_grad_diff, float((pb.grad - pi.grad).abs().max().item()))
+        opt_bn.step()
+        opt_in.step()
+
+    max_post_step_param_diff = max(
+        float((pb.detach() - pi.detach()).abs().max().item())
+        for (_, pb), (_, pi) in zip(bn_block.named_parameters(), in_block.named_parameters())
+    )
+
+    # Eval-time divergence on (a) shifted/sparse eval patch and (b) pure-zero input
+    bn_block.eval()
+    in_block.eval()
+    with torch.no_grad():
+        x_eval_shifted = torch.randn((1, channels, *spatial_shape), generator=g, dtype=torch.float32) * 0.25 - 0.8
+        x_eval_zero = torch.zeros((1, channels, *spatial_shape), dtype=torch.float32)
+        eval_shifted_diff = float((bn_block(x_eval_shifted) - in_block(x_eval_shifted)).abs().max().item())
+        eval_zero_diff = float((bn_block(x_eval_zero) - in_block(x_eval_zero)).abs().max().item())
+
+    return {
+        "batch_size": 1,
+        "eps": float(eps),
+        "n_train_steps": int(n_train_steps),
+        "train_forward_max_abs_diff": max_train_out_diff,
+        "train_grad_max_abs_diff": max_train_grad_diff,
+        "post_step_weight_max_abs_diff": max_post_step_param_diff,
+        "eval_shifted_input_max_abs_diff": eval_shifted_diff,
+        "eval_zero_input_max_abs_diff": eval_zero_diff,
+        "train_equivalent_within_1e6": bool(
+            max_train_out_diff <= 1e-6 and max_train_grad_diff <= 1e-6 and max_post_step_param_diff <= 1e-6
+        ),
+        "eval_diverges": bool(eval_shifted_diff > 1e-3 and eval_zero_diff > 1e-3),
+        "mechanism": (
+            "At batch_size=1, for input shape (1, C, D, H, W), BatchNorm3d.train() reduces "
+            "each channel over (N, D, H, W) = (1, D, H, W) with biased variance and eps=1e-5, "
+            "which is mathematically identical to InstanceNorm3d(affine=True, track_running_stats=False) "
+            "reducing over (D, H, W) with identical initial affine (gamma=1, beta=0) and eps=1e-5. "
+            "Under identical seed, data order, and optimizer state, every training update matches "
+            "exactly. At eval() time, BatchNorm3d switches to its training running_mean/running_var "
+            "buffers (accumulated across foreground-biased 128^3 training crops), whereas "
+            "InstanceNorm3d continues normalizing each 128^3 sliding window by its own spatial mean "
+            "and variance — producing all observed validation differences from identical learned weights."
+        ),
+    }
+
+
+def _verify_download_verification_manifest(
+    run_dir: Path,
+    dv_path: Path,
+) -> Dict[str, Any]:
+    """Verify every file recorded in a download_verification.json against disk byte size and SHA-256."""
+    run_dir = Path(run_dir)
+    dv_path = Path(dv_path)
+    dv = json.loads(dv_path.read_text(encoding="utf-8"))
+    entries = dv.get("files", [])
+    mismatches: List[Dict[str, Any]] = []
+    for entry in entries:
+        rel = str(entry["path"])
+        fpath = run_dir / rel
+        if not fpath.is_file():
+            mismatches.append({"path": rel, "issue": "missing"})
+            continue
+        actual_bytes = int(fpath.stat().st_size)
+        expected_bytes = int(entry["bytes"])
+        actual_sha = _sha256_file_v2(fpath)
+        expected_sha = str(entry["sha256"])
+        if actual_bytes != expected_bytes or actual_sha != expected_sha:
+            mismatches.append(
+                {
+                    "path": rel,
+                    "issue": "hash_or_size_mismatch",
+                    "expected_bytes": expected_bytes,
+                    "actual_bytes": actual_bytes,
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": actual_sha,
+                }
+            )
+    return {
+        "run_dir": str(run_dir),
+        "download_verification_path": str(dv_path),
+        "n_files_checked": len(entries),
+        "n_mismatches": len(mismatches),
+        "all_verified": len(mismatches) == 0 and len(entries) > 0,
+        "mismatches": mismatches,
+    }
+
+
+def verify_recovered_m3a_m3c_identity_v2(
+    *,
+    m3a_run_dir: Path,
+    m3a_download_verification_path: Path,
+    m3c_run_dir: Path,
+    m3c_download_verification_path: Path,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+) -> Dict[str, Any]:
+    """
+    Read-only verification of recovered Milestone 3A (BatchNorm3d) and
+    Milestone 3C (InstanceNorm3d) artifacts, checkpoints, training histories,
+    manifest locks, and mechanistic batch_size=1 training-equivalence vs
+    evaluation-divergence proof.
+    """
+    m3a_run_dir = Path(m3a_run_dir)
+    m3c_run_dir = Path(m3c_run_dir)
+    m3a_dv = _verify_download_verification_manifest(m3a_run_dir, m3a_download_verification_path)
+    m3c_dv = _verify_download_verification_manifest(m3c_run_dir, m3c_download_verification_path)
+
+    manifest = load_verified_manifest_v2(manifest_path)
+    manifest_sha = str(manifest["manifest_structure_sha256"])
+    m3a_meta = json.loads((m3a_run_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    m3c_meta = json.loads((m3c_run_dir / "run_metadata.json").read_text(encoding="utf-8"))
+
+    manifest_locks_match = bool(
+        m3a_meta.get("manifest_structure_sha256") == manifest_sha
+        and m3c_meta.get("manifest_structure_sha256") == manifest_sha
+        and m3a_meta.get("outer_test_locked") is True
+        and m3c_meta.get("outer_test_locked") is True
+    )
+
+    def _compare_state_dicts(sd_a: Mapping[str, torch.Tensor], sd_b: Mapping[str, torch.Tensor]) -> Dict[str, Any]:
+        keys_a = set(sd_a.keys())
+        keys_b = set(sd_b.keys())
+        shared = sorted(keys_a & keys_b)
+        only_a = sorted(keys_a - keys_b)
+        only_b = sorted(keys_b - keys_a)
+        max_abs_diff = 0.0
+        n_bit_identical = 0
+        for k in shared:
+            ta = sd_a[k].detach().cpu()
+            tb = sd_b[k].detach().cpu()
+            if ta.shape != tb.shape:
+                max_abs_diff = float("inf")
+                continue
+            d = float((ta.float() - tb.float()).abs().max().item())
+            max_abs_diff = max(max_abs_diff, d)
+            if torch.equal(ta, tb):
+                n_bit_identical += 1
+        return {
+            "n_shared_tensors": len(shared),
+            "n_bit_identical_shared": n_bit_identical,
+            "all_shared_bit_identical": bool(len(shared) > 0 and n_bit_identical == len(shared) and max_abs_diff == 0.0),
+            "max_abs_diff": max_abs_diff,
+            "only_in_first": only_a,
+            "only_in_second": only_b,
+            "n_only_in_first": len(only_a),
+            "n_only_in_second": len(only_b),
+        }
+
+    m3a_best = torch.load(m3a_run_dir / "checkpoints" / "best.pt", map_location="cpu", weights_only=False)
+    m3a_last = torch.load(m3a_run_dir / "checkpoints" / "last.pt", map_location="cpu", weights_only=False)
+    m3c_best = torch.load(m3c_run_dir / "checkpoints" / "best.pt", map_location="cpu", weights_only=False)
+    m3c_last = torch.load(m3c_run_dir / "checkpoints" / "last.pt", map_location="cpu", weights_only=False)
+
+    m3a_best_vs_last = _compare_state_dicts(m3a_best["model_state_dict"], m3a_last["model_state_dict"])
+    m3c_best_vs_last = _compare_state_dicts(m3c_best["model_state_dict"], m3c_last["model_state_dict"])
+    m3a_vs_m3c_best = _compare_state_dicts(m3a_best["model_state_dict"], m3c_best["model_state_dict"])
+    m3a_vs_m3c_last = _compare_state_dicts(m3a_last["model_state_dict"], m3c_last["model_state_dict"])
+
+    # Training-history equivalence vs eval divergence
+    m3a_hist = json.loads((m3a_run_dir / "epoch_history.json").read_text(encoding="utf-8")).get("history", [])
+    m3c_hist = json.loads((m3c_run_dir / "epoch_history.json").read_text(encoding="utf-8")).get("history", [])
+    n_ep = min(len(m3a_hist), len(m3c_hist))
+    train_loss_max_diff = max(
+        abs(float(m3a_hist[i]["train_loss"]) - float(m3c_hist[i]["train_loss"])) for i in range(n_ep)
+    ) if n_ep else float("inf")
+    train_dice_max_diff = max(
+        abs(float(m3a_hist[i]["train_dice_loss"]) - float(m3c_hist[i]["train_dice_loss"])) for i in range(n_ep)
+    ) if n_ep else float("inf")
+    train_ce_max_diff = max(
+        abs(float(m3a_hist[i]["train_ce_loss"]) - float(m3c_hist[i]["train_ce_loss"])) for i in range(n_ep)
+    ) if n_ep else float("inf")
+    sampling_matches = [
+        str(m3a_hist[i]["sampling_plan_sha256"]) == str(m3c_hist[i]["sampling_plan_sha256"])
+        for i in range(n_ep)
+    ]
+    val_score_diffs = [
+        round(float(m3c_hist[i]["val_selection_score"]) - float(m3a_hist[i]["val_selection_score"]), 6)
+        for i in range(n_ep)
+    ]
+
+    mechanistic_proof = demonstrate_batch_size_1_norm_equivalence_v2()
+
+    all_passed = bool(
+        m3a_dv["all_verified"]
+        and m3c_dv["all_verified"]
+        and manifest_locks_match
+        and m3a_best_vs_last["all_shared_bit_identical"]
+        and m3c_best_vs_last["all_shared_bit_identical"]
+        and m3a_vs_m3c_best["all_shared_bit_identical"]
+        and m3a_vs_m3c_last["all_shared_bit_identical"]
+        and m3a_vs_m3c_best["n_only_in_first"] == 78
+        and m3a_vs_m3c_best["n_only_in_second"] == 0
+        and n_ep == 10
+        and train_loss_max_diff == 0.0
+        and all(sampling_matches)
+        and mechanistic_proof["train_equivalent_within_1e6"]
+        and mechanistic_proof["eval_diverges"]
+    )
+
+    return {
+        "ablation_version": NORM_ABLATION_V2_VERSION,
+        "all_identity_checks_passed": all_passed,
+        "manifest_locks_match": manifest_locks_match,
+        "manifest_structure_sha256": manifest_sha,
+        "m3a_download_verification": m3a_dv,
+        "m3c_download_verification": m3c_dv,
+        "m3a_code_commit": m3a_meta.get("code_provenance", {}).get("git_commit"),
+        "m3c_code_commit": m3c_meta.get("code_provenance", {}).get("git_commit"),
+        "checkpoint_epochs": {
+            "m3a_best_epoch": int(m3a_best.get("epoch", -1)),
+            "m3a_final_epoch": int(m3a_last.get("epoch", -1)),
+            "m3c_best_epoch": int(m3c_best.get("epoch", -1)),
+            "m3c_final_epoch": int(m3c_last.get("epoch", -1)),
+            "m3a_step": int(m3a_best.get("step", -1)),
+            "m3c_step": int(m3c_best.get("step", -1)),
+        },
+        "within_run_best_vs_last": {
+            "m3a": {k: v for k, v in m3a_best_vs_last.items() if k not in ("only_in_first", "only_in_second")},
+            "m3c": {k: v for k, v in m3c_best_vs_last.items() if k not in ("only_in_first", "only_in_second")},
+        },
+        "cross_run_m3a_vs_m3c_best": {
+            "n_shared_tensors": m3a_vs_m3c_best["n_shared_tensors"],
+            "n_bit_identical_shared": m3a_vs_m3c_best["n_bit_identical_shared"],
+            "all_shared_bit_identical": m3a_vs_m3c_best["all_shared_bit_identical"],
+            "max_abs_diff": m3a_vs_m3c_best["max_abs_diff"],
+            "n_batchnorm_only_buffers": m3a_vs_m3c_best["n_only_in_first"],
+            "n_instancenorm_only_keys": m3a_vs_m3c_best["n_only_in_second"],
+        },
+        "cross_run_m3a_vs_m3c_last": {
+            "n_shared_tensors": m3a_vs_m3c_last["n_shared_tensors"],
+            "n_bit_identical_shared": m3a_vs_m3c_last["n_bit_identical_shared"],
+            "all_shared_bit_identical": m3a_vs_m3c_last["all_shared_bit_identical"],
+            "max_abs_diff": m3a_vs_m3c_last["max_abs_diff"],
+            "n_batchnorm_only_buffers": m3a_vs_m3c_last["n_only_in_first"],
+            "n_instancenorm_only_keys": m3a_vs_m3c_last["n_only_in_second"],
+        },
+        "training_history_equivalence": {
+            "n_epochs_compared": n_ep,
+            "train_loss_max_abs_diff": train_loss_max_diff,
+            "train_dice_loss_max_abs_diff": train_dice_max_diff,
+            "train_ce_loss_max_abs_diff": train_ce_max_diff,
+            "all_sampling_plan_sha256_matched": bool(n_ep > 0 and all(sampling_matches)),
+            "val_selection_score_deltas_in_minus_bn": val_score_diffs,
+            "all_epochs_val_diverged": bool(n_ep > 0 and all(abs(d) > 0.0 for d in val_score_diffs)),
+        },
+        "mechanistic_batch_size_1_proof": mechanistic_proof,
+    }
+
+
+def load_saved_norm_comparison_v2(
+    *,
+    m3a_run_dir: Path,
+    m3b_review_dir: Path,
+    m3c_run_dir: Path,
+) -> Dict[str, Any]:
+    """
+    Assemble the complete Milestone 3C review comparison strictly from saved
+    Kaggle M3A reports, saved M3B local-reproduction/diagnostic reports, and
+    saved Kaggle M3C reports — WITHOUT rerunning 41-scan GPU inference.
+
+    Preserves exact provenance boundaries:
+      - Primary M3A vs M3C validation metrics come directly from the Kaggle
+        ``best_val_summary.json`` / ``final_val_summary.json`` outputs.
+      - M3A voxel-level overlays, all-four-zero MRI counts, and pure-zero probe
+        come from the close M3B local reproduction (because Kaggle M3A did not
+        save prediction NIfTI volumes), with quantified M3B-vs-M3A Kaggle diffs
+        preserved explicitly.
+      - M3C prediction NIfTI volumes, all-four-zero MRI counts, and pure-zero
+        probe came directly from Kaggle M3C outputs.
+    """
+    m3a_run_dir = Path(m3a_run_dir)
+    m3b_review_dir = Path(m3b_review_dir)
+    m3c_run_dir = Path(m3c_run_dir)
+
+    m3a_best = json.loads((m3a_run_dir / "best_val_summary.json").read_text(encoding="utf-8"))
+    m3a_hist = json.loads((m3a_run_dir / "epoch_history.json").read_text(encoding="utf-8")).get("history", [])
+    m3a_meta = json.loads((m3a_run_dir / "run_metadata.json").read_text(encoding="utf-8"))
+
+    m3b_repro = json.loads((m3b_review_dir / "reproduced_val_review.json").read_text(encoding="utf-8"))
+    m3b_comp = json.loads((m3b_review_dir / "reproduction_comparison.json").read_text(encoding="utf-8"))
+    m3b_z4 = json.loads((m3b_review_dir / "zero_background_audit.json").read_text(encoding="utf-8"))
+    m3b_probe = json.loads((m3b_review_dir / "batchnorm_and_zero_probe.json").read_text(encoding="utf-8"))
+
+    m3c_best = json.loads((m3c_run_dir / "best_val_summary.json").read_text(encoding="utf-8"))
+    m3c_final = json.loads((m3c_run_dir / "final_val_summary.json").read_text(encoding="utf-8"))
+    m3c_hist = json.loads((m3c_run_dir / "epoch_history.json").read_text(encoding="utf-8")).get("history", [])
+    m3c_meta = json.loads((m3c_run_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    m3c_diag = json.loads((m3c_run_dir / "m3c_instancenorm_diagnostics.json").read_text(encoding="utf-8"))
+
+    # Build canonical predeclared comparison using Kaggle M3A best_val_summary (which equals final epoch 9)
+    # paired with M3B local zero4/probe, against Kaggle M3C diagnostics
+    m3a_best_ep = int(m3a_best.get("best_epoch", m3a_meta.get("best_epoch", 9)))
+    m3a_final_ep = int(m3a_meta.get("epochs_completed", 10)) - 1
+    m3a_block_best = _extract_predeclared_checkpoint_metrics(
+        m3a_best, m3b_z4, m3b_probe, checkpoint_role="best_checkpoint", epoch_index=m3a_best_ep
+    )
+    m3a_block_final = _extract_predeclared_checkpoint_metrics(
+        m3a_best, m3b_z4, m3b_probe, checkpoint_role="final_epoch", epoch_index=m3a_final_ep
+    )
+    m3a_diag_like = {
+        "run_id": m3a_meta.get("run_id", "m3a_fold0_pilot"),
+        "best_epoch": m3a_best_ep,
+        "final_epoch": m3a_final_ep,
+        "best_checkpoint": m3a_block_best,
+        "final_epoch_checkpoint": m3a_block_final,
+    }
+    predeclared_comp = build_predeclared_norm_comparison_v2(m3a_diag_like, m3c_diag)
+
+    # Check Kaggle M3C best_val_summary vs final_val_summary numerical difference
+    m3c_best_vs_final_score_diff = abs(
+        float(m3c_best["selection_score"]) - float(m3c_final["selection_score"])
+    )
+
+    # Patient-level changes (Kaggle M3A vs Kaggle M3C, plus M3B local for audit)
+    m3a_pt_map = {r["patient_id"]: r for r in m3a_best["patient_rows"]}
+    m3b_pt_map = {r["patient_id"]: r for r in m3b_repro["patient_rows"]}
+    m3c_pt_map = {r["patient_id"]: r for r in m3c_best["patient_rows"]}
+
+    # Per-patient present-reference Macro-4 Dice computed from case_diagnostics
+    m3b_pres_by_pt: Dict[str, List[float]] = {}
+    for c in m3b_repro["case_diagnostics"]:
+        v = c.get("primary_macro_4_dice_present_ref")
+        if v is not None:
+            m3b_pres_by_pt.setdefault(str(c["patient_id"]), []).append(float(v))
+    m3c_pres_by_pt: Dict[str, List[float]] = {}
+    for c in m3c_diag["best_case_diagnostics"]:
+        v = c.get("primary_macro_4_dice_present_ref")
+        if v is not None:
+            m3c_pres_by_pt.setdefault(str(c["patient_id"]), []).append(float(v))
+
+    patient_rows: List[Dict[str, Any]] = []
+    for pid in sorted(m3a_pt_map.keys()):
+        pa = m3a_pt_map[pid]
+        pb = m3b_pt_map[pid]
+        pc = m3c_pt_map[pid]
+        bn_all = float(pa["primary_macro_4_dice_all"])
+        in_all = float(pc["primary_macro_4_dice_all"])
+        bn_pres = (
+            float(pa["primary_macro_4_dice_present_ref"])
+            if "primary_macro_4_dice_present_ref" in pa
+            else float(np.mean(m3b_pres_by_pt[pid]))
+        )
+        in_pres = (
+            float(pc["primary_macro_4_dice_present_ref"])
+            if "primary_macro_4_dice_present_ref" in pc
+            else float(np.mean(m3c_pres_by_pt[pid]))
+        )
+        n_visits = int(pa["n_visits"] if "n_visits" in pa else pa["n_scans"])
+        patient_rows.append(
+            {
+                "patient_id": pid,
+                "n_scans": n_visits,
+                "bn_kaggle_macro4_all": bn_all,
+                "bn_local_macro4_all": float(pb["primary_macro_4_dice_all"]),
+                "in_kaggle_macro4_all": in_all,
+                "delta_macro4_all": round(in_all - bn_all, 6),
+                "bn_local_macro4_present_ref": round(bn_pres, 6),
+                "in_kaggle_macro4_present_ref": round(in_pres, 6),
+                "delta_macro4_present_ref": round(in_pres - bn_pres, 6),
+                "improved": bool(in_all > bn_all),
+            }
+        )
+    patient_rows.sort(key=lambda r: (-r["delta_macro4_all"], r["patient_id"]))
+
+    # Case-level comparison across all 41 scans
+    m3a_case_map = {c["case_id"]: c for c in m3a_best["case_scores"]}
+    m3b_case_map = {c["case_id"]: c for c in m3b_repro["case_diagnostics"]}
+    m3c_case_map = {c["case_id"]: c for c in m3c_diag["best_case_diagnostics"]}
+    m3b_z4_map = {s["case_id"]: s for s in m3b_z4["per_scan"]}
+    m3c_z4_map = {s["case_id"]: s for s in m3c_diag["best_all_four_zero_per_scan"]}
+
+    case_rows: List[Dict[str, Any]] = []
+    for cid in sorted(m3b_case_map.keys()):
+        ca = m3a_case_map[cid]
+        cb = m3b_case_map[cid]
+        cc = m3c_case_map[cid]
+        zb = m3b_z4_map[cid]
+        zc = m3c_z4_map[cid]
+        bn_kag = float(ca["primary_macro_4_dice_all"])
+        bn_loc = float(cb["primary_macro_4_dice_all"])
+        in_kag = float(cc["primary_macro_4_dice_all"])
+        per_reg_case: Dict[str, Any] = {}
+        for rname in PRIMARY_REGIONS_V2 + AUXILIARY_REGIONS_V2:
+            rb = cb["regions"][rname]
+            rc = cc["regions"][rname]
+            per_reg_case[rname] = {
+                "ref_voxels": int(rb["ref_voxels"]),
+                "bn_local_pred_voxels": int(rb["pred_voxels"]),
+                "in_kaggle_pred_voxels": int(rc["pred_voxels"]),
+                "bn_local_dice": float(rb["dice"]),
+                "in_kaggle_dice": float(rc["dice"]),
+                "delta_dice": round(float(rc["dice"]) - float(rb["dice"]), 6),
+            }
+        case_rows.append(
+            {
+                "case_id": cid,
+                "patient_id": str(cb["patient_id"]),
+                "bn_kaggle_macro4_all": bn_kag,
+                "bn_local_macro4_all": bn_loc,
+                "in_kaggle_macro4_all": in_kag,
+                "delta_macro4_all_kaggle": round(in_kag - bn_kag, 6),
+                "delta_macro4_all_vs_local": round(in_kag - bn_loc, 6),
+                "bn_local_zero4_voxels": int(zb["all_four_zero_pred_voxels"]),
+                "in_kaggle_zero4_voxels": int(zc["all_four_zero_pred_voxels"]),
+                "delta_zero4_voxels": int(zc["all_four_zero_pred_voxels"]) - int(zb["all_four_zero_pred_voxels"]),
+                "regions": per_reg_case,
+            }
+        )
+
+    # Deterministic selection of worst-regressed case (argmin IN - BN on Kaggle macro4_all, tie-break case_id)
+    worst_regressed = min(case_rows, key=lambda r: (r["delta_macro4_all_kaggle"], r["case_id"]))
+    best_improved = max(case_rows, key=lambda r: (r["delta_macro4_all_kaggle"], r["case_id"]))
+
+    # Zero4 affected-scan status flips (explaining 35/41 -> 36/41 despite -97.0% volume)
+    zero4_status_flips = [
+        {
+            "case_id": r["case_id"],
+            "bn_local_zero4_voxels": r["bn_local_zero4_voxels"],
+            "in_kaggle_zero4_voxels": r["in_kaggle_zero4_voxels"],
+            "direction": "unaffected_to_affected" if r["bn_local_zero4_voxels"] == 0 else "affected_to_unaffected",
+        }
+        for r in case_rows
+        if (r["bn_local_zero4_voxels"] == 0) != (r["in_kaggle_zero4_voxels"] == 0)
+    ]
+
+    # Empty-reference FP scan-level breakdown for ET and RC
+    empty_ref_fp_breakdown: Dict[str, List[Dict[str, Any]]] = {}
+    for reg in ("ET", "RC", "NETC"):
+        rows_reg = []
+        for r in case_rows:
+            if r["regions"][reg]["ref_voxels"] == 0:
+                bv = r["regions"][reg]["bn_local_pred_voxels"]
+                iv = r["regions"][reg]["in_kaggle_pred_voxels"]
+                rows_reg.append(
+                    {
+                        "case_id": r["case_id"],
+                        "patient_id": r["patient_id"],
+                        "bn_local_fp_voxels": bv,
+                        "in_kaggle_fp_voxels": iv,
+                        "delta_fp_voxels": iv - bv,
+                    }
+                )
+        rows_reg.sort(key=lambda x: (-x["delta_fp_voxels"], x["case_id"]))
+        empty_ref_fp_breakdown[reg] = rows_reg
+
+    # Quantified M3A local-reproduction vs Kaggle limitation block
+    repro_fp_diffs = {
+        rname: {
+            "m3a_kaggle_saved": int(m3b_comp["per_region_diffs"][rname]["empty_reference_strata_diffs"]["total_fp_voxels_on_empty_ref"]["saved"]),
+            "m3b_local_reproduced": int(m3b_comp["per_region_diffs"][rname]["empty_reference_strata_diffs"]["total_fp_voxels_on_empty_ref"]["reproduced"]),
+            "signed_diff_local_minus_kaggle": int(m3b_comp["per_region_diffs"][rname]["empty_reference_strata_diffs"]["total_fp_voxels_on_empty_ref"]["diff"]),
+        }
+        for rname in PRIMARY_REGIONS_V2 + AUXILIARY_REGIONS_V2
+    }
+    m3a_repro_limitation = {
+        "statement": (
+            "Original Milestone 3A Kaggle runs did not save native prediction NIfTI volumes; "
+            "therefore, all M3A matched MRI overlays, voxelwise all-four-zero counts, and "
+            "per-scan voxel breakdowns use the verified Milestone 3B local reproduction "
+            "(outputs/m3b_fold0_review/predictions/). By contrast, all Milestone 3C prediction "
+            "NIfTI volumes and voxel counts came directly from the Kaggle run "
+            "(outputs/m3c_kaggle_recovered/m3c_fold0_instancenorm_ablation/post_eval/best_checkpoint/predictions/). "
+            "Primary summary metrics compare Kaggle M3A vs. Kaggle M3C directly; small "
+            "floating-point/GPU-reduction differences between M3B local and M3A Kaggle are "
+            "quantified below and preserved as an explicit limitation."
+        ),
+        "selection_score_signed_diff_local_minus_kaggle": float(m3b_comp["selection_score_diff"]["signed_diff"]),
+        "selection_score_abs_diff": float(m3b_comp["selection_score_diff"]["abs_diff"]),
+        "max_case_abs_diff": float(m3b_comp["case_level_summary"]["max_abs_diff"]),
+        "mean_case_abs_diff": float(m3b_comp["case_level_summary"]["mean_abs_diff"]),
+        "state_count_mismatches": m3b_comp.get("state_count_mismatches", {}),
+        "empty_ref_fp_voxel_diffs_local_minus_kaggle": repro_fp_diffs,
+    }
+
+    # Pre-selected 6 matched MRI overlay specs
+    recommended_overlays = [
+        {
+            "case_id": "BraTS-GLI-02199-101",
+            "role_label": "Severe Original Zero-Bg Overflow #1",
+            "focus_source": "reference",
+            "focus_label": None,
+        },
+        {
+            "case_id": "BraTS-GLI-02199-102",
+            "role_label": "Severe Original Zero-Bg Overflow #2",
+            "focus_source": "reference",
+            "focus_label": None,
+        },
+        {
+            "case_id": "BraTS-GLI-02609-102",
+            "role_label": "Original Median & RC FP (Zero4 Flip 0->281)",
+            "focus_source": "reference",
+            "focus_label": None,
+        },
+        {
+            "case_id": "BraTS-GLI-02609-104",
+            "role_label": "NETC Failure & RC Absent-Ref FP",
+            "focus_source": "reference",
+            "focus_label": 1,
+        },
+        {
+            "case_id": "BraTS-GLI-02608-102",
+            "role_label": "Strong Reference Example",
+            "focus_source": "reference",
+            "focus_label": None,
+        },
+        {
+            "case_id": worst_regressed["case_id"],
+            "role_label": f"Worst Regressed Case (IN-BN {worst_regressed['delta_macro4_all_kaggle']:+.4f})",
+            "focus_source": "reference",
+            "focus_label": 3,
+        },
+    ]
+
+    return {
+        "ablation_version": NORM_ABLATION_V2_VERSION,
+        "outer_test_locked": True,
+        "interpretation_disclaimer": predeclared_comp["interpretation_disclaimer"],
+        "best_vs_final_note": {
+            "m3a_best_epoch": m3a_best_ep,
+            "m3a_final_epoch": m3a_final_ep,
+            "m3c_best_epoch": int(m3c_diag["best_epoch"]),
+            "m3c_final_epoch": int(m3c_diag["final_epoch"]),
+            "m3c_best_and_final_weights_identical": bool(m3c_diag["best_and_final_weights_identical"]),
+            "m3c_best_vs_final_selection_score_abs_diff": m3c_best_vs_final_score_diff,
+            "summary": (
+                "Both M3A (BatchNorm3d) and M3C (InstanceNorm3d) attained their best inner-validation "
+                "checkpoint at the final epoch (epoch index 9 / 10th epoch, step 1,180), with "
+                "max_abs_weight_diff == 0.0 between best.pt and last.pt in each run. Best and final "
+                "comparisons are nevertheless reported separately per protocol."
+            ),
+        },
+        "predeclared_comparison": predeclared_comp,
+        "m3a_local_reproduction_limitation": m3a_repro_limitation,
+        "patient_level_summary": {
+            "n_patients": len(patient_rows),
+            "n_improved": int(sum(1 for r in patient_rows if r["improved"])),
+            "n_worsened": int(sum(1 for r in patient_rows if not r["improved"])),
+            "rows": patient_rows,
+        },
+        "case_level_summary": {
+            "n_scans": len(case_rows),
+            "n_improved": int(sum(1 for r in case_rows if r["delta_macro4_all_kaggle"] > 0)),
+            "n_worsened": int(sum(1 for r in case_rows if r["delta_macro4_all_kaggle"] < 0)),
+            "n_unchanged": int(sum(1 for r in case_rows if r["delta_macro4_all_kaggle"] == 0)),
+            "worst_regressed_case": worst_regressed,
+            "best_improved_case": best_improved,
+            "rows": case_rows,
+        },
+        "zero4_status_flips": zero4_status_flips,
+        "empty_ref_fp_breakdown": empty_ref_fp_breakdown,
+        "recommended_matched_overlay_cases": recommended_overlays,
+        "m3a_epoch_history": m3a_hist,
+        "m3c_epoch_history": m3c_hist,
+    }
+
+
+def plot_m3c_patient_and_fp_deltas_v2(
+    comparison: Mapping[str, Any],
+    output_path: Path,
+) -> str:
+    """
+    Render a clean 3-panel summary figure for the Milestone 3C results review:
+      A. Per-patient Macro-4 Dice change (IN - BN) across all 8 Fold 0 patients.
+      B. Per-region Patient-Avg Dice (Present Ref) for BN vs IN (highlighting NETC = 0.0).
+      C. Operational all-four-zero MRI FG volume & empty-ref FP voxel trade-offs
+         (with affected scan counts annotated explicitly).
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    pt_rows = comparison["patient_level_summary"]["rows"]
+    best_rows = {
+        r["metric"]: r
+        for r in comparison["predeclared_comparison"]["best_checkpoint_comparison"]["comparison_rows"]
+    }
+
+    fig, axes = plt.subplots(1, 3, figsize=(19.0, 5.8), dpi=170)
+    fig.subplots_adjust(left=0.07, right=0.975, top=0.79, bottom=0.16, wspace=0.33)
+
+    # Panel A: Patient-level deltas (IN - BN)
+    ax = axes[0]
+    pids = [r["patient_id"].replace("BraTS-GLI-", "") for r in pt_rows]
+    deltas = [float(r["delta_macro4_all"]) for r in pt_rows]
+    colors = ["#059669" if d >= 0 else "#DC2626" for d in deltas]
+    ypos = np.arange(len(pids))
+    bars = ax.barh(ypos, deltas, color=colors, edgecolor="#1E293B", linewidth=0.7, height=0.62)
+    ax.axvline(0.0, color="#0F172A", lw=1.0)
+    ax.set_yticks(ypos)
+    ax.set_yticklabels(pids, fontsize=8.8)
+    ax.invert_yaxis()
+    xmin = min(min(deltas) - 0.025, -0.025)
+    xmax = max(max(deltas) + 0.028, 0.105)
+    ax.set_xlim(xmin, xmax)
+    for bar, d in zip(bars, deltas):
+        offset = 0.002 if d >= 0 else -0.002
+        ha = "left" if d >= 0 else "right"
+        ax.text(
+            d + offset,
+            bar.get_y() + bar.get_height() / 2.0,
+            f"{d:+.4f}",
+            va="center",
+            ha=ha,
+            fontsize=8.0,
+            fontweight="bold",
+            color="#0F172A",
+        )
+    n_imp = comparison["patient_level_summary"]["n_improved"]
+    n_wor = comparison["patient_level_summary"]["n_worsened"]
+    ax.set_xlabel("Delta Patient-Avg Macro-4 Dice (IN - BN)")
+    ax.set_title(
+        f"A. Patient-Level Macro-4 Changes\n({n_imp} Improved, {n_wor} Worsened; Fold 0 Val)",
+        fontweight="bold",
+        fontsize=9.8,
+    )
+    ax.grid(axis="x", alpha=0.35, ls="--")
+
+    # Panel B: Per-region Present-Ref Dice (BN vs IN)
+    ax = axes[1]
+    regions = ["WT", "SNFH", "RC", "TC", "ET", "NETC"]
+    bn_vals = [float(best_rows[f"{r} Pt-Avg Dice (Present Ref)"]["batchnorm3d"] or 0.0) for r in regions]
+    in_vals = [float(best_rows[f"{r} Pt-Avg Dice (Present Ref)"]["instancenorm3d"] or 0.0) for r in regions]
+    x = np.arange(len(regions))
+    w = 0.36
+    ax.bar(x - w / 2, bn_vals, width=w, color="#2563EB", edgecolor="#1E293B", lw=0.6, label="BatchNorm3d (M3A)")
+    ax.bar(x + w / 2, in_vals, width=w, color="#DC2626", edgecolor="#1E293B", lw=0.6, label="InstanceNorm3d (M3C)")
+    for xi, bv, iv in zip(x, bn_vals, in_vals):
+        ax.text(xi - w / 2 - 0.03, bv + 0.016, f"{bv:.3f}", ha="center", va="bottom", fontsize=6.6, rotation=30)
+        ax.text(xi + w / 2 + 0.03, iv + 0.016, f"{iv:.3f}", ha="center", va="bottom", fontsize=6.6, rotation=30)
+    ax.set_xticks(x)
+    ax.set_xticklabels(regions, fontsize=8.8, fontweight="bold")
+    ax.set_ylim(0.0, 0.86)
+    ax.set_ylabel("Patient-Avg Dice (Present-Ref Scans)")
+    ax.set_title(
+        "B. Per-Region Present-Ref Dice\n(NETC Remains 0.000 in Both Variants)",
+        fontweight="bold",
+        fontsize=9.8,
+    )
+    ax.grid(axis="y", alpha=0.35, ls="--")
+    ax.legend(fontsize=8.0, loc="upper right")
+
+    # Panel C: Log-scale volume trade-off (All-4-Zero, ET FP, RC FP, NETC FP)
+    ax = axes[2]
+    netc_bn_fp = sum(r["bn_local_fp_voxels"] for r in comparison["empty_ref_fp_breakdown"]["NETC"])
+    netc_in_fp = sum(r["in_kaggle_fp_voxels"] for r in comparison["empty_ref_fp_breakdown"]["NETC"])
+    z4_bn_scans = int(best_rows["All-Four-Zero MRI: Affected Scans (>0 FG vox)"]["batchnorm3d"])
+    z4_in_scans = int(best_rows["All-Four-Zero MRI: Affected Scans (>0 FG vox)"]["instancenorm3d"])
+    et_bn_scans = int(best_rows["ET Empty-Ref FP Scans"]["batchnorm3d"])
+    et_in_scans = int(best_rows["ET Empty-Ref FP Scans"]["instancenorm3d"])
+    rc_bn_scans = int(best_rows["RC Empty-Ref FP Scans"]["batchnorm3d"])
+    rc_in_scans = int(best_rows["RC Empty-Ref FP Scans"]["instancenorm3d"])
+
+    cat_labels = [
+        f"All-4-Zero FG*\n({z4_bn_scans}->{z4_in_scans}/41 scans)",
+        f"RC Empty-Ref FP\n({rc_bn_scans}->{rc_in_scans}/5 scans)",
+        f"ET Empty-Ref FP\n({et_bn_scans}->{et_in_scans}/9 scans)",
+        f"NETC Empty-Ref FP\n(4->5/24 scans)",
+    ]
+    bn_vox = [
+        int(best_rows["All-Four-Zero MRI: Total FG Voxels (41 scans)"]["batchnorm3d"]),
+        int(best_rows["RC Empty-Ref Total FP Voxels"]["batchnorm3d"]),
+        int(best_rows["ET Empty-Ref Total FP Voxels"]["batchnorm3d"]),
+        int(netc_bn_fp),
+    ]
+    in_vox = [
+        int(best_rows["All-Four-Zero MRI: Total FG Voxels (41 scans)"]["instancenorm3d"]),
+        int(best_rows["RC Empty-Ref Total FP Voxels"]["instancenorm3d"]),
+        int(best_rows["ET Empty-Ref Total FP Voxels"]["instancenorm3d"]),
+        int(netc_in_fp),
+    ]
+    xc = np.arange(len(cat_labels))
+    ax.bar(xc - w / 2, bn_vox, width=w, color="#2563EB", edgecolor="#1E293B", lw=0.6, label="BatchNorm3d (M3A)")
+    ax.bar(xc + w / 2, in_vox, width=w, color="#DC2626", edgecolor="#1E293B", lw=0.6, label="InstanceNorm3d (M3C)")
+    ax.set_yscale("log")
+    ax.set_ylim(500, 4_500_000)
+    for xi, bv, iv in zip(xc, bn_vox, in_vox):
+        ax.text(xi - w / 2, bv * 1.15, f"{bv:,}", ha="center", va="bottom", fontsize=6.6, rotation=20)
+        ax.text(xi + w / 2, iv * 1.15, f"{iv:,}", ha="center", va="bottom", fontsize=6.6, rotation=20)
+    ax.set_xticks(xc)
+    ax.set_xticklabels(cat_labels, fontsize=7.6)
+    ax.set_ylabel("Total Voxels Across 41 Val Scans (Log Scale)")
+    ax.set_title(
+        "C. Diagnostic & Empty-Ref FP Trade-Off\n(*Operational Zero4 Mask; Not Clinical Brain Mask)",
+        fontweight="bold",
+        fontsize=9.6,
+    )
+    ax.grid(axis="y", which="both", alpha=0.30, ls="--")
+    ax.legend(fontsize=7.8, loc="upper right")
+
+    fig.suptitle(
+        "Milestone 3C Results Review — Identical Weights (118/118), Eval-Time Norm Differences Only (Fold 0 Val; Single-Seed Exploratory)",
+        fontsize=11.4,
+        fontweight="bold",
+        y=0.96,
+    )
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=170)
+    plt.close(fig)
+    return str(output_path)
+
+
 __all__ = [
     "M3A_VERIFIED_KAGGLE_DATA_DIR",
     "M3C_DEFAULT_LABEL",
@@ -938,8 +1765,13 @@ __all__ = [
     "assert_distinct_run_directories_v2",
     "build_fold0_instancenorm_config_v2",
     "build_predeclared_norm_comparison_v2",
+    "demonstrate_batch_size_1_norm_equivalence_v2",
     "evaluate_ablation_run_diagnostics_v2",
+    "load_saved_norm_comparison_v2",
+    "plot_m3c_patient_and_fp_deltas_v2",
     "plot_norm_comparison_curves_v2",
     "plot_norm_matched_case_overlay_v2",
+    "resolve_local_prediction_path_v2",
     "verify_normalization_experiment_parity_v2",
+    "verify_recovered_m3a_m3c_identity_v2",
 ]

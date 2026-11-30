@@ -40,6 +40,10 @@ from src.cranovision.training.checkpoints_v2 import load_checkpoint_v2, save_che
 from src.cranovision.training.norm_ablation_v2 import (
     assert_distinct_run_directories_v2,
     build_fold0_instancenorm_config_v2,
+    demonstrate_batch_size_1_norm_equivalence_v2,
+    load_saved_norm_comparison_v2,
+    plot_m3c_patient_and_fp_deltas_v2,
+    resolve_local_prediction_path_v2,
     verify_normalization_experiment_parity_v2,
 )
 from src.cranovision.training.pilot_train_v2 import (
@@ -367,3 +371,211 @@ def test_instancenorm_inference_dual_summaries_and_m3c_visualization_cell(tmp_pa
     assert len(overlays) >= 1
     for ov in overlays:
         assert ov.stat().st_size > 10_000
+
+
+def test_local_prediction_path_resolution_and_batch_size_1_equivalence(tmp_path: Path) -> None:
+    # 1. Local path resolver must ignore remote /kaggle/working/... paths and prevent traversal
+    m3c_root = tmp_path / "m3c_recovered"
+    pred_dir = m3c_root / "post_eval" / "best_checkpoint" / "predictions"
+    pred_dir.mkdir(parents=True)
+    expected = pred_dir / "BraTS-GLI-02199-101_pred_native.nii.gz"
+    expected.write_bytes(b"stub-nifti")
+
+    # Even if an unrelated file exists outside root, traversal hint must be ignored
+    outside = tmp_path / "secret_outside.nii.gz"
+    outside.write_bytes(b"outside")
+
+    resolved = resolve_local_prediction_path_v2(
+        "BraTS-GLI-02199-101",
+        [m3c_root],
+        embedded_path="/kaggle/working/m3c_fold0_instancenorm_ablation/post_eval/best_checkpoint/predictions/BraTS-GLI-02199-101_pred_native.nii.gz",
+    )
+    assert resolved == expected.resolve()
+
+    with pytest.raises(FileNotFoundError, match="Could not resolve local prediction NIfTI"):
+        resolve_local_prediction_path_v2(
+            "BraTS-GLI-99999-101",
+            [m3c_root],
+            embedded_path=str(outside),
+        )
+
+    # 2. Mechanistic batch_size=1 BN vs IN train equivalence & eval divergence proof
+    proof = demonstrate_batch_size_1_norm_equivalence_v2(seed=20260401, channels=4, spatial_shape=(8, 8, 8))
+    assert proof["train_equivalent_within_1e6"] is True
+    assert proof["train_forward_max_abs_diff"] <= 1e-6
+    assert proof["train_grad_max_abs_diff"] <= 1e-6
+    assert proof["post_step_weight_max_abs_diff"] <= 1e-6
+    assert proof["eval_diverges"] is True
+    assert proof["eval_shifted_input_max_abs_diff"] > 1e-3
+    assert proof["eval_zero_input_max_abs_diff"] > 1e-3
+
+
+def test_saved_norm_comparison_deterministic_worsened_selection_and_plot(tmp_path: Path) -> None:
+    def _region_block(d_all: float, d_pres: float, fp_scans: int, fp_vox: int, absent_total: int) -> Dict[str, Any]:
+        return {
+            "group": "primary",
+            "patient_avg_dice_all": d_all,
+            "scan_level_dice_all": d_all,
+            "patient_avg_dice_present_ref": d_pres,
+            "patient_avg_hd95_defined_mm": 12.0,
+            "empty_reference_strata": {
+                "both_present": 2,
+                "both_empty": max(0, absent_total - fp_scans),
+                "false_positive_empty_ref": fp_scans,
+                "false_negative_empty_pred": 0,
+                "total_fp_voxels_on_empty_ref": fp_vox,
+                "empty_ref_specificity": 0.0 if absent_total else None,
+            },
+        }
+
+    def _summary_doc(score: float, et_fp: int, rc_fp: int, c_scores: list[tuple[str, str, float]]) -> Dict[str, Any]:
+        prs = {
+            "ET": _region_block(0.40, 0.35, 1, et_fp, 1),
+            "TC": _region_block(0.40, 0.35, 1, et_fp, 1),
+            "WT": _region_block(0.70, 0.70, 0, 0, 0),
+            "RC": _region_block(0.55, 0.60, 1, rc_fp, 1),
+            "NETC": {**_region_block(0.50, 0.0, 1, 100, 1), "group": "auxiliary"},
+            "SNFH": {**_region_block(0.68, 0.68, 0, 0, 0), "group": "auxiliary"},
+        }
+        return {
+            "best_epoch": 9,
+            "final_epoch": 9,
+            "selection_score": score,
+            "n_patients": 2,
+            "n_scans": len(c_scores),
+            "primary_macro_4": {
+                "dice_all": {"patient_averaged": {"mean": score}, "scan_level": {"mean": score}},
+                "dice_present_ref": {"patient_averaged": {"mean": score + 0.05}, "scan_level": {"mean": score + 0.05}},
+                "hd95_defined_mm": {"patient_averaged": {"mean": 30.0}},
+                "hd95_penalized_mm": {"patient_averaged": {"mean": 60.0}},
+            },
+            "per_region_summary": prs,
+            "patient_rows": [
+                {"patient_id": "BraTS-SYN-0001", "n_visits": 2, "primary_macro_4_dice_all": score + 0.02},
+                {"patient_id": "BraTS-SYN-0002", "n_visits": 1, "primary_macro_4_dice_all": score - 0.02},
+            ],
+            "case_scores": [
+                {"case_id": cid, "patient_id": pid, "primary_macro_4_dice_all": sc}
+                for cid, pid, sc in c_scores
+            ],
+        }
+
+    def _case_diag(cid: str, pid: str, sc: float, et_ref: int, et_pred: int, rc_ref: int, rc_pred: int) -> Dict[str, Any]:
+        return {
+            "case_id": cid,
+            "patient_id": pid,
+            "primary_macro_4_dice_all": sc,
+            "primary_macro_4_dice_present_ref": sc,
+            "regions": {
+                "ET": {"ref_voxels": et_ref, "pred_voxels": et_pred, "dice": 0.5 if et_ref else 0.0},
+                "TC": {"ref_voxels": et_ref, "pred_voxels": et_pred, "dice": 0.5 if et_ref else 0.0},
+                "WT": {"ref_voxels": 500, "pred_voxels": 500, "dice": 0.8},
+                "RC": {"ref_voxels": rc_ref, "pred_voxels": rc_pred, "dice": 0.5 if rc_ref else 0.0},
+                "NETC": {"ref_voxels": 0, "pred_voxels": 10 if cid.endswith("101") else 0, "dice": 0.0},
+                "SNFH": {"ref_voxels": 500, "pred_voxels": 500, "dice": 0.8},
+            },
+        }
+
+    m3a_dir = tmp_path / "m3a"
+    m3b_dir = tmp_path / "m3b"
+    m3c_dir = tmp_path / "m3c"
+    for d in (m3a_dir, m3b_dir, m3c_dir):
+        d.mkdir()
+
+    # Deliberate tie on worst regression (-0.10) between 0001-102 and 0002-101 -> lexicographical tie-break picks 0001-102
+    bn_cases = [("BraTS-SYN-0001-101", "BraTS-SYN-0001", 0.30), ("BraTS-SYN-0001-102", "BraTS-SYN-0001", 0.50), ("BraTS-SYN-0002-101", "BraTS-SYN-0002", 0.60)]
+    in_cases = [("BraTS-SYN-0001-101", "BraTS-SYN-0001", 0.45), ("BraTS-SYN-0001-102", "BraTS-SYN-0001", 0.40), ("BraTS-SYN-0002-101", "BraTS-SYN-0002", 0.50)]
+
+    m3a_sum = _summary_doc(0.48, 1000, 2000, bn_cases)
+    m3c_sum = _summary_doc(0.51, 1800, 1200, in_cases)
+    (m3a_dir / "best_val_summary.json").write_text(json.dumps(m3a_sum), encoding="utf-8")
+    (m3a_dir / "epoch_history.json").write_text(json.dumps({"history": []}), encoding="utf-8")
+    (m3a_dir / "run_metadata.json").write_text(json.dumps({"run_id": "m3a", "best_epoch": 9, "epochs_completed": 10}), encoding="utf-8")
+
+    m3b_repro = dict(m3a_sum)
+    m3b_repro["case_diagnostics"] = [
+        _case_diag("BraTS-SYN-0001-101", "BraTS-SYN-0001", 0.30, 0, 1000, 100, 100),
+        _case_diag("BraTS-SYN-0001-102", "BraTS-SYN-0001", 0.50, 200, 200, 0, 2000),
+        _case_diag("BraTS-SYN-0002-101", "BraTS-SYN-0002", 0.60, 200, 200, 200, 200),
+    ]
+    (m3b_dir / "reproduced_val_review.json").write_text(json.dumps(m3b_repro), encoding="utf-8")
+    (m3b_dir / "reproduction_comparison.json").write_text(
+        json.dumps(
+            {
+                "selection_score_diff": {"signed_diff": 1e-6, "abs_diff": 1e-6},
+                "case_level_summary": {"max_abs_diff": 2e-5, "mean_abs_diff": 1e-5},
+                "state_count_mismatches": {},
+                "per_region_diffs": {
+                    r: {"empty_reference_strata_diffs": {"total_fp_voxels_on_empty_ref": {"saved": 0, "reproduced": 0, "diff": 0}}}
+                    for r in ("ET", "TC", "WT", "RC", "NETC", "SNFH")
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    z4_bn = {
+        "mask_definition": "Operational all-four-zero mask",
+        "n_scans_with_all_four_zero_pred": 1,
+        "n_scans_unaffected_zero_pred": 2,
+        "n_scans_with_outside_crop_pred": 0,
+        "total_all_four_zero_pred_voxels": 50000,
+        "per_scan": [
+            {"case_id": "BraTS-SYN-0001-101", "all_four_zero_pred_voxels": 50000},
+            {"case_id": "BraTS-SYN-0001-102", "all_four_zero_pred_voxels": 0},
+            {"case_id": "BraTS-SYN-0002-101", "all_four_zero_pred_voxels": 0},
+        ],
+    }
+    (m3b_dir / "zero_background_audit.json").write_text(json.dumps(z4_bn), encoding="utf-8")
+    probe_stub = {
+        "pure_zero_input_probes": {
+            "amp": {"predicted_fg_voxels": 5000, "predicted_fg_fraction": 0.01, "predicted_counts_by_class": {}, "all_logits_finite": True}
+        }
+    }
+    (m3b_dir / "batchnorm_and_zero_probe.json").write_text(json.dumps(probe_stub), encoding="utf-8")
+
+    (m3c_dir / "best_val_summary.json").write_text(json.dumps(m3c_sum), encoding="utf-8")
+    (m3c_dir / "final_val_summary.json").write_text(json.dumps(m3c_sum), encoding="utf-8")
+    (m3c_dir / "epoch_history.json").write_text(json.dumps({"history": []}), encoding="utf-8")
+    (m3c_dir / "run_metadata.json").write_text(json.dumps({"run_id": "m3c", "best_epoch": 9, "epochs_completed": 10}), encoding="utf-8")
+
+    from src.cranovision.training.norm_ablation_v2 import _extract_predeclared_checkpoint_metrics
+
+    z4_in = {
+        "mask_definition": "Operational all-four-zero mask",
+        "n_scans_with_all_four_zero_pred": 2,
+        "n_scans_unaffected_zero_pred": 1,
+        "n_scans_with_outside_crop_pred": 0,
+        "total_all_four_zero_pred_voxels": 1200,
+        "per_scan": [
+            {"case_id": "BraTS-SYN-0001-101", "all_four_zero_pred_voxels": 1000},
+            {"case_id": "BraTS-SYN-0001-102", "all_four_zero_pred_voxels": 200},
+            {"case_id": "BraTS-SYN-0002-101", "all_four_zero_pred_voxels": 0},
+        ],
+    }
+    in_blk = _extract_predeclared_checkpoint_metrics(m3c_sum, z4_in, probe_stub, checkpoint_role="best_checkpoint", epoch_index=9)
+    m3c_diag = {
+        "run_id": "m3c",
+        "best_epoch": 9,
+        "final_epoch": 9,
+        "best_and_final_weights_identical": True,
+        "best_checkpoint": in_blk,
+        "final_epoch_checkpoint": in_blk,
+        "best_case_diagnostics": [
+            _case_diag("BraTS-SYN-0001-101", "BraTS-SYN-0001", 0.45, 0, 1800, 100, 100),
+            _case_diag("BraTS-SYN-0001-102", "BraTS-SYN-0001", 0.40, 200, 200, 0, 1200),
+            _case_diag("BraTS-SYN-0002-101", "BraTS-SYN-0002", 0.50, 200, 200, 200, 200),
+        ],
+        "best_all_four_zero_per_scan": z4_in["per_scan"],
+    }
+    (m3c_dir / "m3c_instancenorm_diagnostics.json").write_text(json.dumps(m3c_diag), encoding="utf-8")
+
+    comp = load_saved_norm_comparison_v2(m3a_run_dir=m3a_dir, m3b_review_dir=m3b_dir, m3c_run_dir=m3c_dir)
+    assert comp["case_level_summary"]["worst_regressed_case"]["case_id"] == "BraTS-SYN-0001-102"
+    assert len(comp["zero4_status_flips"]) == 1
+    assert comp["zero4_status_flips"][0]["case_id"] == "BraTS-SYN-0001-102"
+    assert comp["empty_ref_fp_breakdown"]["ET"][0]["delta_fp_voxels"] == 800
+    assert comp["empty_ref_fp_breakdown"]["RC"][0]["delta_fp_voxels"] == -800
+
+    fig_path = tmp_path / "deltas.png"
+    plot_m3c_patient_and_fp_deltas_v2(comp, fig_path)
+    assert fig_path.is_file() and fig_path.stat().st_size > 10_000
