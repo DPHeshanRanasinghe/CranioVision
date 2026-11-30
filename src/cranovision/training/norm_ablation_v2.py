@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import statistics
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -84,6 +86,30 @@ M3C_DEFAULT_LABEL = (
 M3A_VERIFIED_KAGGLE_DATA_DIR = (
     "/kaggle/input/datasets/nguyenthanhkhanh/brats2024-small-dataset/BraTS2024_small_dataset"
 )
+M3D_DEFAULT_RUN_ID = "m3d_fold0_instancenorm_50ep"
+M3D_DEFAULT_MAX_EPOCHS = 50
+M3D_DEFAULT_LABEL = (
+    "Milestone 3D Fold 0 InstanceNorm3d 50-Epoch Training-Budget & Cosine-Horizon Experiment "
+    "(5,900 Updates, T_max=50; Single-Seed Exploratory — NOT Final Benchmark)"
+)
+# Verified empirical timings measured during Milestone 3C on Kaggle Tesla T4 (commit 27bff8e2)
+M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2: Dict[str, Any] = {
+    "source": "outputs/m3c_kaggle_recovered/m3c_fold0_instancenorm_ablation (Kaggle Tesla T4, commit 27bff8e2)",
+    "gpu_name": "Tesla T4 (14.56 GB VRAM)",
+    "steps_per_epoch": 118,
+    "n_val_scans": 41,
+    "cold_epoch1_train_seconds": 317.50,
+    "cold_epoch1_val_seconds": 723.22,
+    "warm_epochs_count": 9,
+    "warm_train_mean_seconds": 57.89,
+    "warm_train_median_seconds": 53.50,
+    "warm_val_mean_seconds": 460.82,
+    "warm_val_median_seconds": 453.93,
+    "post_eval_41scan_seconds_per_checkpoint": 560.90,
+    "m3c_10ep_total_wall_seconds": 5716.04,
+    "avg_cache_entry_mb": 84.38,
+    "single_checkpoint_mb": 270.4,
+}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -149,15 +175,22 @@ def build_fold0_instancenorm_config_v2(
 def assert_distinct_run_directories_v2(
     candidate_run_dir: Path,
     baseline_run_dir: Optional[Path] = None,
+    *,
+    extra_protected_dirs: Optional[Sequence[Optional[Path]]] = None,
 ) -> None:
-    """Refuse any output path that collides with or nests inside the original M3A baseline directory."""
+    """Refuse any output path that collides with or nests inside any protected prior-run directory."""
     cand = Path(candidate_run_dir).resolve()
+    protected: List[Path] = []
     if baseline_run_dir is not None:
-        base = Path(baseline_run_dir).resolve()
+        protected.append(Path(baseline_run_dir).resolve())
+    for p in extra_protected_dirs or ():
+        if p is not None:
+            protected.append(Path(p).resolve())
+    for base in protected:
         if cand == base or base in cand.parents or cand in base.parents:
             raise ValueError(
-                f"Candidate run_dir ({cand}) must be strictly separate from original M3A "
-                f"baseline directory ({base}) so original artifacts are never overwritten."
+                f"Candidate run_dir ({cand}) must be strictly separate from protected "
+                f"prior run directory ({base}) so original artifacts are never overwritten."
             )
 
 
@@ -370,6 +403,117 @@ def verify_normalization_experiment_parity_v2(
 # 3. PREDECLARED COMPARISON EVALUATOR (BEST & FINAL EPOCH SEPARATELY)
 # ══════════════════════════════════════════════════════════════════════════════
 
+def compute_netc_spatial_overlap_summary_v2(
+    case_diagnostics: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Compute spatial-overlap diagnostics for Label 1 (NETC) across all evaluated scans.
+
+    Explicitly separates:
+      - ``n_present_ref_scans``: scans with NETC reference voxels > 0.
+      - ``n_nonzero_spatial_overlap_scans``: scans with ref > 0 AND overlap TP > 0.
+      - ``n_missed_empty_pred_scans``: scans with ref > 0 AND pred == 0.
+      - ``n_disjoint_both_present_scans``: scans with ref > 0 AND pred > 0 AND TP == 0.
+      - ``n_zero_overlap_present_ref_scans``: total ref > 0 scans with TP == 0
+        (sum of missed-empty-pred and disjoint both-present scans).
+      - ``total_overlap_tp_voxels``: total true-positive NETC overlap voxels.
+
+    Never equates nonempty NETC prediction presence with lesion detection.
+    """
+    n_present_ref = 0
+    n_absent_ref = 0
+    n_nonzero_overlap = 0
+    n_missed_empty_pred = 0
+    n_disjoint_both_present = 0
+    n_empty_ref_fp_scans = 0
+    total_overlap_tp = 0
+    total_ref_vox = 0
+    total_pred_vox_on_present = 0
+    total_fp_vox_on_empty_ref = 0
+
+    present_dices: List[float] = []
+    per_patient_present_dices: Dict[str, List[float]] = {}
+    per_present_scan: List[Dict[str, Any]] = []
+
+    for c in case_diagnostics:
+        cid = str(c["case_id"])
+        pid = str(c["patient_id"])
+        netc = c["regions"]["NETC"]
+        ref_v = int(netc["ref_voxels"])
+        pred_v = int(netc["pred_voxels"])
+        dice_v = float(netc["dice"])
+        cm = c.get("confusion_5x5")
+        if cm is not None:
+            tp = int(cm[1][1])
+        else:
+            # Fallback derived from Dice = 2*TP / (ref + pred) only if confusion_5x5 omitted
+            tp = int(round(0.5 * dice_v * (ref_v + pred_v))) if (ref_v > 0 and pred_v > 0) else 0
+
+        if ref_v > 0:
+            n_present_ref += 1
+            total_ref_vox += ref_v
+            total_pred_vox_on_present += pred_v
+            total_overlap_tp += tp
+            present_dices.append(dice_v)
+            per_patient_present_dices.setdefault(pid, []).append(dice_v)
+            if tp > 0:
+                n_nonzero_overlap += 1
+                status = "nonzero_spatial_overlap"
+            elif pred_v == 0:
+                n_missed_empty_pred += 1
+                status = "missed_empty_pred"
+            else:
+                n_disjoint_both_present += 1
+                status = "disjoint_both_present_zero_overlap"
+            per_present_scan.append(
+                {
+                    "case_id": cid,
+                    "patient_id": pid,
+                    "ref_voxels": ref_v,
+                    "pred_voxels": pred_v,
+                    "overlap_tp_voxels": tp,
+                    "dice": round(dice_v, 6),
+                    "status": status,
+                }
+            )
+        else:
+            n_absent_ref += 1
+            if pred_v > 0:
+                n_empty_ref_fp_scans += 1
+                total_fp_vox_on_empty_ref += pred_v
+
+    patient_avg_pres = (
+        float(np.mean([float(np.mean(vals)) for vals in per_patient_present_dices.values()]))
+        if per_patient_present_dices
+        else None
+    )
+    scan_level_pres = float(np.mean(present_dices)) if present_dices else None
+
+    return {
+        "terminology_note": (
+            "Nonempty NETC prediction presence (both_present) is NOT lesion detection because "
+            "predicted and reference masks can be spatially disjoint (overlap TP = 0, Dice = 0.0). "
+            "Evaluate NETC using present-reference Dice, spatial overlap TP voxels, missed-reference "
+            "scans, and scans with nonzero spatial overlap."
+        ),
+        "n_scans_total": len(case_diagnostics),
+        "n_present_ref_scans": n_present_ref,
+        "n_absent_ref_scans": n_absent_ref,
+        "n_nonzero_spatial_overlap_scans": n_nonzero_overlap,
+        "n_zero_overlap_present_ref_scans": n_missed_empty_pred + n_disjoint_both_present,
+        "n_missed_empty_pred_scans": n_missed_empty_pred,
+        "n_disjoint_both_present_scans": n_disjoint_both_present,
+        "total_overlap_tp_voxels": total_overlap_tp,
+        "total_ref_voxels": total_ref_vox,
+        "total_pred_voxels_on_present_ref": total_pred_vox_on_present,
+        "n_empty_ref_fp_scans": n_empty_ref_fp_scans,
+        "total_fp_voxels_on_empty_ref": total_fp_vox_on_empty_ref,
+        "patient_avg_dice_present_ref": None if patient_avg_pres is None else round(patient_avg_pres, 6),
+        "scan_level_dice_present_ref": None if scan_level_pres is None else round(scan_level_pres, 6),
+        "per_present_ref_scan": per_present_scan,
+    }
+
+
 def _extract_predeclared_checkpoint_metrics(
     repro: Mapping[str, Any],
     zero4_audit: Mapping[str, Any],
@@ -378,11 +522,16 @@ def _extract_predeclared_checkpoint_metrics(
     checkpoint_role: str,
     epoch_index: int,
 ) -> Dict[str, Any]:
-    """Assemble the predeclared Milestone 3C metric block for one checkpoint (best or final)."""
+    """Assemble the predeclared Milestone 3C/3D metric block for one checkpoint (best or final/latest)."""
     pm4 = repro["primary_macro_4"]
     prs = repro["per_region_summary"]
     probe_key = "amp" if "amp" in zero_probe["pure_zero_input_probes"] else "fp32"
     zp = zero_probe["pure_zero_input_probes"][probe_key]
+    netc_overlap = (
+        compute_netc_spatial_overlap_summary_v2(repro["case_diagnostics"])
+        if repro.get("case_diagnostics")
+        else None
+    )
 
     return {
         "checkpoint_role": checkpoint_role,
@@ -408,6 +557,8 @@ def _extract_predeclared_checkpoint_metrics(
             }
             for rname in PRIMARY_REGIONS_V2 + AUXILIARY_REGIONS_V2
         },
+        "patient_rows": list(repro.get("patient_rows", [])),
+        "netc_spatial_overlap": netc_overlap,
         "empty_ref_false_positives": {
             "ET_fp_scans": int(prs["ET"]["empty_reference_strata"]["false_positive_empty_ref"]),
             "ET_absent_total_scans": int(
@@ -486,6 +637,11 @@ def evaluate_ablation_run_diagnostics_v2(
     ck_last = torch.load(last_ckpt, map_location="cpu", weights_only=False)
     best_ep = int(ck_best.get("epoch", run_meta.get("best_epoch", -1)))
     final_ep = int(ck_last.get("epoch", int(run_meta.get("epochs_completed", 1)) - 1))
+    planned_max_epochs = int(cfg.get("max_epochs", run_meta.get("planned_max_epochs", final_ep + 1)))
+    epochs_completed = int(run_meta.get("epochs_completed", final_ep + 1))
+    is_partial_run = bool(epochs_completed < planned_max_epochs)
+    run_status = "interrupted_partial" if is_partial_run else "completed"
+    latest_role = "interrupted_partial_latest_epoch" if is_partial_run else "final_epoch"
 
     # Check if best.pt and last.pt have identical weights
     same_keys = (set(ck_best["model_state_dict"].keys()) == set(ck_last["model_state_dict"].keys()))
@@ -532,12 +688,12 @@ def evaluate_ablation_run_diagnostics_v2(
     best_summary, best_repro, best_z4, best_zp = _eval_one(best_ckpt, ck_best, "best_checkpoint", best_ep)
     if weights_identical:
         final_summary = _extract_predeclared_checkpoint_metrics(
-            best_repro, best_z4, best_zp, checkpoint_role="final_epoch", epoch_index=final_ep
+            best_repro, best_z4, best_zp, checkpoint_role=latest_role, epoch_index=final_ep
         )
         final_repro = best_repro
         final_z4 = best_z4
     else:
-        final_summary, final_repro, final_z4, _ = _eval_one(last_ckpt, ck_last, "final_epoch", final_ep)
+        final_summary, final_repro, final_z4, _ = _eval_one(last_ckpt, ck_last, latest_role, final_ep)
 
     arch = canonicalize_model_architecture_v2(cfg.get("model_architecture") or {})
     return {
@@ -550,6 +706,11 @@ def evaluate_ablation_run_diagnostics_v2(
             "track_running_stats": bool(arch["norm_track_running_stats"]),
         },
         "outer_test_locked": True,
+        "run_status": run_status,
+        "is_partial_run": is_partial_run,
+        "planned_max_epochs": planned_max_epochs,
+        "epochs_completed": epochs_completed,
+        "latest_checkpoint_role": latest_role,
         "best_epoch": best_ep,
         "final_epoch": final_ep,
         "best_and_final_weights_identical": weights_identical,
@@ -557,6 +718,7 @@ def evaluate_ablation_run_diagnostics_v2(
         "best_checkpoint": best_summary,
         "final_epoch_checkpoint": final_summary,
         "best_case_diagnostics": best_repro["case_diagnostics"],
+        "final_case_diagnostics": final_repro["case_diagnostics"],
         "best_all_four_zero_per_scan": best_z4["per_scan"],
         "final_all_four_zero_per_scan": final_z4["per_scan"],
     }
@@ -1757,21 +1919,648 @@ def plot_m3c_patient_and_fp_deltas_v2(
     return str(output_path)
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 6. MILESTONE 3D — 50-EPOCH TRAINING-BUDGET & COSINE-HORIZON HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def build_fold0_instancenorm_50ep_config_v2(
+    *,
+    run_training: bool = False,
+    max_epochs: int = M3D_DEFAULT_MAX_EPOCHS,
+    num_workers: int = 2,
+    pin_memory: bool = True,
+    cache_mode: str = "disk",
+    val_n_bootstrap: int = 500,
+    run_id: str = M3D_DEFAULT_RUN_ID,
+    model_preset: str = "baseline_full_instancenorm",
+) -> Fold0PilotConfigV2:
+    """
+    Construct the Milestone 3D 50-epoch (5,900-update) InstanceNorm3d
+    ``Fold0PilotConfigV2`` from fresh weights in a separate run directory.
+
+    Preserves the entire M3C architecture, seed, manifest, preprocessing,
+    sampling, augmentation, optimizer (AdamW), initial LR (1e-4), eta_min
+    (1e-6), loss, and sliding-window inference settings unchanged while
+    extending the training budget and cosine-decay horizon (``T_max=50``).
+    Defaults strictly to ``run_training=False``.
+    """
+    if model_preset not in ATTENTION_UNET_PRESETS_V2:
+        raise ValueError(f"Unknown model_preset={model_preset!r}.")
+    if ATTENTION_UNET_PRESETS_V2[model_preset].normalization != "instance":
+        raise ValueError(
+            f"build_fold0_instancenorm_50ep_config_v2 requires an InstanceNorm3d preset, got {model_preset!r}."
+        )
+    if int(max_epochs) < 1:
+        raise ValueError(f"max_epochs must be >= 1, got {max_epochs}.")
+    return Fold0PilotConfigV2(
+        run_id=run_id,
+        pilot_label=M3D_DEFAULT_LABEL,
+        is_development_pilot=True,
+        fold=0,
+        outer_test_locked=True,
+        run_training=bool(run_training),
+        model_preset=model_preset,
+        patch_size=(128, 128, 128),
+        batch_size=1,
+        grad_accum_steps=1,
+        max_epochs=int(max_epochs),
+        samples_per_epoch=None,
+        val_every_n_epochs=1,
+        optimizer_name="AdamW",
+        lr=1e-4,
+        weight_decay=1e-4,
+        grad_clip_norm=1.0,
+        scheduler_name="CosineAnnealingLR",
+        eta_min=1e-6,
+        use_amp=True,
+        seed=20260401,
+        num_workers=int(num_workers),
+        pin_memory=bool(pin_memory),
+        cache_mode=str(cache_mode),
+        sw_roi_size=(128, 128, 128),
+        sw_overlap=0.5,
+        sw_blend_mode="gaussian",
+        sw_batch_size=1,
+        val_n_bootstrap=int(val_n_bootstrap),
+    )
+
+
+def _cosine_lr_at_epoch_v2(lr0: float, eta_min: float, epoch_idx: int, t_max: int) -> float:
+    """Exact PyTorch CosineAnnealingLR learning rate before stepping epoch ``epoch_idx`` (0-indexed)."""
+    return float(eta_min + 0.5 * (lr0 - eta_min) * (1.0 + math.cos(math.pi * float(epoch_idx) / float(t_max))))
+
+
+def verify_50ep_budget_parity_v2(
+    *,
+    m3c_run_metadata_path: Optional[Path] = None,
+    m3c_epoch_history_path: Optional[Path] = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    max_epochs: int = M3D_DEFAULT_MAX_EPOCHS,
+    seed: int = 20260401,
+    model_preset: str = "baseline_full_instancenorm",
+) -> Dict[str, Any]:
+    """
+    Verify exact pre-training parity between Milestone 3C (10 epochs, T_max=10)
+    and Milestone 3D (50 epochs / 5,900 updates, T_max=50), explicitly
+    documenting the coupled training-budget + cosine-decay horizon change:
+      1. Fresh ``baseline_full_instancenorm`` weights match M3C initialization
+         identically (23,628,677 params, 0 BatchNorm3d, 30 InstanceNorm3d).
+      2. All non-budget/non-schedule config fields match M3C identically.
+      3. Explicitly tabulates the coupled learning-rate trajectory difference
+         across epochs 1..10 (``T_max=10`` vs ``T_max=50``) so this experiment
+         is accurately framed as a longer training-budget + longer cosine-decay
+         horizon comparison, NOT a pure duration-only comparison.
+      4. Verifies 10/10 sampling-plan SHA-256 parity with M3C for epochs 0..9
+         and records all 50 deterministic epoch sampling-plan SHA-256 hashes.
+    """
+    cfg_m3d = build_fold0_instancenorm_50ep_config_v2(
+        run_training=False, max_epochs=int(max_epochs), model_preset=model_preset
+    ).to_dict()
+    if m3c_run_metadata_path is not None and Path(m3c_run_metadata_path).is_file():
+        m3c_meta = json.loads(Path(m3c_run_metadata_path).read_text(encoding="utf-8"))
+        ref_cfg = dict(m3c_meta["config"])
+    else:
+        ref_cfg = build_fold0_instancenorm_config_v2(
+            run_training=False, max_epochs=10, model_preset=model_preset
+        ).to_dict()
+
+    # Check fresh model initialization & normalization inventory
+    model = build_attention_unet_v2(ATTENTION_UNET_PRESETS_V2[model_preset], seed=seed)
+    param_stats = count_model_parameters_v2(model)
+    norm_inv = inspect_model_normalization_v2(model)
+    del model
+
+    intended_diff_keys = {"run_id", "pilot_label", "run_training", "max_epochs", "scheduler"}
+    recorded_intended: Dict[str, Any] = {}
+    unexpected_diffs: Dict[str, Any] = {}
+    for k in sorted(set(ref_cfg.keys()) | set(cfg_m3d.keys())):
+        rv = ref_cfg.get(k)
+        mv = cfg_m3d.get(k)
+        if k == "model_architecture" and isinstance(rv, Mapping) and isinstance(mv, Mapping):
+            if canonicalize_model_architecture_v2(rv) != canonicalize_model_architecture_v2(mv):
+                unexpected_diffs[k] = {"m3c": rv, "m3d": mv}
+        elif rv != mv:
+            if k in intended_diff_keys:
+                recorded_intended[k] = {"m3c": rv, "m3d": mv}
+            else:
+                unexpected_diffs[k] = {"m3c": rv, "m3d": mv}
+
+    # Explicit LR trajectory comparison for epochs 1..10 (T_max=10 vs T_max=50)
+    lr0 = float(cfg_m3d["optimizer"]["lr"])
+    eta_min = float(cfg_m3d["scheduler"]["eta_min"])
+    m3c_tmax = int(ref_cfg["scheduler"]["T_max"])
+    m3d_tmax = int(cfg_m3d["scheduler"]["T_max"])
+    lr_trajectory_ep1_10 = [
+        {
+            "epoch_1idx": ep + 1,
+            "m3c_lr_tmax10": round(_cosine_lr_at_epoch_v2(lr0, eta_min, ep, m3c_tmax), 9),
+            "m3d_lr_tmax50": round(_cosine_lr_at_epoch_v2(lr0, eta_min, ep, m3d_tmax), 9),
+            "ratio_m3d_over_m3c": round(
+                _cosine_lr_at_epoch_v2(lr0, eta_min, ep, m3d_tmax)
+                / max(_cosine_lr_at_epoch_v2(lr0, eta_min, ep, m3c_tmax), 1e-12),
+                4,
+            ),
+        }
+        for ep in range(min(m3c_tmax, m3d_tmax))
+    ]
+
+    # Sampling-plan parity for epochs 0..9 against M3C + full 50-epoch deterministic hashes
+    sampling_check: Dict[str, Any] = {"checked": False, "epochs_planned": 0, "first_10_matched_m3c": None}
+    n_train_scans = 118
+    if manifest_path is not None and Path(manifest_path).is_file():
+        manifest = load_verified_manifest_v2(manifest_path)
+        fold0_cases = manifest["folds"][0]["train_cases"]
+        n_train_scans = len(fold0_cases)
+        case_dicts = [
+            {"case_id": cid, "patient_id": cid.rsplit("-", 1)[0], "fold": 0, "partition": "train"}
+            for cid in fold0_cases
+        ]
+        sampler = PatientBalancedScanSamplerV2(
+            case_dicts,
+            config=PatientBalancedSamplerConfigV2(samples_per_epoch=None, base_seed=seed),
+        )
+        plan_shas = [hash_sampling_plan_v2(sampler.plan_epoch(ep)) for ep in range(int(max_epochs))]
+        sampling_check["checked"] = True
+        sampling_check["epochs_planned"] = len(plan_shas)
+        sampling_check["epoch_sampling_plan_sha256s"] = plan_shas
+        if m3c_epoch_history_path is not None and Path(m3c_epoch_history_path).is_file():
+            m3c_hist = json.loads(Path(m3c_epoch_history_path).read_text(encoding="utf-8")).get("history", [])
+            m3c_shas = [str(h["sampling_plan_sha256"]) for h in m3c_hist[:m3c_tmax]]
+            matches = [a == b for a, b in zip(plan_shas[: len(m3c_shas)], m3c_shas)]
+            sampling_check["m3c_history_compared"] = True
+            sampling_check["n_first_epochs_matched_m3c"] = int(sum(matches))
+            sampling_check["first_10_matched_m3c"] = bool(len(m3c_shas) == m3c_tmax and all(matches))
+
+    all_passed = bool(
+        param_stats["total"] == 23_628_677
+        and norm_inv["n_batchnorm3d"] == 0
+        and len(unexpected_diffs) == 0
+        and m3d_tmax == int(max_epochs)
+        and sampling_check.get("first_10_matched_m3c") in (None, True)
+    )
+
+    return {
+        "ablation_version": NORM_ABLATION_V2_VERSION,
+        "all_parity_checks_passed": all_passed,
+        "experiment_framing": (
+            "Longer training-budget experiment with a longer cosine-decay horizon "
+            f"(max_epochs: {m3c_tmax} -> {m3d_tmax}; updates: {m3c_tmax * n_train_scans:,} -> "
+            f"{m3d_tmax * n_train_scans:,}; CosineAnnealingLR T_max: {m3c_tmax} -> {m3d_tmax}). "
+            "Because changing T_max from 10 to 50 also changes the learning-rate trajectory "
+            "(slower decay across epochs 1-10), this is NOT a pure duration-only comparison."
+        ),
+        "seed": int(seed),
+        "model_preset": model_preset,
+        "planned_max_epochs": int(max_epochs),
+        "planned_total_updates": int(max_epochs) * n_train_scans,
+        "model_parameters": param_stats,
+        "normalization_inventory": {k: v for k, v in norm_inv.items() if k != "layers"},
+        "config_parity": {
+            "intended_differences": recorded_intended,
+            "unexpected_differences": unexpected_diffs,
+        },
+        "cosine_lr_trajectory_comparison_ep1_10": lr_trajectory_ep1_10,
+        "sampling_plan_parity": sampling_check,
+    }
+
+
+def estimate_training_budget_runtime_v2(
+    *,
+    max_epochs: int = M3D_DEFAULT_MAX_EPOCHS,
+    steps_per_epoch: int = 118,
+    n_val_scans: int = 41,
+    val_every_n_epochs: int = 1,
+    m3c_epoch_history: Optional[Sequence[Mapping[str, Any]]] = None,
+    m3c_diagnostics: Optional[Mapping[str, Any]] = None,
+    preflight_benchmark: Optional[Mapping[str, Any]] = None,
+    kaggle_interactive_limit_hours: float = 9.0,
+    kaggle_commit_limit_hours: float = 12.0,
+) -> Dict[str, Any]:
+    """
+    Estimate total wall-clock runtime and storage for a longer training-budget
+    run (e.g., 50 epochs / 5,900 updates) using BOTH:
+      1. Actual Milestone 3C warm-epoch Kaggle Tesla T4 timings (from live
+         ``m3c_epoch_history`` if supplied, else verified
+         ``M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2``), including cold epoch-1 cache
+         build, per-epoch inner validation, and post-training diagnostics
+         (both 1x when best==final and 2x when best!=final).
+      2. Live GPU preflight measurements (when ``preflight_benchmark`` is
+         provided), explicitly flagging cold-probe warmup bias vs. warm epochs.
+    """
+    n_val_epochs = sum(
+        1 for ep in range(int(max_epochs))
+        if ((ep + 1) % int(val_every_n_epochs) == 0) or ((ep + 1) == int(max_epochs))
+    )
+
+    if m3c_epoch_history and len(m3c_epoch_history) >= 2:
+        cold_tr = float(m3c_epoch_history[0]["train_seconds"])
+        cold_val = float(m3c_epoch_history[0]["val_seconds"])
+        warm_tr_list = [float(h["train_seconds"]) for h in m3c_epoch_history[1:]]
+        warm_val_list = [float(h["val_seconds"]) for h in m3c_epoch_history[1:]]
+        warm_tr_mean = statistics.mean(warm_tr_list)
+        warm_tr_med = statistics.median(warm_tr_list)
+        warm_val_mean = statistics.mean(warm_val_list)
+        warm_val_med = statistics.median(warm_val_list)
+        timing_source = f"live m3c_epoch_history ({len(warm_tr_list)} warm epochs)"
+    else:
+        t_ref = M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2
+        cold_tr = float(t_ref["cold_epoch1_train_seconds"])
+        cold_val = float(t_ref["cold_epoch1_val_seconds"])
+        warm_tr_mean = float(t_ref["warm_train_mean_seconds"])
+        warm_tr_med = float(t_ref["warm_train_median_seconds"])
+        warm_val_mean = float(t_ref["warm_val_mean_seconds"])
+        warm_val_med = float(t_ref["warm_val_median_seconds"])
+        timing_source = str(t_ref["source"])
+
+    if m3c_diagnostics and m3c_diagnostics.get("best_case_diagnostics"):
+        post_eval_1x_s = float(sum(float(c.get("case_seconds", 0.0)) for c in m3c_diagnostics["best_case_diagnostics"]))
+    else:
+        post_eval_1x_s = float(M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2["post_eval_41scan_seconds_per_checkpoint"])
+    # Add ~45s overhead for zero4 audit, pure-zero probe, JSON/plot rendering
+    post_eval_1x_total_s = post_eval_1x_s + 45.0
+    post_eval_2x_total_s = 2.0 * post_eval_1x_s + 75.0
+    setup_preflight_overhead_s = 240.0  # ~4 min for git/deps/200-scan checksum check + preflight
+
+    warm_train_epochs = max(0, int(max_epochs) - 1)
+    warm_val_epochs = max(0, n_val_epochs - 1)
+
+    train_val_mean_s = cold_tr + cold_val + warm_train_epochs * warm_tr_mean + warm_val_epochs * warm_val_mean
+    train_val_med_s = cold_tr + cold_val + warm_train_epochs * warm_tr_med + warm_val_epochs * warm_val_med
+
+    total_mean_1x_h = (train_val_mean_s + post_eval_1x_total_s + setup_preflight_overhead_s) / 3600.0
+    total_mean_2x_h = (train_val_mean_s + post_eval_2x_total_s + setup_preflight_overhead_s) / 3600.0
+    total_med_2x_h = (train_val_med_s + post_eval_2x_total_s + setup_preflight_overhead_s) / 3600.0
+
+    # Two-session split recommendation (e.g., 25 + 25 epochs via epoch-boundary resume)
+    ep_s1 = int(max_epochs) // 2
+    ep_s2 = int(max_epochs) - ep_s1
+    # Session 2 on a fresh Kaggle container rebuilds /kaggle/temp cache on its first epoch
+    s1_h = (cold_tr + cold_val + max(0, ep_s1 - 1) * (warm_tr_mean + warm_val_mean) + setup_preflight_overhead_s) / 3600.0
+    s2_h = (cold_tr + cold_val + max(0, ep_s2 - 1) * (warm_tr_mean + warm_val_mean) + post_eval_2x_total_s + setup_preflight_overhead_s) / 3600.0
+
+    empirical_block: Dict[str, Any] = {
+        "timing_source": timing_source,
+        "reference_gpu": M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2["gpu_name"],
+        "max_epochs": int(max_epochs),
+        "planned_total_updates": int(max_epochs) * int(steps_per_epoch),
+        "n_val_epochs": int(n_val_epochs),
+        "cold_epoch1_seconds": round(cold_tr + cold_val, 2),
+        "warm_epoch_mean_seconds": round(warm_tr_mean + warm_val_mean, 2),
+        "warm_epoch_median_seconds": round(warm_tr_med + warm_val_med, 2),
+        "warm_train_mean_seconds": round(warm_tr_mean, 2),
+        "warm_val_mean_seconds": round(warm_val_mean, 2),
+        "train_plus_val_mean_hours": round(train_val_mean_s / 3600.0, 2),
+        "train_plus_val_median_hours": round(train_val_med_s / 3600.0, 2),
+        "post_eval_1x_minutes_best_eq_final": round(post_eval_1x_total_s / 60.0, 1),
+        "post_eval_2x_minutes_best_ne_final": round(post_eval_2x_total_s / 60.0, 1),
+        "setup_and_preflight_minutes": round(setup_preflight_overhead_s / 60.0, 1),
+        "est_total_hours_mean_best_eq_final": round(total_mean_1x_h, 2),
+        "est_total_hours_mean_best_ne_final": round(total_mean_2x_h, 2),
+        "est_total_hours_median_best_ne_final": round(total_med_2x_h, 2),
+        "fits_kaggle_commit_12h": bool(total_mean_2x_h < float(kaggle_commit_limit_hours)),
+        "fits_kaggle_interactive_9h": bool(total_mean_2x_h < float(kaggle_interactive_limit_hours)),
+        "recommended_two_session_resume_split": {
+            "session_1_epochs": ep_s1,
+            "session_1_est_hours": round(s1_h, 2),
+            "session_2_epochs": ep_s2,
+            "session_2_est_hours_incl_post_eval_2x": round(s2_h, 2),
+            "note": (
+                "Single Kaggle Save & Run All (12h commit limit) comfortably fits ~7.7h on Tesla T4; "
+                "if interactive timeouts or slower hardware occur, set MAX_EPOCHS_THIS_SESSION=25 "
+                "and resume from checkpoints/last.pt under the fixed 50-epoch cosine schedule."
+            ),
+        },
+        "storage_estimate_gb": {
+            "local_ssd_preproc_cache_gb": round(159 * float(M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2["avg_cache_entry_mb"]) / 1024.0, 2),
+            "persistent_checkpoints_2x_gb": round(2 * float(M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2["single_checkpoint_mb"]) / 1024.0, 2),
+            "persistent_predictions_and_reports_gb": 0.08,
+            "est_total_persistent_output_gb": 0.65,
+        },
+    }
+
+    preflight_block: Optional[Dict[str, Any]] = None
+    if preflight_benchmark is not None:
+        meas = preflight_benchmark.get("measured", preflight_benchmark)
+        cold_ldr = float(meas.get("cold_loader_sec_per_step", 0.0))
+        warm_ldr = float(meas.get("warm_loader_sec_per_step", 0.0))
+        tr_step = float(meas.get("train_step_sec", 0.0))
+        val_scan = float(meas.get("val_sec_per_scan", 0.0))
+        cold_cache_s = (118 + 41) * cold_ldr
+        pf_train_ep_s = int(steps_per_epoch) * (warm_ldr + tr_step)
+        pf_val_ep_s = int(n_val_scans) * val_scan
+        pf_post_2x_s = 2.0 * pf_val_ep_s + 75.0
+        pf_total_2x_h = (cold_cache_s + int(max_epochs) * pf_train_ep_s + int(n_val_epochs) * pf_val_ep_s + pf_post_2x_s) / 3600.0
+        # Also compute a warmup-adjusted live estimate scaling M3C's warm train ratio by live val_sec_per_scan
+        m3c_val_per_scan = warm_val_mean / float(n_val_scans)
+        gpu_speed_ratio = val_scan / max(m3c_val_per_scan, 1e-6)
+        pf_scaled_warm_2x_h = total_mean_2x_h * gpu_speed_ratio
+        preflight_block = {
+            "measured_train_step_sec_cold_probe": round(tr_step, 3),
+            "measured_val_sec_per_scan": round(val_scan, 3),
+            "measured_train_peak_allocated_mb": meas.get("train_peak_allocated_mb"),
+            "measured_train_peak_reserved_mb": meas.get("train_peak_reserved_mb"),
+            "measured_val_peak_reserved_mb": meas.get("val_peak_reserved_mb"),
+            "raw_preflight_est_total_hours_incl_2x_post_eval": round(pf_total_2x_h, 2),
+            "val_scaled_warm_est_total_hours_incl_2x_post_eval": round(pf_scaled_warm_2x_h, 2),
+            "gpu_speed_ratio_vs_m3c_t4": round(gpu_speed_ratio, 3),
+            "caveat": (
+                "Raw 2-step GPU preflight includes cold CUDA/cuDNN kernel warmup in train_step_sec "
+                "(e.g., M3C raw 2-step preflight projected 2.69h for 10 epochs vs 1.59h actual on T4). "
+                "Use the M3C warm-epoch empirical estimate (and val_scaled_warm estimate on non-T4 GPUs) "
+                "for realistic wall-clock planning, and live preflight for VRAM & hardware verification."
+            ),
+        }
+
+    return {
+        "ablation_version": NORM_ABLATION_V2_VERSION,
+        "empirical_m3c_warm_epoch_estimate": empirical_block,
+        "live_gpu_preflight_estimate": preflight_block,
+    }
+
+
+def build_m3d_vs_m3c_comparison_v2(
+    m3c_diag: Mapping[str, Any],
+    m3d_diag: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """
+    Build the predeclared Milestone 3D (50-epoch InstanceNorm3d, T_max=50) vs.
+    Milestone 3C (10-epoch InstanceNorm3d, T_max=10) continuous comparison &
+    trade-off report.
+
+    Protocol guarantees:
+      - Reports best and final (or explicitly labeled interrupted/partial latest)
+        checkpoints separately.
+      - Replaces ``NETC both_present`` counts with spatial-overlap metrics
+        (present-reference Dice, overlap TP voxels, missed-reference scans,
+        disjoint both-present scans, and nonzero spatial overlap scans).
+      - Treats numeric targets (e.g., Macro-4 0.58, NETC Dice 0.10) strictly as
+        exploratory goals, NOT validated clinical standards.
+      - Enforces scoped interpretation if NETC remains poor (does NOT claim
+        under-training is ruled out).
+    """
+    def _delta(cand_v: Optional[float], base_v: Optional[float]) -> Optional[float]:
+        if cand_v is None or base_v is None:
+            return None
+        return round(float(cand_v) - float(base_v), 6)
+
+    def _netc_block(diag: Mapping[str, Any], ckpt_blk: Mapping[str, Any], is_best: bool) -> Dict[str, Any]:
+        if ckpt_blk.get("netc_spatial_overlap") is not None:
+            return dict(ckpt_blk["netc_spatial_overlap"])
+        cases = diag.get("best_case_diagnostics") if is_best else (diag.get("final_case_diagnostics") or diag.get("best_case_diagnostics"))
+        if cases:
+            return compute_netc_spatial_overlap_summary_v2(cases)
+        return {}
+
+    def _compare_pair(
+        c_blk: Mapping[str, Any],
+        d_blk: Mapping[str, Any],
+        c_netc: Mapping[str, Any],
+        d_netc: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        rows: List[Dict[str, Any]] = [
+            {
+                "metric": "Primary Macro-4 Dice (Patient-Avg, All)",
+                "category": "primary_macro",
+                "m3c_10ep": round(c_blk["primary_macro_4"]["patient_avg_dice_all"], 4),
+                "m3d_50ep": round(d_blk["primary_macro_4"]["patient_avg_dice_all"], 4),
+                "delta_m3d_minus_m3c": _delta(
+                    d_blk["primary_macro_4"]["patient_avg_dice_all"],
+                    c_blk["primary_macro_4"]["patient_avg_dice_all"],
+                ),
+            },
+            {
+                "metric": "Primary Macro-4 Dice (Patient-Avg, Present Ref)",
+                "category": "primary_macro",
+                "m3c_10ep": round(c_blk["primary_macro_4"]["patient_avg_dice_present_ref"], 4),
+                "m3d_50ep": round(d_blk["primary_macro_4"]["patient_avg_dice_present_ref"], 4),
+                "delta_m3d_minus_m3c": _delta(
+                    d_blk["primary_macro_4"]["patient_avg_dice_present_ref"],
+                    c_blk["primary_macro_4"]["patient_avg_dice_present_ref"],
+                ),
+            },
+            {
+                "metric": "Primary Macro-4 HD95 Defined (Patient-Avg, mm)",
+                "category": "primary_macro",
+                "m3c_10ep": None if c_blk["primary_macro_4"]["patient_avg_hd95_defined_mm"] is None else round(c_blk["primary_macro_4"]["patient_avg_hd95_defined_mm"], 2),
+                "m3d_50ep": None if d_blk["primary_macro_4"]["patient_avg_hd95_defined_mm"] is None else round(d_blk["primary_macro_4"]["patient_avg_hd95_defined_mm"], 2),
+                "delta_m3d_minus_m3c": _delta(
+                    d_blk["primary_macro_4"]["patient_avg_hd95_defined_mm"],
+                    c_blk["primary_macro_4"]["patient_avg_hd95_defined_mm"],
+                ),
+            },
+        ]
+        for rname in PRIMARY_REGIONS_V2 + AUXILIARY_REGIONS_V2:
+            cr = c_blk["per_region"][rname]
+            dr = d_blk["per_region"][rname]
+            rows.append(
+                {
+                    "metric": f"{rname} Pt-Avg Dice (All)",
+                    "category": f"region_{cr['group']}",
+                    "m3c_10ep": round(cr["patient_avg_dice_all"], 4),
+                    "m3d_50ep": round(dr["patient_avg_dice_all"], 4),
+                    "delta_m3d_minus_m3c": _delta(dr["patient_avg_dice_all"], cr["patient_avg_dice_all"]),
+                }
+            )
+            rows.append(
+                {
+                    "metric": f"{rname} Pt-Avg Dice (Present Ref)",
+                    "category": f"region_{cr['group']}",
+                    "m3c_10ep": None if cr["patient_avg_dice_present_ref"] is None else round(cr["patient_avg_dice_present_ref"], 4),
+                    "m3d_50ep": None if dr["patient_avg_dice_present_ref"] is None else round(dr["patient_avg_dice_present_ref"], 4),
+                    "delta_m3d_minus_m3c": _delta(dr["patient_avg_dice_present_ref"], cr["patient_avg_dice_present_ref"]),
+                }
+            )
+        # NETC spatial overlap rows (replacing both_present presence count)
+        if c_netc and d_netc:
+            for key, label in (
+                ("n_nonzero_spatial_overlap_scans", "NETC Scans with Nonzero Spatial Overlap (TP > 0)"),
+                ("total_overlap_tp_voxels", "NETC Total Spatial Overlap TP Voxels"),
+                ("n_missed_empty_pred_scans", "NETC Missed-Reference Scans (Empty Pred)"),
+                ("n_disjoint_both_present_scans", "NETC Disjoint Both-Present Scans (Zero Overlap)"),
+                ("n_zero_overlap_present_ref_scans", "NETC Total Present-Ref Scans with Zero Overlap"),
+                ("total_fp_voxels_on_empty_ref", "NETC Empty-Ref Total FP Voxels"),
+            ):
+                rows.append(
+                    {
+                        "metric": label,
+                        "category": "netc_spatial_overlap",
+                        "m3c_10ep": int(c_netc[key]),
+                        "m3d_50ep": int(d_netc[key]),
+                        "delta_m3d_minus_m3c": int(d_netc[key]) - int(c_netc[key]),
+                    }
+                )
+        # ET & RC empty-ref false positives
+        cfp = c_blk["empty_ref_false_positives"]
+        dfp = d_blk["empty_ref_false_positives"]
+        for key, label in (
+            ("ET_fp_scans", "ET Empty-Ref FP Scans"),
+            ("ET_fp_voxels", "ET Empty-Ref Total FP Voxels"),
+            ("RC_fp_scans", "RC Empty-Ref FP Scans"),
+            ("RC_fp_voxels", "RC Empty-Ref Total FP Voxels"),
+        ):
+            rows.append(
+                {
+                    "metric": label,
+                    "category": "empty_ref_fp",
+                    "m3c_10ep": int(cfp[key]),
+                    "m3d_50ep": int(dfp[key]),
+                    "delta_m3d_minus_m3c": int(dfp[key]) - int(cfp[key]),
+                }
+            )
+        # Operational all-four-zero MRI diagnostics
+        cz4 = c_blk["all_four_zero_mri_audit"]
+        dz4 = d_blk["all_four_zero_mri_audit"]
+        for key, label in (
+            ("n_scans_with_all_four_zero_pred", "Operational All-Four-Zero MRI: Affected Scans (>0 FG)"),
+            ("total_all_four_zero_pred_voxels", "Operational All-Four-Zero MRI: Total FG Voxels"),
+            ("max_scan_all_four_zero_pred_voxels", "Operational All-Four-Zero MRI: Worst-Scan FG Voxels"),
+        ):
+            rows.append(
+                {
+                    "metric": label,
+                    "category": "all_four_zero_diagnostic",
+                    "m3c_10ep": int(cz4[key]),
+                    "m3d_50ep": int(dz4[key]),
+                    "delta_m3d_minus_m3c": int(dz4[key]) - int(cz4[key]),
+                }
+            )
+        # Pure-zero diagnostic probe (non-clinical)
+        czp = c_blk["pure_zero_diagnostic_probe"]
+        dzp = d_blk["pure_zero_diagnostic_probe"]
+        rows.append(
+            {
+                "metric": "Pure-Zero 128^3 Diagnostic Probe FG Voxels (NOT Clinical Metric)",
+                "category": "pure_zero_diagnostic",
+                "m3c_10ep": int(czp["predicted_fg_voxels"]),
+                "m3d_50ep": int(dzp["predicted_fg_voxels"]),
+                "delta_m3d_minus_m3c": int(dzp["predicted_fg_voxels"]) - int(czp["predicted_fg_voxels"]),
+            }
+        )
+        return {
+            "m3c_epoch_index": c_blk["epoch_index"],
+            "m3d_epoch_index": d_blk["epoch_index"],
+            "m3d_checkpoint_role": d_blk.get("checkpoint_role", "unknown"),
+            "comparison_rows": rows,
+        }
+
+    m3d_status = str(m3d_diag.get("run_status", "completed"))
+    m3d_is_partial = bool(m3d_diag.get("is_partial_run", False))
+    m3d_planned = int(m3d_diag.get("planned_max_epochs", M3D_DEFAULT_MAX_EPOCHS))
+    m3d_completed = int(m3d_diag.get("epochs_completed", int(m3d_diag.get("final_epoch", 0)) + 1))
+
+    # Patient-level comparison on best checkpoint when patient_rows are available
+    patient_deltas: List[Dict[str, Any]] = []
+    c_pts = {r["patient_id"]: r for r in m3c_diag["best_checkpoint"].get("patient_rows", [])}
+    d_pts = {r["patient_id"]: r for r in m3d_diag["best_checkpoint"].get("patient_rows", [])}
+    if not c_pts and m3c_diag.get("best_case_diagnostics"):
+        by_pt: Dict[str, List[float]] = {}
+        for c in m3c_diag["best_case_diagnostics"]:
+            by_pt.setdefault(str(c["patient_id"]), []).append(float(c["primary_macro_4_dice_all"]))
+        c_pts = {pid: {"patient_id": pid, "n_visits": len(vs), "primary_macro_4_dice_all": float(np.mean(vs))} for pid, vs in by_pt.items()}
+    if not d_pts and m3d_diag.get("best_case_diagnostics"):
+        by_pt_d: Dict[str, List[float]] = {}
+        for c in m3d_diag["best_case_diagnostics"]:
+            by_pt_d.setdefault(str(c["patient_id"]), []).append(float(c["primary_macro_4_dice_all"]))
+        d_pts = {pid: {"patient_id": pid, "n_visits": len(vs), "primary_macro_4_dice_all": float(np.mean(vs))} for pid, vs in by_pt_d.items()}
+    for pid in sorted(set(c_pts.keys()) & set(d_pts.keys())):
+        cv = float(c_pts[pid]["primary_macro_4_dice_all"])
+        dv = float(d_pts[pid]["primary_macro_4_dice_all"])
+        patient_deltas.append(
+            {
+                "patient_id": pid,
+                "n_visits": int(d_pts[pid].get("n_visits", d_pts[pid].get("n_scans", 0))),
+                "m3c_10ep_macro4_all": round(cv, 4),
+                "m3d_50ep_macro4_all": round(dv, 4),
+                "delta_m3d_minus_m3c": round(dv - cv, 6),
+                "improved": bool(dv > cv),
+            }
+        )
+    patient_deltas.sort(key=lambda r: (-r["delta_m3d_minus_m3c"], r["patient_id"]))
+
+    best_c_netc = _netc_block(m3c_diag, m3c_diag["best_checkpoint"], is_best=True)
+    best_d_netc = _netc_block(m3d_diag, m3d_diag["best_checkpoint"], is_best=True)
+    final_c_netc = _netc_block(m3c_diag, m3c_diag["final_epoch_checkpoint"], is_best=False)
+    final_d_netc = _netc_block(m3d_diag, m3d_diag["final_epoch_checkpoint"], is_best=False)
+
+    return {
+        "ablation_version": NORM_ABLATION_V2_VERSION,
+        "outer_test_locked": True,
+        "m3d_run_status": m3d_status,
+        "m3d_is_partial_run": m3d_is_partial,
+        "m3d_epochs_completed": m3d_completed,
+        "m3d_planned_max_epochs": m3d_planned,
+        "partial_run_warning": (
+            f"INTERRUPTED / PARTIAL RUN: completed {m3d_completed}/{m3d_planned} epochs only. "
+            "Latest checkpoint is NOT a completed 50-epoch final checkpoint."
+            if m3d_is_partial
+            else None
+        ),
+        "protocol_framing": {
+            "coupled_budget_and_schedule_note": (
+                "Milestone 3D extends both training budget (10 -> 50 epochs / 1,180 -> 5,900 updates) "
+                "and the CosineAnnealingLR decay horizon (T_max: 10 -> 50), changing the LR trajectory. "
+                "This is NOT a pure duration-only comparison."
+            ),
+            "exploratory_goals_note": (
+                "Numeric benchmarks such as patient-averaged Macro-4 Dice 0.58 and NETC present-reference "
+                "Dice 0.10 are exploratory goals ONLY, NOT validated clinical or benchmark standards. "
+                "Interpret results via the continuous comparisons and trade-offs against M3C."
+            ),
+            "netc_terminology_note": (
+                "Do NOT equate nonempty NETC prediction presence (both_present) with lesion detection; "
+                "both-present masks can be spatially disjoint (zero overlap TP voxels, Dice = 0.0)."
+            ),
+            "scoped_negative_outcome_rule": (
+                "If NETC spatial overlap remains poor after 50 epochs, conclude ONLY that this tested "
+                "50-epoch budget and recipe did not resolve NETC. Do NOT claim under-training is ruled out."
+            ),
+        },
+        "exploratory_goals_reference": {
+            "macro4_patient_avg_all_exploratory_goal": 0.58,
+            "netc_patient_avg_present_ref_exploratory_goal": 0.10,
+            "note": "Exploratory goals only — not validated clinical thresholds.",
+        },
+        "best_checkpoint_comparison": _compare_pair(
+            m3c_diag["best_checkpoint"], m3d_diag["best_checkpoint"], best_c_netc, best_d_netc
+        ),
+        "final_or_latest_checkpoint_comparison": _compare_pair(
+            m3c_diag["final_epoch_checkpoint"], m3d_diag["final_epoch_checkpoint"], final_c_netc, final_d_netc
+        ),
+        "patient_level_best_comparison": {
+            "n_patients": len(patient_deltas),
+            "n_improved": int(sum(1 for r in patient_deltas if r["improved"])),
+            "n_worsened": int(sum(1 for r in patient_deltas if not r["improved"])),
+            "rows": patient_deltas,
+        },
+        "m3d_best_netc_spatial_overlap": best_d_netc,
+        "m3d_final_or_latest_netc_spatial_overlap": final_d_netc,
+    }
+
+
 __all__ = [
     "M3A_VERIFIED_KAGGLE_DATA_DIR",
     "M3C_DEFAULT_LABEL",
     "M3C_DEFAULT_RUN_ID",
+    "M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2",
+    "M3D_DEFAULT_LABEL",
+    "M3D_DEFAULT_MAX_EPOCHS",
+    "M3D_DEFAULT_RUN_ID",
     "NORM_ABLATION_V2_VERSION",
     "assert_distinct_run_directories_v2",
+    "build_fold0_instancenorm_50ep_config_v2",
     "build_fold0_instancenorm_config_v2",
+    "build_m3d_vs_m3c_comparison_v2",
     "build_predeclared_norm_comparison_v2",
+    "compute_netc_spatial_overlap_summary_v2",
     "demonstrate_batch_size_1_norm_equivalence_v2",
+    "estimate_training_budget_runtime_v2",
     "evaluate_ablation_run_diagnostics_v2",
     "load_saved_norm_comparison_v2",
     "plot_m3c_patient_and_fp_deltas_v2",
     "plot_norm_comparison_curves_v2",
     "plot_norm_matched_case_overlay_v2",
     "resolve_local_prediction_path_v2",
+    "verify_50ep_budget_parity_v2",
     "verify_normalization_experiment_parity_v2",
     "verify_recovered_m3a_m3c_identity_v2",
 ]

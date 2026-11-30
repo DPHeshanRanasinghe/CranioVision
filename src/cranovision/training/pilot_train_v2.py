@@ -1337,6 +1337,7 @@ def run_fold0_pilot_v2(
     resume_from: Optional[Path] = None,
     auto_resume_last: bool = True,
     max_epochs_this_session: Optional[int] = None,
+    verbose_epoch_log: bool = True,
     # Optional test-only overrides (synthetic unit tests must opt in explicitly)
     model_config_override: Optional[AttentionUNetV2Config] = None,
     train_case_dicts_override: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -1501,13 +1502,23 @@ def run_fold0_pilot_v2(
     if final_val_summary_path.is_file():
         final_val_summary = json.loads(final_val_summary_path.read_text(encoding="utf-8"))
 
+    latest_val_summary: Optional[Dict[str, Any]] = None
+    latest_val_summary_path = run_dir / "latest_val_summary.json"
+    if latest_val_summary_path.is_file():
+        latest_val_summary = json.loads(latest_val_summary_path.read_text(encoding="utf-8"))
+
     end_epoch_exclusive = int(config.max_epochs)
     if max_epochs_this_session is not None:
         if int(max_epochs_this_session) < 1:
             raise ValueError(f"max_epochs_this_session must be >= 1, got {max_epochs_this_session}.")
         end_epoch_exclusive = min(int(config.max_epochs), start_epoch + int(max_epochs_this_session))
 
+    planned_steps_per_epoch = int(len(train_loader))
+    planned_total_updates = int(config.max_epochs) * planned_steps_per_epoch
+    epoch_log_lines: List[str] = []
+
     for epoch in range(start_epoch, end_epoch_exclusive):
+        t_ep = time.perf_counter()
         train_sampler.set_epoch(epoch)
         epoch_plan_sha = hash_sampling_plan_v2(train_sampler.plan_epoch(epoch))
         lr_before = float(optimizer.param_groups[0]["lr"])
@@ -1570,9 +1581,22 @@ def run_fold0_pilot_v2(
                 is_new_best = True
                 best_val_summary = {"best_epoch": best_epoch, **val_summary}
                 _write_json_atomic(best_val_summary_path, best_val_summary)
-            if (epoch + 1) == int(config.max_epochs):
-                final_val_summary = {"final_epoch": epoch, **val_summary}
+            is_final_planned = ((epoch + 1) == int(config.max_epochs))
+            latest_val_summary = {
+                "latest_epoch": epoch,
+                "planned_max_epochs": int(config.max_epochs),
+                "is_final_planned_epoch": is_final_planned,
+                "run_status": "completed" if is_final_planned else "interrupted_partial",
+                **val_summary,
+            }
+            _write_json_atomic(latest_val_summary_path, latest_val_summary)
+            if is_final_planned:
+                final_val_summary = {"final_epoch": epoch, "run_status": "completed", **val_summary}
                 _write_json_atomic(final_val_summary_path, final_val_summary)
+
+        ckpt_save_status = "last+best" if is_new_best else "last"
+        ep_elapsed_s = round(time.perf_counter() - t_ep, 2)
+        cum_elapsed_s = round(time.perf_counter() - t_run, 2)
 
         epoch_record: Dict[str, Any] = {
             "epoch": epoch,
@@ -1593,6 +1617,9 @@ def run_fold0_pilot_v2(
             ),
             "val_seconds": val_summary["val_seconds"] if val_summary is not None else None,
             "is_new_best": is_new_best,
+            "ckpt_save_status": ckpt_save_status,
+            "epoch_wall_seconds": ep_elapsed_s,
+            "session_elapsed_seconds": cum_elapsed_s,
         }
         history.append(epoch_record)
 
@@ -1647,12 +1674,33 @@ def run_fold0_pilot_v2(
 
         _write_json_atomic(run_dir / "epoch_history.json", {"history": history})
 
+        val_str = f"{val_summary['selection_score']:.4f}" if val_summary is not None else "skipped"
+        val_t_str = f"{val_summary['val_seconds']:.1f}s" if val_summary is not None else "0.0s"
+        log_line = (
+            f"[Epoch {epoch + 1:02d}/{int(config.max_epochs):02d} | step {global_step}/{planned_total_updates}] "
+            f"loss={tr['mean_loss']:.4f} (dice={tr['mean_dice_loss']:.4f}, ce={tr['mean_ce_loss']:.4f}) | "
+            f"val_macro4={val_str} | lr={lr_before:.2e} | "
+            f"ep={ep_elapsed_s:.1f}s (tr={tr['train_seconds']:.1f}s, val={val_t_str}) | "
+            f"elapsed={cum_elapsed_s / 60.0:.1f}m | ckpt={ckpt_save_status}"
+        )
+        epoch_log_lines.append(log_line)
+        if verbose_epoch_log:
+            print(log_line, flush=True)
+
+    epochs_completed_count = len(history)
+    is_partial_run = bool(epochs_completed_count < int(config.max_epochs))
+    run_status = "interrupted_partial" if is_partial_run else "completed"
+
     run_metadata: Dict[str, Any] = {
         "pilot_version": PILOT_TRAIN_V2_VERSION,
         "run_id": config.run_id,
         "pilot_label": config.pilot_label,
         "is_development_pilot": True,
         "outer_test_locked": True,
+        "run_status": run_status,
+        "is_partial_run": is_partial_run,
+        "planned_max_epochs": int(config.max_epochs),
+        "planned_total_updates": planned_total_updates,
         "completed_at_utc": datetime.now(timezone.utc).isoformat(),
         "code_provenance": get_git_provenance_v2(),
         "manifest_id": manifest_id,
@@ -1665,15 +1713,22 @@ def run_fold0_pilot_v2(
         "model_parameters": param_stats,
         "normalization_inventory": norm_inventory,
         "config": effective_config_dict,
-        "epochs_completed": len(history),
+        "epochs_completed": epochs_completed_count,
         "global_step": global_step,
         "best_epoch": best_epoch,
-        "final_epoch": int(history[-1]["epoch"]) if history else -1,
+        "final_epoch": int(history[-1]["epoch"]) if (history and not is_partial_run) else None,
+        "latest_completed_epoch": int(history[-1]["epoch"]) if history else -1,
+        "latest_checkpoint_role": "final_epoch" if not is_partial_run else "interrupted_partial_latest_epoch",
         "best_selection_metric": SELECTION_METRIC_NAME,
         "best_selection_score": best_selection_score,
         "final_selection_score": (
             float(final_val_summary["selection_score"])
-            if final_val_summary is not None
+            if (final_val_summary is not None and not is_partial_run)
+            else None
+        ),
+        "latest_selection_score": (
+            float(latest_val_summary["selection_score"])
+            if latest_val_summary is not None
             else (float(history[-1]["val_selection_score"]) if history and history[-1].get("val_selection_score") is not None else None)
         ),
         "last_checkpoint": str(last_ckpt_path) if last_ckpt_path.is_file() else None,
@@ -1686,8 +1741,10 @@ def run_fold0_pilot_v2(
         "training_executed": True,
         "run_metadata": run_metadata,
         "history": history,
+        "epoch_log_lines": epoch_log_lines,
         "best_val_summary": best_val_summary,
         "final_val_summary": final_val_summary,
+        "latest_val_summary": latest_val_summary,
     }
 
 
