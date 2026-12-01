@@ -43,6 +43,133 @@ from .m3d_review_and_netc_audit_v2 import (
 M3E_RESULTS_REVIEW_VERSION = "cranovision_m3e_results_review_v2.0.0"
 
 
+def _inspect_recovered_run_identity_v2(
+    run_dir: Path,
+    *,
+    expected_ce_weights: Optional[List[float]],
+) -> Dict[str, Any]:
+    """Verify run metadata, best/last checkpoint consistency, and outer-test lock."""
+    run_dir = Path(run_dir)
+    meta = json.loads((run_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    best_sum = json.loads((run_dir / "best_val_summary.json").read_text(encoding="utf-8"))
+    last_sum = json.loads((run_dir / "last_completed_val_summary.json").read_text(encoding="utf-8"))
+    ck_best = torch.load(str(run_dir / "checkpoints" / "best.pt"), map_location="cpu", weights_only=False)
+    ck_last = torch.load(str(run_dir / "checkpoints" / "last.pt"), map_location="cpu", weights_only=False)
+
+    assert meta["outer_test_locked"] is True
+    assert meta["config"]["loss_config"]["ce_class_weights"] == expected_ce_weights
+    assert meta["config"]["loss_config"]["dice_class_weights"] is None
+    assert meta["config"]["model_preset"] == "baseline_full_instancenorm"
+    assert int(ck_best["epoch"]) == int(meta["best_epoch"])
+    assert int(ck_last["epoch"]) == int(meta["latest_completed_epoch"])
+    assert abs(float(ck_best["extra"]["best_selection_score"]) - float(meta["best_selection_score"])) < 1e-12
+    assert abs(float(best_sum["selection_score"]) - float(meta["best_selection_score"])) < 1e-12
+    assert abs(float(last_sum["selection_score"]) - float(meta["latest_selection_score"])) < 1e-12
+
+    return {
+        "run_id": meta["run_id"],
+        "training_commit": meta["code_provenance"]["git_commit"],
+        "run_status": meta["run_status"],
+        "stop_reason": meta["stop_reason"],
+        "epochs_completed": int(meta["epochs_completed"]),
+        "planned_max_epochs": int(meta["planned_max_epochs"]),
+        "global_step": int(meta["global_step"]),
+        "total_wall_seconds": float(meta["total_wall_seconds"]),
+        "ce_class_weights": meta["config"]["loss_config"]["ce_class_weights"],
+        "dice_class_weights": meta["config"]["loss_config"]["dice_class_weights"],
+        "best_epoch_index": int(meta["best_epoch"]),
+        "best_selection_score": float(meta["best_selection_score"]),
+        "last_epoch_index": int(meta["latest_completed_epoch"]),
+        "last_selection_score": float(meta["latest_selection_score"]),
+        "manifest_structure_sha256": meta["manifest_structure_sha256"],
+        "outer_test_locked": True,
+    }
+
+
+def _index_paired_run_diagnostics_v2(
+    *,
+    specs: Sequence[tuple[str, str, Mapping[str, Any], Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], Path, str]],
+    fold0_val: set[str],
+    fold0_test: set[str],
+    baseline_best_key: str,
+    candidate_best_key: str,
+    candidate_last_key: str,
+    delta_all_key: str,
+    delta_pres_key: str,
+    delta_last_vs_best_key: str,
+) -> tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], int]:
+    """Index per-scan and per-patient diagnostics across 4 checkpoints with outer-test leak guards."""
+    scan_index: Dict[str, Dict[str, Any]] = {}
+    patient_index: Dict[str, Dict[str, Any]] = {}
+    resolved_count = 0
+
+    for key, _label, _blk, case_diags, z4_rows, run_dir, rid in specs:
+        cids = {c["case_id"] for c in case_diags}
+        if cids != fold0_val or (cids & fold0_test):
+            raise ValueError(f"{key}: validation case set mismatch or outer-test leak!")
+        z4_by_cid = {r["case_id"]: r for r in z4_rows}
+
+        by_pt: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
+        for cd in case_diags:
+            cid = cd["case_id"]
+            by_pt[str(cd["patient_id"])].append(cd)
+            local_p = resolve_embedded_kaggle_path_v2(
+                cd["pred_nifti_path"], local_run_dir=run_dir, run_id=rid, require_exists=True
+            )
+            resolved_count += 1
+            scan_index.setdefault(
+                cid,
+                {
+                    "case_id": cid,
+                    "patient_id": cd["patient_id"],
+                    "native_shape": cd["native_shape"],
+                    "spacing_mm": cd["spacing_mm"],
+                    "axcodes": cd["axcodes"],
+                },
+            )
+            scan_index[cid][key] = {
+                "local_pred_nifti_path": str(local_p),
+                "macro_4_dice_all": float(cd["primary_macro_4_dice_all"]),
+                "macro_4_dice_present_ref": float(cd["primary_macro_4_dice_present_ref"]),
+                "all_four_zero_fg_voxels": int(z4_by_cid[cid]["all_four_zero_pred_voxels"]),
+                "regions": {
+                    r: {
+                        "state": cd["regions"][r]["state"],
+                        "dice": float(cd["regions"][r]["dice"]),
+                        "ref_voxels": int(cd["regions"][r]["ref_voxels"]),
+                        "pred_voxels": int(cd["regions"][r]["pred_voxels"]),
+                        "intersection_voxels": int(cd["regions"][r]["intersection_voxels"]),
+                        "fp_voxels": int(cd["regions"][r]["fp_voxels"]),
+                        "fn_voxels": int(cd["regions"][r]["fn_voxels"]),
+                    }
+                    for r in ALL_REGIONS_ORDER_V2
+                },
+            }
+
+        for pid, pt_cases in sorted(by_pt.items()):
+            patient_index.setdefault(pid, {"patient_id": pid, "n_scans": len(pt_cases)})
+            patient_index[pid][key] = {
+                "macro_4_dice_all": float(np.mean([c["primary_macro_4_dice_all"] for c in pt_cases])),
+                "macro_4_dice_present_ref": float(np.mean([c["primary_macro_4_dice_present_ref"] for c in pt_cases])),
+            }
+
+    patient_rows: List[Dict[str, Any]] = []
+    for pid in sorted(patient_index):
+        rec = patient_index[pid]
+        rec[delta_all_key] = round(
+            rec[candidate_best_key]["macro_4_dice_all"] - rec[baseline_best_key]["macro_4_dice_all"], 6
+        )
+        rec[delta_pres_key] = round(
+            rec[candidate_best_key]["macro_4_dice_present_ref"] - rec[baseline_best_key]["macro_4_dice_present_ref"], 6
+        )
+        rec[delta_last_vs_best_key] = round(
+            rec[candidate_last_key]["macro_4_dice_all"] - rec[candidate_best_key]["macro_4_dice_all"], 6
+        )
+        patient_rows.append(rec)
+
+    return scan_index, patient_rows, resolved_count
+
+
 def verify_m3e_and_m3d_review_inputs_v2(
     *,
     m3d_run_dir: Path,
@@ -60,44 +187,8 @@ def verify_m3e_and_m3d_review_inputs_v2(
     f0 = manifest["folds"][0]
     assert len(f0["val_patients"]) == 8 and len(f0["val_cases"]) == 41
 
-    def _inspect_run(run_dir: Path, expected_ce_weights: Optional[List[float]]) -> Dict[str, Any]:
-        meta = json.loads((run_dir / "run_metadata.json").read_text(encoding="utf-8"))
-        best_sum = json.loads((run_dir / "best_val_summary.json").read_text(encoding="utf-8"))
-        last_sum = json.loads((run_dir / "last_completed_val_summary.json").read_text(encoding="utf-8"))
-        ck_best = torch.load(str(run_dir / "checkpoints" / "best.pt"), map_location="cpu", weights_only=False)
-        ck_last = torch.load(str(run_dir / "checkpoints" / "last.pt"), map_location="cpu", weights_only=False)
-
-        assert meta["outer_test_locked"] is True
-        assert meta["config"]["loss_config"]["ce_class_weights"] == expected_ce_weights
-        assert meta["config"]["loss_config"]["dice_class_weights"] is None
-        assert meta["config"]["model_preset"] == "baseline_full_instancenorm"
-        assert int(ck_best["epoch"]) == int(meta["best_epoch"])
-        assert int(ck_last["epoch"]) == int(meta["latest_completed_epoch"])
-        assert abs(float(ck_best["extra"]["best_selection_score"]) - float(meta["best_selection_score"])) < 1e-12
-        assert abs(float(best_sum["selection_score"]) - float(meta["best_selection_score"])) < 1e-12
-        assert abs(float(last_sum["selection_score"]) - float(meta["latest_selection_score"])) < 1e-12
-
-        return {
-            "run_id": meta["run_id"],
-            "training_commit": meta["code_provenance"]["git_commit"],
-            "run_status": meta["run_status"],
-            "stop_reason": meta["stop_reason"],
-            "epochs_completed": int(meta["epochs_completed"]),
-            "planned_max_epochs": int(meta["planned_max_epochs"]),
-            "global_step": int(meta["global_step"]),
-            "total_wall_seconds": float(meta["total_wall_seconds"]),
-            "ce_class_weights": meta["config"]["loss_config"]["ce_class_weights"],
-            "dice_class_weights": meta["config"]["loss_config"]["dice_class_weights"],
-            "best_epoch_index": int(meta["best_epoch"]),
-            "best_selection_score": float(meta["best_selection_score"]),
-            "last_epoch_index": int(meta["latest_completed_epoch"]),
-            "last_selection_score": float(meta["latest_selection_score"]),
-            "manifest_structure_sha256": meta["manifest_structure_sha256"],
-            "outer_test_locked": True,
-        }
-
-    m3d_id = _inspect_run(Path(m3d_run_dir), expected_ce_weights=None)
-    m3e_id = _inspect_run(Path(m3e_run_dir), expected_ce_weights=[1.0, 5.0, 1.0, 1.0, 1.0])
+    m3d_id = _inspect_recovered_run_identity_v2(Path(m3d_run_dir), expected_ce_weights=None)
+    m3e_id = _inspect_recovered_run_identity_v2(Path(m3e_run_dir), expected_ce_weights=[1.0, 5.0, 1.0, 1.0, 1.0])
     assert m3d_id["manifest_structure_sha256"] == m3e_id["manifest_structure_sha256"]
 
     initial_comp_checked = False
@@ -180,73 +271,17 @@ def build_m3e_vs_m3d_review_summary_v2(
         ),
     ]
 
-    scan_index: Dict[str, Dict[str, Any]] = {}
-    patient_index: Dict[str, Dict[str, Any]] = {}
-    resolved_count = 0
-
-    for key, _label, blk, case_diags, z4_rows, run_dir, rid in specs:
-        cids = {c["case_id"] for c in case_diags}
-        if cids != fold0_val or (cids & fold0_test):
-            raise ValueError(f"{key}: validation case set mismatch or outer-test leak!")
-        z4_by_cid = {r["case_id"]: r for r in z4_rows}
-
-        by_pt: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
-        for cd in case_diags:
-            cid = cd["case_id"]
-            by_pt[str(cd["patient_id"])].append(cd)
-            local_p = resolve_embedded_kaggle_path_v2(
-                cd["pred_nifti_path"], local_run_dir=run_dir, run_id=rid, require_exists=True
-            )
-            resolved_count += 1
-            scan_index.setdefault(
-                cid,
-                {
-                    "case_id": cid,
-                    "patient_id": cd["patient_id"],
-                    "native_shape": cd["native_shape"],
-                    "spacing_mm": cd["spacing_mm"],
-                    "axcodes": cd["axcodes"],
-                },
-            )
-            scan_index[cid][key] = {
-                "local_pred_nifti_path": str(local_p),
-                "macro_4_dice_all": float(cd["primary_macro_4_dice_all"]),
-                "macro_4_dice_present_ref": float(cd["primary_macro_4_dice_present_ref"]),
-                "all_four_zero_fg_voxels": int(z4_by_cid[cid]["all_four_zero_pred_voxels"]),
-                "regions": {
-                    r: {
-                        "state": cd["regions"][r]["state"],
-                        "dice": float(cd["regions"][r]["dice"]),
-                        "ref_voxels": int(cd["regions"][r]["ref_voxels"]),
-                        "pred_voxels": int(cd["regions"][r]["pred_voxels"]),
-                        "intersection_voxels": int(cd["regions"][r]["intersection_voxels"]),
-                        "fp_voxels": int(cd["regions"][r]["fp_voxels"]),
-                        "fn_voxels": int(cd["regions"][r]["fn_voxels"]),
-                    }
-                    for r in ALL_REGIONS_ORDER_V2
-                },
-            }
-
-        for pid, pt_cases in sorted(by_pt.items()):
-            patient_index.setdefault(pid, {"patient_id": pid, "n_scans": len(pt_cases)})
-            patient_index[pid][key] = {
-                "macro_4_dice_all": float(np.mean([c["primary_macro_4_dice_all"] for c in pt_cases])),
-                "macro_4_dice_present_ref": float(np.mean([c["primary_macro_4_dice_present_ref"] for c in pt_cases])),
-            }
-
-    patient_rows = []
-    for pid in sorted(patient_index):
-        rec = patient_index[pid]
-        rec["delta_m3e_best_minus_m3d_best_all"] = round(
-            rec["m3e_best"]["macro_4_dice_all"] - rec["m3d_best"]["macro_4_dice_all"], 6
-        )
-        rec["delta_m3e_best_minus_m3d_best_pres"] = round(
-            rec["m3e_best"]["macro_4_dice_present_ref"] - rec["m3d_best"]["macro_4_dice_present_ref"], 6
-        )
-        rec["delta_m3e_last_minus_m3e_best_all"] = round(
-            rec["m3e_last"]["macro_4_dice_all"] - rec["m3e_best"]["macro_4_dice_all"], 6
-        )
-        patient_rows.append(rec)
+    scan_index, patient_rows, resolved_count = _index_paired_run_diagnostics_v2(
+        specs=specs,
+        fold0_val=fold0_val,
+        fold0_test=fold0_test,
+        baseline_best_key="m3d_best",
+        candidate_best_key="m3e_best",
+        candidate_last_key="m3e_last",
+        delta_all_key="delta_m3e_best_minus_m3d_best_all",
+        delta_pres_key="delta_m3e_best_minus_m3d_best_pres",
+        delta_last_vs_best_key="delta_m3e_last_minus_m3e_best_all",
+    )
 
     return {
         "review_version": M3E_RESULTS_REVIEW_VERSION,
@@ -409,8 +444,20 @@ def select_m3e_review_examples_v2(review: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def plot_m3e_patient_comparison_v2(review: Mapping[str, Any], *, output_path: Path) -> str:
-    """Clean 2-panel patient-level Macro-4 bar chart (M3D best, M3E best, M3E last) with shared top legend."""
+def _plot_paired_patient_comparison_v2(
+    review: Mapping[str, Any],
+    *,
+    output_path: Path,
+    baseline_best_key: str,
+    candidate_best_key: str,
+    candidate_last_key: str,
+    baseline_best_label: str,
+    candidate_best_label: str,
+    candidate_last_label: str,
+    title_text: str,
+    colors: tuple[str, str, str] = ("#64748B", "#34D399", "#F59E0B"),
+) -> str:
+    """Shared 2-panel patient-level Macro-4 bar chart with shared top legend."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -433,24 +480,24 @@ def plot_m3e_patient_comparison_v2(review: Mapping[str, Any], *, output_path: Pa
     ):
         ax = axes[idx]
         ax.set_facecolor("#1E293B")
-        vd = [r["m3d_best"][m_key] for r in prows]
-        ve_b = [r["m3e_best"][m_key] for r in prows]
-        ve_l = [r["m3e_last"][m_key] for r in prows]
-        b1 = ax.bar(x - w, vd, width=w, color="#64748B", label="M3D best (unweighted CE, ep 16)")
-        b2 = ax.bar(x, ve_b, width=w, color="#34D399", label="M3E best (NETC CE x5, ep 17)")
-        b3 = ax.bar(x + w, ve_l, width=w, color="#F59E0B", label="M3E last (NETC CE x5, ep 27)")
+        vb = [r[baseline_best_key][m_key] for r in prows]
+        vc_b = [r[candidate_best_key][m_key] for r in prows]
+        vc_l = [r[candidate_last_key][m_key] for r in prows]
+        b1 = ax.bar(x - w, vb, width=w, color=colors[0], label=baseline_best_label)
+        b2 = ax.bar(x, vc_b, width=w, color=colors[1], label=candidate_best_label)
+        b3 = ax.bar(x + w, vc_l, width=w, color=colors[2], label=candidate_last_label)
         if legend_handles is None:
             legend_handles = [b1, b2, b3]
         for i in range(len(prows)):
-            delta = ve_b[i] - vd[i]
-            top = max(vd[i], ve_b[i], ve_l[i])
+            delta = vc_b[i] - vb[i]
+            top = max(vb[i], vc_b[i], vc_l[i])
             col = "#34D399" if delta >= 0 else "#FB7185"
             ax.text(x[i], top + 0.02, f"{delta:+.3f}", ha="center", va="bottom", color=col, fontsize=7.4, fontweight="bold")
         ax.set_title(title, color="#F8FAFC", fontsize=10.4, fontweight="bold", pad=8)
         ax.set_xticks(x)
         ax.set_xticklabels(pids, color="#CBD5E1", fontsize=8.3)
         ax.set_ylabel("Macro-4 Dice", color="#CBD5E1", fontsize=9.0)
-        ax.set_ylim(0.0, 1.05)
+        ax.set_ylim(0.0, 1.07)
         ax.tick_params(colors="#CBD5E1", labelsize=8.4)
         ax.grid(True, axis="y", color="#334155", alpha=0.55, linewidth=0.7)
         for sp in ax.spines.values():
@@ -459,7 +506,7 @@ def plot_m3e_patient_comparison_v2(review: Mapping[str, Any], *, output_path: Pa
     fig.text(
         0.5,
         0.960,
-        "Milestone 3E vs. M3D — Fold 0 Patient-Level Macro-4 Comparison (Annotations: M3E Best - M3D Best)",
+        title_text,
         ha="center",
         va="top",
         color="#FFFFFF",
@@ -468,7 +515,7 @@ def plot_m3e_patient_comparison_v2(review: Mapping[str, Any], *, output_path: Pa
     )
     leg = fig.legend(
         legend_handles,
-        ["M3D best (unweighted CE, ep 16)", "M3E best (NETC CE x5, ep 17)", "M3E last (NETC CE x5, ep 27)"],
+        [baseline_best_label, candidate_best_label, candidate_last_label],
         loc="upper center",
         bbox_to_anchor=(0.5, 0.905),
         ncol=3,
@@ -487,20 +534,40 @@ def plot_m3e_patient_comparison_v2(review: Mapping[str, Any], *, output_path: Pa
     return str(output_path)
 
 
-def plot_m3e_matched_triplanar_v2(
+def plot_m3e_patient_comparison_v2(review: Mapping[str, Any], *, output_path: Path) -> str:
+    """Clean 2-panel patient-level Macro-4 bar chart (M3D best, M3E best, M3E last) with shared top legend."""
+    return _plot_paired_patient_comparison_v2(
+        review,
+        output_path=output_path,
+        baseline_best_key="m3d_best",
+        candidate_best_key="m3e_best",
+        candidate_last_key="m3e_last",
+        baseline_best_label="M3D best (unweighted CE, ep 16)",
+        candidate_best_label="M3E best (NETC CE x5, ep 17)",
+        candidate_last_label="M3E last (NETC CE x5, ep 27)",
+        title_text="Milestone 3E vs. M3D — Fold 0 Patient-Level Macro-4 Comparison (Annotations: M3E Best - M3D Best)",
+    )
+
+
+def _plot_matched_4row_triplanar_v2(
     *,
     case_dir: Path,
     case_record: Mapping[str, Any],
     example_meta: Mapping[str, Any],
     output_path: Path,
+    baseline_best_key: str,
+    candidate_best_key: str,
+    candidate_last_key: str,
+    baseline_row_prefix: str,
+    candidate_best_row_prefix: str,
+    candidate_last_row_prefix: str,
+    header_prefix: str,
+    focus_pred_label_prefix: str,
+    row_colors: tuple[str, str, str, str] = ("#38BDF8", "#94A3B8", "#34D399", "#F59E0B"),
 ) -> Dict[str, Any]:
     """
-    Render matched 4-row native-space triplanar MRI overlay over T1c using
-    identical slices, orientation, BraTS-GLI 2024 colors, and legend:
-      Row 1: Reference (*-seg.nii)
-      Row 2: M3D best (unweighted CE, ep 16)
-      Row 3: M3E best (NETC-weighted CE (1,5,1,1,1), ep 17)
-      Row 4: M3E last (NETC-weighted CE (1,5,1,1,1), ep 27)
+    Shared 4-row native-space triplanar MRI overlay over T1c using identical
+    slices, orientation, BraTS-GLI 2024 colors, and legend.
     """
     import matplotlib
 
@@ -521,18 +588,18 @@ def plot_m3e_matched_triplanar_v2(
 
     t1c = _load_mod("t1c")
     ref = np.rint(_load_mod("seg")).astype(LABEL_DTYPE_V2)
-    p_m3d_b = np.rint(np.asarray(nib.load(case_record["m3d_best"]["local_pred_nifti_path"]).dataobj)).astype(LABEL_DTYPE_V2)
-    p_m3e_b = np.rint(np.asarray(nib.load(case_record["m3e_best"]["local_pred_nifti_path"]).dataobj)).astype(LABEL_DTYPE_V2)
-    p_m3e_l = np.rint(np.asarray(nib.load(case_record["m3e_last"]["local_pred_nifti_path"]).dataobj)).astype(LABEL_DTYPE_V2)
+    p_base_b = np.rint(np.asarray(nib.load(case_record[baseline_best_key]["local_pred_nifti_path"]).dataobj)).astype(LABEL_DTYPE_V2)
+    p_cand_b = np.rint(np.asarray(nib.load(case_record[candidate_best_key]["local_pred_nifti_path"]).dataobj)).astype(LABEL_DTYPE_V2)
+    p_cand_l = np.rint(np.asarray(nib.load(case_record[candidate_last_key]["local_pred_nifti_path"]).dataobj)).astype(LABEL_DTYPE_V2)
 
     focus_lbl = example_meta.get("focus_label")
     focus_pred_lbl = example_meta.get("focus_pred_label")
     if focus_lbl is not None and np.any(ref == int(focus_lbl)):
         x, y, z = select_focus_slice_coords(ref, focus_label=int(focus_lbl))
         focus_desc = f"Ref class {focus_lbl} ({LABEL_DEFINITIONS_V2[int(focus_lbl)].code})"
-    elif focus_pred_lbl is not None and np.any(p_m3e_b == int(focus_pred_lbl)):
-        x, y, z = select_focus_slice_coords(p_m3e_b, focus_label=int(focus_pred_lbl))
-        focus_desc = f"M3E_best FP class {focus_pred_lbl} ({LABEL_DEFINITIONS_V2[int(focus_pred_lbl)].code})"
+    elif focus_pred_lbl is not None and np.any(p_cand_b == int(focus_pred_lbl)):
+        x, y, z = select_focus_slice_coords(p_cand_b, focus_label=int(focus_pred_lbl))
+        focus_desc = f"{focus_pred_label_prefix} FP class {focus_pred_lbl} ({LABEL_DEFINITIONS_V2[int(focus_pred_lbl)].code})"
     else:
         x, y, z = select_focus_slice_coords(ref, focus_label=None)
         focus_desc = "Ref FG centroid"
@@ -554,17 +621,17 @@ def plot_m3e_matched_triplanar_v2(
             f"RC={r['RC']['pred_voxels']:,}v | Zero4={rec['all_four_zero_fg_voxels']:,}"
         )
 
-    ref_r = case_record["m3e_best"]["regions"]
+    ref_r = case_record[candidate_best_key]["regions"]
     rows = (
         (
             f"ROW 1: REFERENCE | NETC={ref_r['NETC']['ref_voxels']:,}v | "
             f"ET={ref_r['ET']['ref_voxels']:,}v | RC={ref_r['RC']['ref_voxels']:,}v | WT={ref_r['WT']['ref_voxels']:,}v",
             _views(ref),
-            "#38BDF8",
+            row_colors[0],
         ),
-        (_row_line("m3d_best", "ROW 2: M3D BEST (unweighted CE, ep 16)"), _views(p_m3d_b), "#94A3B8"),
-        (_row_line("m3e_best", "ROW 3: M3E BEST (NETC CE x5, ep 17)"), _views(p_m3e_b), "#34D399"),
-        (_row_line("m3e_last", "ROW 4: M3E LAST (NETC CE x5, ep 27)"), _views(p_m3e_l), "#F59E0B"),
+        (_row_line(baseline_best_key, baseline_row_prefix), _views(p_base_b), row_colors[1]),
+        (_row_line(candidate_best_key, candidate_best_row_prefix), _views(p_cand_b), row_colors[2]),
+        (_row_line(candidate_last_key, candidate_last_row_prefix), _views(p_cand_l), row_colors[3]),
     )
 
     fig, axes = plt.subplots(4, 3, figsize=(15.2, 18.2), dpi=160, facecolor="#0F172A")
@@ -589,7 +656,7 @@ def plot_m3e_matched_triplanar_v2(
     fig.text(
         0.50,
         0.980,
-        f"M3E vs. M3D Matched MRI Overlay — {cid} (Patient {pid})",
+        f"{header_prefix} Matched MRI Overlay — {cid} (Patient {pid})",
         ha="center",
         va="top",
         color="#FFFFFF",
@@ -622,6 +689,37 @@ def plot_m3e_matched_triplanar_v2(
         "focus_rule": focus_desc,
         "output_path": str(output_path),
     }
+
+
+def plot_m3e_matched_triplanar_v2(
+    *,
+    case_dir: Path,
+    case_record: Mapping[str, Any],
+    example_meta: Mapping[str, Any],
+    output_path: Path,
+) -> Dict[str, Any]:
+    """
+    Render matched 4-row native-space triplanar MRI overlay over T1c using
+    identical slices, orientation, BraTS-GLI 2024 colors, and legend:
+      Row 1: Reference (*-seg.nii)
+      Row 2: M3D best (unweighted CE, ep 16)
+      Row 3: M3E best (NETC-weighted CE (1,5,1,1,1), ep 17)
+      Row 4: M3E last (NETC-weighted CE (1,5,1,1,1), ep 27)
+    """
+    return _plot_matched_4row_triplanar_v2(
+        case_dir=case_dir,
+        case_record=case_record,
+        example_meta=example_meta,
+        output_path=output_path,
+        baseline_best_key="m3d_best",
+        candidate_best_key="m3e_best",
+        candidate_last_key="m3e_last",
+        baseline_row_prefix="ROW 2: M3D BEST (unweighted CE, ep 16)",
+        candidate_best_row_prefix="ROW 3: M3E BEST (NETC CE x5, ep 17)",
+        candidate_last_row_prefix="ROW 4: M3E LAST (NETC CE x5, ep 27)",
+        header_prefix="M3E vs. M3D",
+        focus_pred_label_prefix="M3E_best",
+    )
 
 
 __all__ = [
