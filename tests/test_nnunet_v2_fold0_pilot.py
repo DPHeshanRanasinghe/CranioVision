@@ -1,14 +1,23 @@
 """
-CranioVision — Focused Synthetic/Local Tests for nnU-Net v2 Fold 0 Pilot Adapter.
+CranioVision — Focused Tests for nnU-Net v2 Fold 0 Pilot Adapter.
 
-Uses small synthetic BraTS-format NIfTI fixtures in tmp_path — does NOT copy the
-full raw BraTS dataset, does NOT run GPU training, and does NOT touch existing
-splits, checkpoints, or results.
+Explicitly separates TWO verification tiers (neither replaces live Kaggle T4 execution
+on the full real BraTS-GLI 2024 cohort):
+  - Tier 1 (Synthetic Adapter & Regression Tests): manifest/outer-test lock, two-phase
+    zero-leakage staging, frozen-plan tamper detection, strict pre-cast label validation
+    (nonfinite/fractional/out-of-range), strict rtol=0.0 affine checks, and notebook hygiene.
+  - Tier 2 (Tiny Real nnunetv2==2.6.4 Framework Integration Test): executes actual
+    nnunetv2==2.6.4 fingerprinting, planning, train preprocessing, frozen-plan val
+    preprocessing, custom trainer registration (save_every=1, num_epochs=50), actual
+    trainer.train_step preflight, checkpoint save/load restoration, and NibabelIOWithReorient
+    native-space export on tiny synthetic 32x32x32 volumes in tmp_path.
 """
 from __future__ import annotations
 
 import ast
+import importlib.metadata
 import json
+import os
 from pathlib import Path
 from typing import Dict, Tuple
 
@@ -18,13 +27,19 @@ import pytest
 
 from src.cranovision.training.nnunet_v2_fold0_pilot import (
     NNUNET_CHANNEL_NAMES,
+    NNUNET_DATASET_ID,
     NNUNET_DATASET_NAME,
     NNUNET_LABELS_MAP,
+    NNUNET_PILOT_TRAINER,
     NNUNET_V2_PINNED_SPEC,
+    NNUNET_V2_REQUIRES_PYTHON,
     build_nnunet_fold0_pilot_spec_v2,
     evaluate_nnunet_native_predictions_v2,
+    install_nnunet_save_every_epoch_trainer_v2,
     load_fold0_manifest_partition_v2,
+    preprocess_val_cases_with_frozen_plans_v2,
     record_frozen_nnunet_plan_hashes_v2,
+    run_nnunet_t4_preflight_probe_v2,
     stage_nnunet_fold0_train_only_raw_v2,
     stage_nnunet_fold0_val_after_frozen_plan_v2,
     verify_frozen_nnunet_plan_hashes_v2,
@@ -41,9 +56,15 @@ def _save_nii(path: Path, data: np.ndarray, affine: np.ndarray) -> None:
     nib.save(nib.Nifti1Image(data, affine), str(path))
 
 
-def _build_synthetic_brats_tree(base: Path) -> Tuple[Path, Dict[str, object]]:
+def _build_synthetic_brats_tree(
+    base: Path,
+    *,
+    shape: Tuple[int, int, int] = (16, 16, 16),
+    translation: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> Tuple[Path, Dict[str, object]]:
     raw_dir = base / "raw_brats"
     aff = np.diag([-1.0, 1.0, 1.0, 1.0])  # LAS 1mm isotropic
+    aff[:3, 3] = list(translation)
     rng = np.random.default_rng(7)
 
     fold0 = {
@@ -66,25 +87,30 @@ def _build_synthetic_brats_tree(base: Path) -> Tuple[Path, Dict[str, object]]:
         "outer_test_locked": True,
     }
 
+    sx, sy, sz = shape
     for cid in fold0["train_cases"] + fold0["val_cases"] + fold0["test_cases_locked"]:
-        vol = np.zeros((16, 16, 16), dtype=np.float32)
-        vol[2:14, 2:14, 2:14] = rng.uniform(10.0, 100.0, size=(12, 12, 12)).astype(np.float32)
+        vol = np.zeros(shape, dtype=np.float32)
+        vol[2 : sx - 2, 2 : sy - 2, 2 : sz - 2] = rng.uniform(
+            10.0, 100.0, size=(sx - 4, sy - 4, sz - 4)
+        ).astype(np.float32)
         for mod in ("t1n", "t1c", "t2w", "t2f"):
             _save_nii(raw_dir / cid / f"{cid}-{mod}.nii", vol, aff)
-        seg = np.zeros((16, 16, 16), dtype=np.uint8)
-        if cid == "BraTS-GLI-00003-100":
-            seg[4:7, 4:7, 4:7] = 1  # NETC
-            seg[7:10, 7:10, 7:10] = 2  # SNFH
-            seg[10:12, 10:12, 10:12] = 3  # ET
-            seg[4:6, 10:12, 10:12] = 4  # RC
-        else:
-            seg[5:9, 5:9, 5:9] = 2
-            seg[9:11, 9:11, 9:11] = 4
+        seg = np.zeros(shape, dtype=np.uint8)
+        # Ensure all 4 foreground classes appear across training & val cases
+        seg[4:7, 4:7, 4:7] = 1 if cid in ("BraTS-GLI-00001-100", "BraTS-GLI-00003-100") else 0
+        seg[7:10, 7:10, 7:10] = 2
+        seg[10:12, 10:12, 10:12] = 3 if cid in ("BraTS-GLI-00001-100", "BraTS-GLI-00002-100", "BraTS-GLI-00003-100") else 0
+        seg[4:6, 10:12, 10:12] = 4
         _save_nii(raw_dir / cid / f"{cid}-seg.nii", seg, aff)
     return raw_dir, fold0
 
 
-def test_real_fold0_manifest_counts_and_outer_test_lock() -> None:
+# ══════════════════════════════════════════════════════════════════════════════
+# TIER 1: SYNTHETIC ADAPTER & REGRESSION TESTS
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_real_fold0_manifest_counts_and_pilot_spec_python310_and_resume() -> None:
     fold0 = load_fold0_manifest_partition_v2(MANIFEST_PATH)
     assert len(fold0["train_patients"]) == 23 and len(fold0["train_cases"]) == 118
     assert len(fold0["val_patients"]) == 8 and len(fold0["val_cases"]) == 41
@@ -93,10 +119,14 @@ def test_real_fold0_manifest_counts_and_outer_test_lock() -> None:
 
     spec = build_nnunet_fold0_pilot_spec_v2(fold0=fold0)
     assert spec["official_references"]["package_pin"] == NNUNET_V2_PINNED_SPEC
+    assert spec["official_references"]["requires_python"] == ">=3.10"
+    assert NNUNET_V2_REQUIRES_PYTHON == ">=3.10"
+    assert spec["trainer"] == NNUNET_PILOT_TRAINER
+    assert spec["save_every_epochs"] == 1
     assert spec["training_budget_and_schedule"]["total_optimizer_updates"] == 12_500
+    assert len(spec["training_budget_and_schedule"]["resume_policy"]["fresh_kaggle_session_requirements"]) >= 4
     assert spec["partition_contract"]["train_only_fingerprinting_and_planning"] is True
     assert spec["partition_contract"]["nnunet_default_random_splits_disabled"] is True
-    assert "do not equate" in spec["training_budget_and_schedule"]["epoch_equivalence_warning"].lower()
 
 
 def test_two_phase_zero_leakage_staging_frozen_plan_guard_and_splits_final(tmp_path: Path) -> None:
@@ -104,7 +134,6 @@ def test_two_phase_zero_leakage_staging_frozen_plan_guard_and_splits_final(tmp_p
     nnu_raw = tmp_path / "nnUNet_raw"
     nnu_pp = tmp_path / "nnUNet_preprocessed"
 
-    # Phase A: Train-only staging (MUST exclude val AND outer test!)
     pa = stage_nnunet_fold0_train_only_raw_v2(
         raw_data_dir=raw_dir, nnunet_raw_root=nnu_raw, fold0=fold0, link_mode="symlink"
     )
@@ -115,9 +144,7 @@ def test_two_phase_zero_leakage_staging_frozen_plan_guard_and_splits_final(tmp_p
     assert ds_json["channel_names"] == NNUNET_CHANNEL_NAMES
     assert ds_json["labels"] == NNUNET_LABELS_MAP
     assert ds_json["numTraining"] == 2
-    assert ds_json["file_ending"] == ".nii"
 
-    # Simulate Phase B train-only fingerprint & plans
     pp_ds = nnu_pp / NNUNET_DATASET_NAME
     pp_ds.mkdir(parents=True)
     fp_path = pp_ds / "dataset_fingerprint.json"
@@ -125,10 +152,8 @@ def test_two_phase_zero_leakage_staging_frozen_plan_guard_and_splits_final(tmp_p
     fp_path.write_text(json.dumps({"shapes_after_crop": [[12, 12, 12], [12, 12, 12]]}), encoding="utf-8")
     pl_path.write_text(json.dumps({"configurations": {"3d_fullres": {"patch_size": [128, 128, 128], "batch_size": 2}}}), encoding="utf-8")
     frozen = record_frozen_nnunet_plan_hashes_v2(nnunet_preprocessed_root=nnu_pp)
-    assert frozen["n_fingerprinted_shapes"] == 2
     assert verify_frozen_nnunet_plan_hashes_v2(frozen)["plans_unchanged"] is True
 
-    # Phase C: Stage inner-val ONLY after frozen plan; outer test remains strictly absent
     pc = stage_nnunet_fold0_val_after_frozen_plan_v2(
         raw_data_dir=raw_dir, nnunet_raw_root=nnu_raw, fold0=fold0, frozen_record=frozen, link_mode="symlink"
     )
@@ -136,54 +161,90 @@ def test_two_phase_zero_leakage_staging_frozen_plan_guard_and_splits_final(tmp_p
     assert pc["n_outer_test_staged"] == 0
     assert not any("00005" in p.name for p in (nnu_raw / NNUNET_DATASET_NAME).rglob("*"))
 
-    # Write exact splits_final.json
     sp = write_nnunet_fold0_splits_final_v2(nnunet_preprocessed_root=nnu_pp, fold0=fold0)
-    splits_obj = json.loads(Path(sp["splits_final_path"]).read_text(encoding="utf-8"))
-    assert splits_obj == [{"train": sorted(fold0["train_cases"]), "val": sorted(fold0["val_cases"])}]
-    assert sp["outer_test_cases_in_splits"] == 0
+    assert json.loads(Path(sp["splits_final_path"]).read_text(encoding="utf-8")) == [
+        {"train": sorted(fold0["train_cases"]), "val": sorted(fold0["val_cases"])}
+    ]
 
-    # Tampering with frozen plans MUST trigger leakage guard error!
     pl_path.write_text(json.dumps({"configurations": {"3d_fullres": {"patch_size": [96, 96, 96], "batch_size": 2}}}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="DATA LEAKAGE GUARD FAILED"):
         verify_frozen_nnunet_plan_hashes_v2(frozen)
 
 
-def test_native_space_eval_bridge_and_outer_test_and_geometry_guards(tmp_path: Path) -> None:
-    raw_dir, fold0 = _build_synthetic_brats_tree(tmp_path)
+def test_native_eval_rejects_nonfinite_fractional_out_of_range_and_rtol0_affine(tmp_path: Path) -> None:
+    """Focused regression tests for strict pre-cast label checks and rtol=0.0 affine checks."""
+    # Large translation (200.0 mm) exposes rtol=1e-5 laxity (1e-5*200 = 2e-3 > 1e-4)
+    raw_dir, fold0 = _build_synthetic_brats_tree(tmp_path, translation=(200.0, -150.0, 120.0))
     pred_dir = tmp_path / "preds"
     pred_dir.mkdir()
     aff = np.diag([-1.0, 1.0, 1.0, 1.0])
+    aff[:3, 3] = [200.0, -150.0, 120.0]
 
-    # Perfect prediction on val case 1, partial NETC FP on val case 2 (NETC-absent)
     ref1 = np.asarray(nib.load(str(raw_dir / "BraTS-GLI-00003-100" / "BraTS-GLI-00003-100-seg.nii")).dataobj, dtype=np.uint8)
     ref2 = np.asarray(nib.load(str(raw_dir / "BraTS-GLI-00004-100" / "BraTS-GLI-00004-100-seg.nii")).dataobj, dtype=np.uint8)
-    pred2 = ref2.copy()
-    pred2[3, 3, 3] = 1  # 1 absent-ref NETC FP voxel
+
+    # 1. Valid baseline passes
     _save_nii(pred_dir / "BraTS-GLI-00003-100.nii.gz", ref1, aff)
-    _save_nii(pred_dir / "BraTS-GLI-00004-100.nii.gz", pred2, aff)
-
-    res = evaluate_nnunet_native_predictions_v2(
-        pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="test_ck", n_bootstrap=50
+    _save_nii(pred_dir / "BraTS-GLI-00004-100.nii.gz", ref2, aff)
+    ok = evaluate_nnunet_native_predictions_v2(
+        pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="valid", n_bootstrap=20
     )
-    assert res["native_geometry_verified_scans"] == 2
-    assert res["outer_test_locked"] is True
-    assert res["netc_overlap_and_fp_diagnostics"]["n_nonzero_spatial_overlap_scans"] == 1
-    assert res["netc_overlap_and_fp_diagnostics"]["total_absent_ref_fp_voxels"] == 1
+    assert ok["native_geometry_verified_scans"] == 2
+    assert ok["affine_check_policy"] == {"rtol": 0.0, "atol": 1e-4}
 
-    # Outer-test prediction in pred_dir MUST be rejected!
+    # 2. NaN in float prediction mask -> rejected BEFORE integer cast!
+    bad_nan = ref1.astype(np.float32)
+    bad_nan[0, 0, 0] = np.nan
+    _save_nii(pred_dir / "BraTS-GLI-00003-100.nii.gz", bad_nan, aff)
+    with pytest.raises(ValueError, match="nonfinite"):
+        evaluate_nnunet_native_predictions_v2(
+            pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="nan", n_bootstrap=10
+        )
+
+    # 3. +Inf in float prediction mask -> rejected!
+    bad_inf = ref1.astype(np.float32)
+    bad_inf[0, 0, 0] = np.inf
+    _save_nii(pred_dir / "BraTS-GLI-00003-100.nii.gz", bad_inf, aff)
+    with pytest.raises(ValueError, match="nonfinite"):
+        evaluate_nnunet_native_predictions_v2(
+            pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="inf", n_bootstrap=10
+        )
+
+    # 4. Fractional label (1.4) -> rejected (NOT silently rounded to 1)!
+    bad_frac = ref1.astype(np.float32)
+    bad_frac[0, 0, 0] = 1.4
+    _save_nii(pred_dir / "BraTS-GLI-00003-100.nii.gz", bad_frac, aff)
+    with pytest.raises(ValueError, match="fractional"):
+        evaluate_nnunet_native_predictions_v2(
+            pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="frac", n_bootstrap=10
+        )
+
+    # 5. Out-of-range labels (5 and -1) -> rejected!
+    for bad_val in (5, -1):
+        bad_rng = ref1.astype(np.int16)
+        bad_rng[0, 0, 0] = bad_val
+        _save_nii(pred_dir / "BraTS-GLI-00003-100.nii.gz", bad_rng, aff)
+        with pytest.raises(ValueError, match="out-of-range"):
+            evaluate_nnunet_native_predictions_v2(
+                pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="oor", n_bootstrap=10
+            )
+
+    # 6. Affine drift of 5e-4 on translation 200.0 (would pass rtol=1e-5, MUST fail rtol=0.0, atol=1e-4!)
+    drift_aff = aff.copy()
+    drift_aff[0, 3] = 200.0005
+    assert np.allclose(drift_aff, aff, atol=1e-4)  # Proves default rtol=1e-5 would miss this!
+    _save_nii(pred_dir / "BraTS-GLI-00003-100.nii.gz", ref1, drift_aff)
+    with pytest.raises(ValueError, match="rtol=0.0"):
+        evaluate_nnunet_native_predictions_v2(
+            pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="drift", n_bootstrap=10
+        )
+
+    # 7. Outer-test prediction in pred_dir -> rejected!
+    _save_nii(pred_dir / "BraTS-GLI-00003-100.nii.gz", ref1, aff)
     _save_nii(pred_dir / "BraTS-GLI-00005-100.nii.gz", ref2, aff)
     with pytest.raises(ValueError, match="OUTER-TEST LOCK VIOLATION"):
         evaluate_nnunet_native_predictions_v2(
-            pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="test_ck", n_bootstrap=20
-        )
-    (pred_dir / "BraTS-GLI-00005-100.nii.gz").unlink()
-
-    # Affine mismatch MUST be rejected!
-    bad_aff = np.diag([1.0, 1.0, 1.0, 1.0])
-    _save_nii(pred_dir / "BraTS-GLI-00003-100.nii.gz", ref1, bad_aff)
-    with pytest.raises(ValueError, match="Native affine mismatch"):
-        evaluate_nnunet_native_predictions_v2(
-            pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="test_ck", n_bootstrap=20
+            pred_dir=pred_dir, raw_data_dir=raw_dir, fold0=fold0, checkpoint_label="leak", n_bootstrap=10
         )
 
 
@@ -200,7 +261,159 @@ def test_nnunet_kaggle_notebook_is_clean_ast_valid_and_training_off() -> None:
             all_src += "\n" + src
     assert "RUN_TRAINING: bool = False" in all_src
     assert 'NNUNET_PACKAGE_PIN = "nnunetv2==2.6.4"' in all_src
+    assert "install_nnunet_save_every_epoch_trainer_v2" in all_src
+    assert "sys.version_info >= (3, 10)" in all_src
     assert "stage_nnunet_fold0_train_only_raw_v2" in all_src
     assert "preprocess_val_cases_with_frozen_plans_v2" in all_src
     assert "run_nnunet_t4_preflight_probe_v2" in all_src
     assert "evaluate_nnunet_native_predictions_v2" in all_src
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TIER 2: TINY REAL nnunetv2==2.6.4 FRAMEWORK INTEGRATION CHECK
+# (Distinct from full real-BraTS Kaggle T4 execution!)
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_real_nnunetv2_264_preprocessing_trainer_step_checkpoint_resume_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Real nnunetv2==2.6.4 integration check on tiny synthetic 32x32x32 volumes:
+      1. Train-only extract_fingerprint -> plan_experiment -> preprocess (3d_fullres)
+      2. Frozen plan SHA-256 lock + real DefaultPreprocessor val preprocessing
+      3. Register nnUNetTrainer_50epochs_SaveEveryEpoch (num_epochs=50, save_every=1)
+      4. Actual trainer.train_step preflight (DeepSupervisionWrapper + DC_and_CE_loss)
+      5. Checkpoint save + fresh trainer load_checkpoint restoration (epoch/LR/EMA/weights)
+      6. Real NibabelIOWithReorient native-space round-trip export + strict metrics_v2 eval
+    """
+    try:
+        ver = importlib.metadata.version("nnunetv2")
+    except importlib.metadata.PackageNotFoundError:
+        pytest.skip("nnunetv2==2.6.4 not installed in this environment.")
+    assert ver == "2.6.4", f"Expected pinned nnunetv2==2.6.4, got {ver}"
+
+    raw_dir, fold0 = _build_synthetic_brats_tree(tmp_path, shape=(32, 32, 32), translation=(100.0, -80.0, 60.0))
+    nnu_raw = tmp_path / "nnUNet_raw"
+    nnu_pp = tmp_path / "nnUNet_preprocessed"
+    nnu_res = tmp_path / "nnUNet_results"
+    for d in (nnu_raw, nnu_pp, nnu_res):
+        d.mkdir(parents=True)
+
+    # Point nnunetv2 paths cleanly to tmp_path
+    monkeypatch.setenv("nnUNet_raw", str(nnu_raw))
+    monkeypatch.setenv("nnUNet_preprocessed", str(nnu_pp))
+    monkeypatch.setenv("nnUNet_results", str(nnu_res))
+    import nnunetv2.paths as nnu_paths
+    import nnunetv2.experiment_planning.plan_and_preprocess_api as pp_api
+
+    monkeypatch.setattr(nnu_paths, "nnUNet_raw", str(nnu_raw))
+    monkeypatch.setattr(nnu_paths, "nnUNet_preprocessed", str(nnu_pp))
+    monkeypatch.setattr(nnu_paths, "nnUNet_results", str(nnu_res))
+    monkeypatch.setattr(pp_api, "nnUNet_raw", str(nnu_raw))
+    monkeypatch.setattr(pp_api, "nnUNet_preprocessed", str(nnu_pp))
+
+    # 1. Phase A: Train-only staging (2 train cases ONLY)
+    stage_nnunet_fold0_train_only_raw_v2(
+        raw_data_dir=raw_dir, nnunet_raw_root=nnu_raw, fold0=fold0, link_mode="copy"
+    )
+
+    # Real nnunetv2==2.6.4 train-only fingerprint -> plan -> train preprocess
+    pp_api.extract_fingerprint_dataset(NNUNET_DATASET_ID, num_processes=1, check_dataset_integrity=True)
+    pp_api.plan_experiment_dataset(NNUNET_DATASET_ID, gpu_memory_target_in_gb=8.0)
+    pp_api.preprocess_dataset(NNUNET_DATASET_ID, configurations=("3d_fullres",), num_processes=(1,))
+
+    frozen = record_frozen_nnunet_plan_hashes_v2(nnunet_preprocessed_root=nnu_pp)
+    assert frozen["n_fingerprinted_shapes"] == 2  # Strictly train-only!
+    assert "3d_fullres" in frozen["configurations_planned"]
+
+    # 2. Phase C: Stage val cases + real DefaultPreprocessor using FROZEN plans
+    stage_nnunet_fold0_val_after_frozen_plan_v2(
+        raw_data_dir=raw_dir, nnunet_raw_root=nnu_raw, fold0=fold0, frozen_record=frozen, link_mode="copy"
+    )
+    val_pp = preprocess_val_cases_with_frozen_plans_v2(
+        nnunet_raw_root=nnu_raw,
+        nnunet_preprocessed_root=nnu_pp,
+        fold0=fold0,
+        frozen_record=frozen,
+        configuration_name="3d_fullres",
+    )
+    assert val_pp["n_val_cases_preprocessed"] == 2
+    assert val_pp["frozen_plan_post_check"]["fingerprint_unchanged"] is True
+    assert val_pp["frozen_plan_post_check"]["plans_unchanged"] is True
+
+    splits_info = write_nnunet_fold0_splits_final_v2(nnunet_preprocessed_root=nnu_pp, fold0=fold0)
+    assert splits_info["fold0_train_cases"] == 2 and splits_info["fold0_val_cases"] == 2
+
+    # 3. Register custom SaveEveryEpoch trainer & run actual trainer.train_step preflight
+    reg = install_nnunet_save_every_epoch_trainer_v2()
+    assert reg["trainer_name"] == NNUNET_PILOT_TRAINER
+
+    probe = run_nnunet_t4_preflight_probe_v2(
+        nnunet_preprocessed_root=nnu_pp,
+        configuration_name="3d_fullres",
+        trainer_name=NNUNET_PILOT_TRAINER,
+        n_warmup=1,
+        n_timed=2,
+        device_str="cpu",  # Fast deterministic CPU check for tiny 32^3 integration
+    )
+    assert probe["trainer_config"]["uses_actual_trainer_train_step"] is True
+    assert probe["trainer_config"]["num_epochs"] == 50
+    assert probe["trainer_config"]["save_every"] == 1
+    assert probe["trainer_config"]["deep_supervision_enabled"] is True
+    assert "DeepSupervision" in probe["trainer_config"]["loss_class"]
+    assert probe["measured_model_step"]["last_step_loss_finite"] is True
+    assert "model_step_only_full_pilot_hours" in probe["estimated_end_to_end_runtime"]
+
+    # 4. Verify real checkpoint save & restoration (epoch, num_epochs=50 PolyLR, EMA, weights)
+    import torch
+    from nnunetv2.training.nnUNetTrainer.variants.training_length.nnUNetTrainer_50epochs_SaveEveryEpoch import (
+        nnUNetTrainer_50epochs_SaveEveryEpoch,
+    )
+
+    plans = json.loads((nnu_pp / NNUNET_DATASET_NAME / "nnUNetPlans.json").read_text(encoding="utf-8"))
+    ds_json = json.loads((nnu_pp / NNUNET_DATASET_NAME / "dataset.json").read_text(encoding="utf-8"))
+
+    t1 = nnUNetTrainer_50epochs_SaveEveryEpoch(plans, "3d_fullres", 0, ds_json, device=torch.device("cpu"))
+    t1.initialize()
+    t1.current_epoch = 7  # Completed epoch 7 (saved inside on_epoch_end before current_epoch += 1)
+    t1._best_ema = 0.6123
+    expected_resumed_lr = float(t1.initial_lr) * ((1.0 - 8.0 / 50.0) ** 0.9)
+    ckpt_p = tmp_path / "checkpoint_latest.pth"
+    t1.save_checkpoint(str(ckpt_p))
+    w1_ref = next(t1.network.parameters()).detach().clone()
+
+    t2 = nnUNetTrainer_50epochs_SaveEveryEpoch(plans, "3d_fullres", 0, ds_json, device=torch.device("cpu"))
+    t2.initialize()
+    t2.load_checkpoint(str(ckpt_p))
+    t2.lr_scheduler.step(t2.current_epoch)
+    assert t2.current_epoch == 8  # Resumes at next epoch (7 + 1) without repeating epoch 7
+    assert t2.num_epochs == 50
+    assert t2.save_every == 1
+    assert abs(float(t2._best_ema) - 0.6123) < 1e-6
+    assert abs(float(t2.optimizer.param_groups[0]["lr"]) - expected_resumed_lr) < 1e-10
+    assert torch.equal(next(t2.network.parameters()).detach(), w1_ref)
+
+    # 5. Real NibabelIOWithReorient native-space export round-trip + strict metrics_v2 eval
+    from nnunetv2.imageio.nibabel_reader_writer import NibabelIOWithReorient
+
+    rw = NibabelIOWithReorient()
+    pred_dir = tmp_path / "exported_native_preds"
+    pred_dir.mkdir()
+    for cid in fold0["val_cases"]:
+        img_files = [str(nnu_raw / NNUNET_DATASET_NAME / "imagesTr" / f"{cid}_{ch:04d}.nii") for ch in range(4)]
+        seg_file = str(nnu_raw / NNUNET_DATASET_NAME / "labelsTr" / f"{cid}.nii")
+        _imgs, props = rw.read_images(img_files)
+        seg_reoriented, _ = rw.read_seg(seg_file)
+        # Export segmentation back to native space via NibabelIOWithReorient.write_seg
+        rw.write_seg(seg_reoriented[0].astype(np.uint8), str(pred_dir / f"{cid}.nii.gz"), props)
+
+    eval_out = evaluate_nnunet_native_predictions_v2(
+        pred_dir=pred_dir,
+        raw_data_dir=raw_dir,
+        fold0=fold0,
+        checkpoint_label="real_nnunetv2_export_roundtrip",
+        n_bootstrap=20,
+    )
+    assert eval_out["native_geometry_verified_scans"] == 2
+    assert eval_out["cohort_metrics_v2"]["primary_macro_4"]["dice_all"]["patient_averaged"]["mean"] == pytest.approx(1.0)

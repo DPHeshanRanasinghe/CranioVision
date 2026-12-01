@@ -17,12 +17,19 @@ and preprocessing code:
          fingerprint and plan hashes are bit-identical before and after.
       4. Write deterministic ``splits_final.json`` matching Fold 0 exactly so
          nnU-Net's default random 5-fold splitting is NEVER used.
-  - Native-space evaluation bridge:
-      Validates exact native geometry restoration (shape, affine, orientation,
-      integer labels 0..4) and evaluates predictions with CranioVision's exact
-      ``metrics_v2`` (patient-averaged Macro-4 All/Present-Ref, 4-state empty-case
-      handling, NETC spatial overlap vs within-scan/absent-scan FP, ET/RC empty-ref
-      FPs, and all-four-zero background FG).
+  - Resumable 50-epoch pilot trainer:
+      Registers ``nnUNetTrainer_50epochs_SaveEveryEpoch`` (``num_epochs=50``,
+      ``save_every=1``), preserving the exact 50-epoch PolyLR horizon while saving
+      a resumable ``checkpoint_latest.pth`` after every completed epoch.
+  - Actual trainer-step preflight:
+      Runs ``trainer.train_step(batch)`` with configured deep supervision,
+      ``DC_and_CE_loss``, AMP, gradient clipping, and optimizer, separating
+      measured model-step timing from rough end-to-end runtime estimates.
+  - Strict native-space evaluation bridge:
+      Rejects nonfinite, fractional, and out-of-range labels BEFORE integer
+      conversion, validates native affines with ``rtol=0.0`` and declared
+      ``atol=1e-4``, enforces outer-test lock, and evaluates with CranioVision's
+      exact ``metrics_v2``.
 
 Official nnU-Net v2 Citations:
   - Isensee et al., Nature Methods 18, 203-211 (2021),
@@ -30,7 +37,8 @@ Official nnU-Net v2 Citations:
   - Isensee et al., "nnU-Net Revisited: A Call for Rigorous Validation in 3D Medical
     Image Segmentation", MICCAI 2024, https://arxiv.org/abs/2404.09556
   - Repository & Docs: https://github.com/MIC-DKFZ/nnUNet
-  - Pinned PyPI package: nnunetv2==2.6.4 (https://pypi.org/project/nnunetv2/2.6.4/)
+  - Pinned PyPI package: nnunetv2==2.6.4 (https://pypi.org/project/nnunetv2/2.6.4/,
+    Requires-Python >=3.10, torch>=2.1.2, !=2.9.*)
 """
 from __future__ import annotations
 
@@ -47,30 +55,29 @@ import nibabel as nib
 import numpy as np
 from nibabel.orientations import aff2axcodes
 
-from ..data.labels_v2 import LABEL_DEFINITIONS_V2, validate_raw_labels
+from ..data.labels_v2 import validate_raw_labels
 from ..data.preprocessing_v2 import MODALITY_ORDER_V2, load_verified_manifest_v2
 from .metrics_v2 import (
-    ALL_REPORTED_REGIONS_V2,
-    CASE_STATE_BOTH_EMPTY,
-    CASE_STATE_BOTH_PRESENT,
-    CASE_STATE_FN_EMPTY_PRED,
-    CASE_STATE_FP_EMPTY_REF,
     DEFAULT_HD95_PENALTY_MM,
     aggregate_cohort_metrics_v2,
     evaluate_case_v2,
 )
 
-NNUNET_PILOT_ADAPTER_VERSION = "cranovision_nnunet_v2_fold0_pilot_v1.0.0"
+NNUNET_PILOT_ADAPTER_VERSION = "cranovision_nnunet_v2_fold0_pilot_v1.1.0"
 NNUNET_V2_PINNED_SPEC = "nnunetv2==2.6.4"
+NNUNET_V2_REQUIRES_PYTHON = ">=3.10"
 NNUNET_DATASET_ID = 501
 NNUNET_DATASET_NAME = f"Dataset{NNUNET_DATASET_ID:03d}_CranioVisionBraTSF0"
-NNUNET_PILOT_TRAINER = "nnUNetTrainer_50epochs"
+NNUNET_PILOT_TRAINER = "nnUNetTrainer_50epochs_SaveEveryEpoch"
+NNUNET_PILOT_BASE_TRAINER = "nnUNetTrainer_50epochs"
 NNUNET_PILOT_CONFIG = "3d_fullres"
 NNUNET_PILOT_PLANNER = "ExperimentPlanner"
 NNUNET_T4_GPU_MEMORY_TARGET_GB = 12.0
 
 NNUNET_OFFICIAL_REFERENCES: Dict[str, Any] = {
     "package_pin": NNUNET_V2_PINNED_SPEC,
+    "requires_python": NNUNET_V2_REQUIRES_PYTHON,
+    "requires_torch": "torch>=2.1.2,!=2.9.*",
     "pypi_url": "https://pypi.org/project/nnunetv2/2.6.4/",
     "github_repo": "https://github.com/MIC-DKFZ/nnUNet",
     "docs_dataset_format": "https://github.com/MIC-DKFZ/nnUNet/blob/master/documentation/dataset_format.md",
@@ -95,6 +102,72 @@ NNUNET_LABELS_MAP: Dict[str, int] = {
     "ET": 3,
     "RC": 4,
 }
+
+_CUSTOM_TRAINER_SOURCE = '''"""CranioVision custom nnU-Net v2 trainer: 50-epoch horizon with per-epoch checkpoint_latest.pth."""
+import torch
+from nnunetv2.training.nnUNetTrainer.variants.training_length.nnUNetTrainer_Xepochs import (
+    nnUNetTrainer_50epochs,
+)
+
+
+class nnUNetTrainer_50epochs_SaveEveryEpoch(nnUNetTrainer_50epochs):
+    """
+    Preserves nnUNetTrainer_50epochs (num_epochs=50, 250 iter/ep, PolyLR over 50 epochs)
+    while setting save_every=1 so checkpoint_latest.pth is written after every completed
+    epoch (epochs 0..48) for reliable Kaggle fresh-session --c resume.
+    """
+
+    def __init__(
+        self,
+        plans: dict,
+        configuration: str,
+        fold: int,
+        dataset_json: dict,
+        device: torch.device = torch.device("cuda"),
+    ):
+        super().__init__(plans, configuration, fold, dataset_json, device)
+        self.num_epochs = 50
+        self.save_every = 1
+'''
+
+
+def install_nnunet_save_every_epoch_trainer_v2() -> Dict[str, Any]:
+    """
+    Idempotently install ``nnUNetTrainer_50epochs_SaveEveryEpoch`` into the active
+    ``nnunetv2`` package's ``variants/training_length/`` directory so both
+    ``nnUNetv2_train -tr nnUNetTrainer_50epochs_SaveEveryEpoch`` and
+    ``nnUNetv2_predict -tr nnUNetTrainer_50epochs_SaveEveryEpoch`` discover it via
+    ``recursive_find_python_class``.
+    """
+    import importlib
+    import nnunetv2
+    from nnunetv2.utilities.find_class_by_name import recursive_find_python_class
+
+    pkg_root = Path(nnunetv2.__file__).resolve().parent
+    target_path = (
+        pkg_root
+        / "training"
+        / "nnUNetTrainer"
+        / "variants"
+        / "training_length"
+        / f"{NNUNET_PILOT_TRAINER}.py"
+    )
+    if not target_path.is_file() or target_path.read_text(encoding="utf-8") != _CUSTOM_TRAINER_SOURCE:
+        target_path.write_text(_CUSTOM_TRAINER_SOURCE, encoding="utf-8")
+        importlib.invalidate_caches()
+
+    cls = recursive_find_python_class(
+        str(pkg_root / "training" / "nnUNetTrainer"),
+        NNUNET_PILOT_TRAINER,
+        current_module="nnunetv2.training.nnUNetTrainer",
+    )
+    if cls is None:
+        raise RuntimeError(f"Failed to register/discover {NNUNET_PILOT_TRAINER} under {pkg_root}")
+    return {
+        "trainer_name": NNUNET_PILOT_TRAINER,
+        "installed_path": str(target_path),
+        "discovered_class": f"{cls.__module__}.{cls.__name__}",
+    }
 
 
 def _sha256_file(path: Path) -> str:
@@ -198,7 +271,6 @@ def load_fold0_manifest_partition_v2(
 
     case_to_patient: Dict[str, str] = {}
     for cid in train_cases + val_cases + test_cases:
-        # BraTS-GLI-XXXXX-YYY -> BraTS-GLI-XXXXX
         parts = cid.rsplit("-", 1)
         case_to_patient[cid] = parts[0] if len(parts) == 2 else cid
 
@@ -287,7 +359,6 @@ def stage_nnunet_fold0_train_only_raw_v2(
     }
     (ds_dir / "dataset.json").write_text(json.dumps(dataset_json, indent=2), encoding="utf-8")
 
-    # Verify zero val or outer-test presence
     staged_labels = {p.name[:-len(file_ending)] for p in labels_tr.iterdir() if p.is_file() or p.is_symlink()}
     assert staged_labels == set(train_cases)
     assert len(staged_labels & val_set) == 0
@@ -369,9 +440,9 @@ def stage_nnunet_fold0_val_after_frozen_plan_v2(
     """
     Phase C (Post-freeze inner-validation staging):
     Verify train-only plan hashes are frozen, then stage ONLY the 41 Fold 0
-    inner-validation scans into ``imagesTr`` / ``labelsTr`` (for nnU-Net trainer
-    validation & final validation export) plus a clean ``imagesVal_fold0/`` folder
-    for ``nnUNetv2_predict``. Outer-test cases remain strictly absent.
+    inner-validation scans into ``imagesTr`` / ``labelsTr`` plus a clean
+    ``imagesVal_fold0/`` folder for ``nnUNetv2_predict``. Outer-test cases remain
+    strictly absent.
     """
     verify_frozen_nnunet_plan_hashes_v2(frozen_record)
 
@@ -462,10 +533,9 @@ def preprocess_val_cases_with_frozen_plans_v2(
     dataset_name: str = NNUNET_DATASET_NAME,
     configuration_name: str = NNUNET_PILOT_CONFIG,
     plans_filename: str = "nnUNetPlans.json",
-    num_processes: int = 2,
 ) -> Dict[str, Any]:
     """
-    Preprocess ONLY the 41 Fold 0 inner-validation cases using nnU-Net v2's
+    Preprocess ONLY the Fold 0 inner-validation cases using nnU-Net v2's
     ``DefaultPreprocessor`` driven strictly by the frozen training plans
     (``nnUNetPlans.json``). Never calls fingerprint extraction or planning.
     Asserts fingerprint and plan SHA-256 hashes remain bit-identical afterward.
@@ -481,7 +551,6 @@ def preprocess_val_cases_with_frozen_plans_v2(
     config_manager = plans_manager.get_configuration(configuration_name)
     out_dir = ds_pp / config_manager.data_identifier
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Also keep preprocessed dataset.json synchronized for nnUNetTrainer
     (ds_pp / "dataset.json").write_text(json.dumps(dataset_json, indent=2), encoding="utf-8")
 
     file_ending = str(dataset_json["file_ending"])
@@ -505,7 +574,7 @@ def preprocess_val_cases_with_frozen_plans_v2(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 3. KAGGLE T4 FEASIBILITY PILOT SPEC & LIVE PREFLIGHT PROBE
+# 3. KAGGLE T4 FEASIBILITY PILOT SPEC & ACTUAL TRAINER-STEP PREFLIGHT PROBE
 # ══════════════════════════════════════════════════════════════════════════════
 
 
@@ -528,16 +597,19 @@ def build_nnunet_fold0_pilot_spec_v2(
         "configuration": NNUNET_PILOT_CONFIG,
         "planner": NNUNET_PILOT_PLANNER,
         "trainer": trainer_name,
+        "base_trainer": NNUNET_PILOT_BASE_TRAINER,
+        "save_every_epochs": 1,
         "gpu_memory_target_gb": float(gpu_memory_target_gb),
         "target_hardware": "Kaggle NVIDIA Tesla T4 (15 GB VRAM, ~9-12 h session ceiling, 20 GB /kaggle/working)",
         "package_requirements": [
             NNUNET_V2_PINNED_SPEC,
-            "torch>=2.1.2 (preserve Kaggle preinstalled CUDA wheel)",
+            f"Python {NNUNET_V2_REQUIRES_PYTHON}",
+            "torch>=2.1.2,!=2.9.* (preserve Kaggle preinstalled CUDA wheel)",
             "nibabel",
-            "SimpleITK",
-            "scipy",
-            "pandas",
-            "matplotlib",
+            "SimpleITK>=2.2.1",
+            "batchgeneratorsv2>=0.3.0",
+            "acvl-utils<0.3,>=0.2.3",
+            "blosc2>=3.0.0b1",
         ],
         "storage_estimate_gb": {
             "nnUNet_raw_symlinks": 0.005,
@@ -580,10 +652,24 @@ def build_nnunet_fold0_pilot_spec_v2(
                 "M3E's exact native-space patient-averaged Macro-4 selection). Both checkpoint_best.pth and "
                 "checkpoint_final.pth are evaluated and reported separately in CranioVision metrics_v2."
             ),
-            "resume_policy": (
-                f"Resume interrupted sessions with `nnUNetv2_train {NNUNET_DATASET_ID} {NNUNET_PILOT_CONFIG} 0 "
-                f"-tr {trainer_name} --c` after attaching the prior nnUNet_preprocessed & nnUNet_results directories."
-            ),
+            "resume_policy": {
+                "checkpoint_cadence": (
+                    "Custom subclass nnUNetTrainer_50epochs_SaveEveryEpoch sets save_every=1 while preserving "
+                    "num_epochs=50 (PolyLR over 50 epochs), writing checkpoint_latest.pth after every completed "
+                    "epoch (epochs 0..48) and checkpoint_final.pth at epoch 49."
+                ),
+                "command": (
+                    f"nnUNetv2_train {NNUNET_DATASET_ID} {NNUNET_PILOT_CONFIG} 0 "
+                    f"-tr {trainer_name} --c"
+                ),
+                "fresh_kaggle_session_requirements": [
+                    "1. Attach read-only BraTS raw dataset and re-run Phase A+C symlinks into writable nnUNet_raw/.",
+                    "2. Copy/restore prior nnUNet_preprocessed/Dataset501_CranioVisionBraTSF0/ (including frozen dataset_fingerprint.json, nnUNetPlans.json, cranovision_frozen_train_plan_hashes.json, splits_final.json, and 3d_fullres data) into writable /kaggle/working.",
+                    "3. Copy/restore prior nnUNet_results/Dataset501_CranioVisionBraTSF0/nnUNetTrainer_50epochs_SaveEveryEpoch__nnUNetPlans__3d_fullres/fold_0/ (containing checkpoint_latest.pth, checkpoint_best.pth, debug.json, and logs) into writable /kaggle/working.",
+                    "4. Reinstall nnunetv2==2.6.4 and call install_nnunet_save_every_epoch_trainer_v2() before launching nnUNetv2_train ... --c.",
+                    "5. Verify frozen fingerprint/plan SHA-256 hashes match before resuming; never re-run extract_fingerprint or plan_experiment.",
+                ],
+            },
         },
         "pipeline_comparison_disclosures": [
             "Architecture: nnU-Net v2 auto-configured PlainConvUNet (deep supervision, stride downsampling) vs M3E Attention U-Net (InstanceNorm3d, dropout=0.1).",
@@ -595,6 +681,35 @@ def build_nnunet_fold0_pilot_spec_v2(
     }
 
 
+def _build_trainer_preflight_batch_v2(
+    *,
+    trainer: Any,
+    batch_size: int,
+    n_channels: int,
+    n_classes: int,
+    patch_size: Tuple[int, int, int],
+) -> Dict[str, Any]:
+    """Build a synthetic batch matching nnUNetTrainer.train_step (including deep-supervision target scales)."""
+    import torch
+    import torch.nn.functional as F
+
+    x = torch.randn((batch_size, n_channels, *patch_size), dtype=torch.float32)
+    y_full = torch.randint(0, n_classes, (batch_size, 1, *patch_size), dtype=torch.int64)
+
+    if getattr(trainer, "enable_deep_supervision", False):
+        ds_scales = trainer._get_deep_supervision_scales()
+        targets: List[torch.Tensor] = []
+        for sc in ds_scales:
+            sz = tuple(max(1, int(round(p * s))) for p, s in zip(patch_size, sc))
+            if sz == patch_size:
+                targets.append(y_full)
+            else:
+                y_s = F.interpolate(y_full.float(), size=sz, mode="nearest").to(torch.int64)
+                targets.append(y_s)
+        return {"data": x, "target": targets}
+    return {"data": x, "target": y_full}
+
+
 def run_nnunet_t4_preflight_probe_v2(
     *,
     nnunet_preprocessed_root: Path,
@@ -604,19 +719,28 @@ def run_nnunet_t4_preflight_probe_v2(
     n_warmup: int = 2,
     n_timed: int = 5,
     max_safe_vram_gb: float = 13.5,
+    device_str: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Run a bounded synthetic forward/backward/optimizer AMP timing and VRAM probe
-    using the exact frozen nnUNetPlans.json 3d_fullres network on CUDA before
-    launching long training. Never touches validation or outer-test data.
+    Run a bounded synthetic preflight probe calling the selected nnU-Net trainer's
+    ACTUAL ``train_step(batch)`` — exercising the configured ``DeepSupervisionWrapper``,
+    ``DC_and_CE_loss``, AMP autocast, gradient clipping, grad_scaler, and SGD optimizer.
+
+    Explicitly separates measured model-step timing from rough end-to-end runtime
+    extrapolations (which exclude live CPU data-augmentation workers, disk I/O, and
+    checkpoint serialization).
     """
     import torch
-    from nnunetv2.training.nnUNetTrainer.variants.training_length.nnUNetTrainer_Xepochs import (
-        nnUNetTrainer_50epochs,
-    )
+    import nnunetv2
+    from nnunetv2.utilities.find_class_by_name import recursive_find_python_class
 
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA GPU required for T4 preflight VRAM/timing probe.")
+    if trainer_name == NNUNET_PILOT_TRAINER:
+        install_nnunet_save_every_epoch_trainer_v2()
+
+    use_device = device_str or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device(use_device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU requested for preflight probe but torch.cuda.is_available() is False.")
 
     pp_dir = Path(nnunet_preprocessed_root) / dataset_name
     plans = json.loads((pp_dir / "nnUNetPlans.json").read_text(encoding="utf-8"))
@@ -627,74 +751,161 @@ def run_nnunet_t4_preflight_probe_v2(
     n_channels = len(ds_json["channel_names"])
     n_classes = len(ds_json["labels"])
 
-    trainer = nnUNetTrainer_50epochs(
+    pkg_root = Path(nnunetv2.__file__).resolve().parent
+    trainer_cls = recursive_find_python_class(
+        str(pkg_root / "training" / "nnUNetTrainer"),
+        trainer_name,
+        current_module="nnunetv2.training.nnUNetTrainer",
+    )
+    if trainer_cls is None:
+        raise RuntimeError(f"Could not locate nnU-Net trainer class {trainer_name!r}")
+
+    trainer = trainer_cls(
         plans=plans,
         configuration=configuration_name,
         fold=0,
         dataset_json=ds_json,
-        device=torch.device("cuda"),
+        device=device,
     )
     trainer.initialize()
-    net = trainer.network
-    opt = trainer.optimizer
-    scaler = trainer.grad_scaler
-    net.train()
+    trainer.network.train()
 
-    x = torch.randn((batch_size, n_channels, *patch_size), device="cuda", dtype=torch.float32)
-    y = torch.randint(0, n_classes, (batch_size, 1, *patch_size), device="cuda", dtype=torch.long)
+    batch = _build_trainer_preflight_batch_v2(
+        trainer=trainer,
+        batch_size=batch_size,
+        n_channels=n_channels,
+        n_classes=n_classes,
+        patch_size=patch_size,
+    )
 
-    def _one_step() -> None:
-        opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", enabled=True):
-            out = net(x)
-            logits = out[0] if isinstance(out, (list, tuple)) else out
-            loss = torch.nn.functional.cross_entropy(logits, y[:, 0])
-        if scaler is not None:
-            scaler.scale(loss).backward()
-            scaler.step(opt)
-            scaler.update()
-        else:
-            loss.backward()
-            opt.step()
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
 
-    torch.cuda.reset_peak_memory_stats()
+    last_loss_val: Optional[float] = None
     for _ in range(n_warmup):
-        _one_step()
-    torch.cuda.synchronize()
+        out = trainer.train_step(batch)
+        last_loss_val = float(out["loss"])
+    if device.type == "cuda":
+        torch.cuda.synchronize()
 
     step_times: List[float] = []
     for _ in range(n_timed):
         t0 = time.perf_counter()
-        _one_step()
-        torch.cuda.synchronize()
+        out = trainer.train_step(batch)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
         step_times.append(time.perf_counter() - t0)
+        last_loss_val = float(out["loss"])
 
-    peak_gb = float(torch.cuda.max_memory_allocated() / (1024.0**3))
+    peak_gb = float(torch.cuda.max_memory_allocated() / (1024.0**3)) if device.type == "cuda" else 0.0
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
+    gpu_total_gb = (
+        round(torch.cuda.get_device_properties(0).total_memory / (1024.0**3), 2)
+        if device.type == "cuda"
+        else None
+    )
+
     mean_step_s = float(np.mean(step_times))
-    est_train_ep_s = mean_step_s * 250.0
-    est_total_ep_s = est_train_ep_s * 1.25  # +~25% headroom for DA workers + online val
-    est_50ep_h = (est_total_ep_s * 50.0) / 3600.0
-    del x, y, net, opt, trainer
-    torch.cuda.empty_cache()
+    median_step_s = float(np.median(step_times))
+    model_only_ep_s = mean_step_s * float(trainer.num_iterations_per_epoch)
+    model_only_50ep_h = (model_only_ep_s * float(trainer.num_epochs)) / 3600.0
+    est_25pct_overhead_ep_s = model_only_ep_s * 1.25
+    est_25pct_overhead_50ep_h = (est_25pct_overhead_ep_s * float(trainer.num_epochs)) / 3600.0
+
+    ds_enabled = bool(getattr(trainer, "enable_deep_supervision", False))
+    n_ds_scales = len(batch["target"]) if isinstance(batch["target"], list) else 1
+    loss_cls_name = type(trainer.loss).__name__
+    opt_cls_name = type(trainer.optimizer).__name__
+    amp_enabled = bool(device.type == "cuda" and trainer.grad_scaler is not None)
+    num_epochs = int(trainer.num_epochs)
+    save_every = int(trainer.save_every)
+
+    del batch, trainer
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
 
     return {
-        "gpu_name": torch.cuda.get_device_name(0),
-        "gpu_total_vram_gb": round(torch.cuda.get_device_properties(0).total_memory / (1024.0**3), 2),
-        "configuration": configuration_name,
-        "trainer": trainer_name,
-        "planned_batch_size": batch_size,
-        "planned_patch_size": list(patch_size),
-        "peak_vram_gb": round(peak_gb, 3),
-        "within_vram_budget": peak_gb <= max_safe_vram_gb,
-        "mean_step_seconds": round(mean_step_s, 4),
-        "est_epoch_seconds_with_overhead": round(est_total_ep_s, 1),
-        "est_50ep_wall_hours": round(est_50ep_h, 2),
+        "hardware": {
+            "device": str(device),
+            "gpu_name": gpu_name,
+            "gpu_total_vram_gb": gpu_total_gb,
+        },
+        "trainer_config": {
+            "configuration": configuration_name,
+            "trainer": trainer_name,
+            "num_epochs": num_epochs,
+            "save_every": save_every,
+            "planned_batch_size": batch_size,
+            "planned_patch_size": list(patch_size),
+            "uses_actual_trainer_train_step": True,
+            "deep_supervision_enabled": ds_enabled,
+            "n_deep_supervision_scales": n_ds_scales,
+            "loss_class": loss_cls_name,
+            "optimizer_class": opt_cls_name,
+            "amp_grad_scaler_active": amp_enabled,
+        },
+        "measured_model_step": {
+            "n_warmup": int(n_warmup),
+            "n_timed": int(n_timed),
+            "step_times_seconds": [round(t, 4) for t in step_times],
+            "mean_step_seconds": round(mean_step_s, 4),
+            "median_step_seconds": round(median_step_s, 4),
+            "last_step_loss_finite": bool(last_loss_val is not None and np.isfinite(last_loss_val)),
+            "last_step_loss": round(last_loss_val, 5) if last_loss_val is not None else None,
+            "peak_vram_gb": round(peak_gb, 3),
+            "within_vram_budget": bool(peak_gb <= max_safe_vram_gb),
+        },
+        "estimated_end_to_end_runtime": {
+            "note": (
+                "EXTRAPOLATION ONLY — excludes live CPU data-augmentation worker contention, "
+                "disk I/O, online patch validation, and checkpoint I/O. Confirm real epoch wall "
+                "time on the first completed epoch."
+            ),
+            "model_step_only_epoch_seconds": round(model_only_ep_s, 1),
+            "model_step_only_full_pilot_hours": round(model_only_50ep_h, 2),
+            "indicative_plus_25pct_overhead_epoch_seconds": round(est_25pct_overhead_ep_s, 1),
+            "indicative_plus_25pct_overhead_full_pilot_hours": round(est_25pct_overhead_50ep_h, 2),
+        },
     }
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# 4. NATIVE-SPACE RESTORATION CHECK & UNIFIED CRANIOVISION V2 EVALUATION BRIDGE
+# 4. STRICT NATIVE-SPACE RESTORATION CHECK & UNIFIED CRANIOVISION V2 EVALUATION
 # ══════════════════════════════════════════════════════════════════════════════
+
+
+def _load_and_validate_strict_label_mask_v2(img: nib.Nifti1Image, *, context: str) -> np.ndarray:
+    """
+    Strictly validate a label NIfTI BEFORE integer conversion:
+      1. Reject any NaN or +/-Inf values.
+      2. Reject any fractional / non-integer values (zero silent rounding).
+      3. Reject any out-of-range label outside {0, 1, 2, 3, 4}.
+    """
+    raw = np.asarray(img.dataobj)
+    if np.issubdtype(raw.dtype, np.floating):
+        if not np.all(np.isfinite(raw)):
+            n_bad = int((~np.isfinite(raw)).sum())
+            raise ValueError(f"[{context}] Label mask contains {n_bad} nonfinite (NaN/Inf) voxels.")
+        if not np.all(raw == np.floor(raw)):
+            max_frac = float(np.max(np.abs(raw - np.rint(raw))))
+            raise ValueError(
+                f"[{context}] Label mask contains fractional non-integer values (max_frac_err={max_frac:.6g}); "
+                "refusing silent rounding."
+            )
+        if np.any((raw < 0.0) | (raw > 4.0)):
+            bad_vals = sorted(set(float(v) for v in np.unique(raw[(raw < 0.0) | (raw > 4.0)])))[:10]
+            raise ValueError(f"[{context}] Label mask contains out-of-range values outside {{0..4}}: {bad_vals}")
+        arr = raw.astype(np.int64)
+    elif np.issubdtype(raw.dtype, np.integer):
+        if np.any((raw < 0) | (raw > 4)):
+            bad_vals = sorted(set(int(v) for v in np.unique(raw[(raw < 0) | (raw > 4)])))[:10]
+            raise ValueError(f"[{context}] Label mask contains out-of-range values outside {{0..4}}: {bad_vals}")
+        arr = raw.astype(np.int64, copy=False)
+    else:
+        raise ValueError(f"[{context}] Unsupported label mask dtype: {raw.dtype}")
+
+    validate_raw_labels(arr, context=context)
+    return arr
 
 
 def evaluate_nnunet_native_predictions_v2(
@@ -711,13 +922,18 @@ def evaluate_nnunet_native_predictions_v2(
     Verify native-space restoration of nnU-Net v2 predictions on the exact Fold 0
     inner-validation set (41 scans / 8 patients; rejecting outer-test cases) and
     evaluate with CranioVision's exact ``metrics_v2`` contract.
+
+    Checks:
+      - Exact shape match
+      - Finite affines matching strictly with ``rtol=0.0, atol=affine_tol``
+      - Exact orientation (``aff2axcodes``) match
+      - Rejects nonfinite, fractional, and out-of-range labels BEFORE integer conversion
     """
     pred_dir = Path(pred_dir)
     val_cases = sorted(fold0["val_cases"])
     test_set = set(fold0["test_cases_locked"])
     c2p = fold0["case_to_patient"]
 
-    # Guard against outer-test leakage in prediction directory
     for f in pred_dir.iterdir():
         for tcid in test_set:
             if f.name.startswith(tcid):
@@ -750,19 +966,21 @@ def evaluate_nnunet_native_predictions_v2(
         ref_img = nib.load(str(cfiles["seg"]))
         pred_img = nib.load(str(pred_path))
 
-        # Strict native-space restoration verification
+        # Strict native-space restoration verification (rtol=0.0, pure absolute tolerance!)
         if tuple(pred_img.shape) != tuple(ref_img.shape):
             raise ValueError(f"[{cid}] Native shape mismatch: pred {pred_img.shape} != ref {ref_img.shape}")
-        if not np.allclose(pred_img.affine, ref_img.affine, atol=affine_tol):
+        if not (np.all(np.isfinite(pred_img.affine)) and np.all(np.isfinite(ref_img.affine))):
+            raise ValueError(f"[{cid}] Nonfinite affine detected in pred or ref NIfTI.")
+        if not np.allclose(pred_img.affine, ref_img.affine, rtol=0.0, atol=affine_tol):
             max_diff = float(np.max(np.abs(pred_img.affine - ref_img.affine)))
-            raise ValueError(f"[{cid}] Native affine mismatch (max_abs={max_diff:.6g} > {affine_tol})")
+            raise ValueError(
+                f"[{cid}] Native affine mismatch (max_abs={max_diff:.6g} > atol={affine_tol}, rtol=0.0)"
+            )
         if aff2axcodes(pred_img.affine) != aff2axcodes(ref_img.affine):
             raise ValueError(f"[{cid}] Native orientation mismatch: {aff2axcodes(pred_img.affine)} != {aff2axcodes(ref_img.affine)}")
 
-        ref_arr = np.rint(np.asarray(ref_img.dataobj, dtype=np.float64)).astype(np.int64)
-        pred_arr = np.rint(np.asarray(pred_img.dataobj, dtype=np.float64)).astype(np.int64)
-        validate_raw_labels(ref_arr, context=f"{cid}:ref")
-        validate_raw_labels(pred_arr, context=f"{cid}:pred")
+        ref_arr = _load_and_validate_strict_label_mask_v2(ref_img, context=f"{cid}:ref")
+        pred_arr = _load_and_validate_strict_label_mask_v2(pred_img, context=f"{cid}:pred")
 
         spacing = tuple(float(z) for z in ref_img.header.get_zooms()[:3])
         res = evaluate_case_v2(
@@ -775,7 +993,6 @@ def evaluate_nnunet_native_predictions_v2(
         )
         case_results.append(res)
 
-        # Operational all-four-zero background FG check
         any_nz = np.zeros(ref_arr.shape, dtype=bool)
         for mod in MODALITY_ORDER_V2:
             any_nz |= np.asarray(nib.load(str(cfiles[mod])).dataobj, dtype=np.float32) != 0.0
@@ -809,6 +1026,7 @@ def evaluate_nnunet_native_predictions_v2(
         "checkpoint_label": checkpoint_label,
         "outer_test_locked": True,
         "native_geometry_verified_scans": len(case_results),
+        "affine_check_policy": {"rtol": 0.0, "atol": float(affine_tol)},
         "cohort_metrics_v2": cohort,
         "netc_overlap_and_fp_diagnostics": {
             "n_present_ref_scans": netc_present_scans,
@@ -836,13 +1054,16 @@ __all__ = [
     "NNUNET_LABELS_MAP",
     "NNUNET_OFFICIAL_REFERENCES",
     "NNUNET_PILOT_ADAPTER_VERSION",
+    "NNUNET_PILOT_BASE_TRAINER",
     "NNUNET_PILOT_CONFIG",
     "NNUNET_PILOT_PLANNER",
     "NNUNET_PILOT_TRAINER",
     "NNUNET_T4_GPU_MEMORY_TARGET_GB",
     "NNUNET_V2_PINNED_SPEC",
+    "NNUNET_V2_REQUIRES_PYTHON",
     "build_nnunet_fold0_pilot_spec_v2",
     "evaluate_nnunet_native_predictions_v2",
+    "install_nnunet_save_every_epoch_trainer_v2",
     "load_fold0_manifest_partition_v2",
     "preprocess_val_cases_with_frozen_plans_v2",
     "record_frozen_nnunet_plan_hashes_v2",
