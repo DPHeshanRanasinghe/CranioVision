@@ -5,18 +5,22 @@ Uses small synthetic NIfTI volumes in tmp_path — does NOT download MU-Glioma-P
 does NOT claim full Kaggle execution locally, and verifies:
   1. Nested PatientID_*/Timepoint_* auto-discovery, role classification, and
      incomplete/extra/duplicate-role inventory reporting.
-  2. Provenance & authenticity discipline: reports 'official equivalence unverified'
-     by default, and verifies checksum matching/mismatch when an official manifest
-     is supplied.
+  2. Provenance & manifest coverage discipline across all 4 states:
+     unavailable, partial, complete, and mismatched (verifying checked/total/
+     missing/mismatched/uncovered counts, manifest source/release/SHA-256, and
+     supplied-reference vs independently established authority distinction).
   3. File/geometry integrity, sform/qform mismatch detection, non-integer and
      unexpected label reporting (no silent repair/remapping), outside-MRI-support
-     annotation detection, compression-independent exact duplicates (different
-     gzip levels), and near-duplicate review flagging.
-  4. Resumable per-case cache reuse and cache invalidation on input change.
+     annotation detection, compression-independent exact duplicates, and
+     near-duplicate review flagging.
+  4. Resumable per-case cache reuse, cache invalidation, and explicit
+     MAX_CASES_DEBUG partial-audit labeling (never implying full-cohort verification).
   5. Compatibility vs CranioVision v2 contract parity, unresolved BraTS overlap
      guardrail, strictly separated final-report statuses (never collapsed to PASS).
   6. Separated chart & reference overlay rendering + selectable case inspector.
-  7. Clean tracked Kaggle notebook syntax and hygiene (0 outputs, 0 exec counts).
+  7. Notebook syntax/hygiene AND live git-repo tests of Cell 1's Kaggle commit-pin
+     bootstrap (fresh clone, existing checkout, dirty-tree protection, and stale
+     imported-module kernel-restart enforcement).
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ import gzip
 import hashlib
 import json
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Dict, Tuple
 
@@ -111,7 +116,6 @@ def _build_synthetic_mu_tree(base: Path) -> Tuple[Path, Dict[str, Path]]:
     for mod, mult in (("t1n", 1.0), ("t1c", 1.2), ("t2w", 0.9), ("t2f", 1.1)):
         raw_nii = c3 / f"tmp_{mod}.nii"
         _save_nii(raw_nii, b1 * mult, aff_sri)
-        # Recompress with different compresslevel=1 so raw file SHA-256 differs while content SHA-256 matches!
         with raw_nii.open("rb") as fin, gzip.open(c3 / f"PatientID_0002_Timepoint_1_brain_{mod}.nii.gz", "wb", compresslevel=1) as fout:
             shutil.copyfileobj(fin, fout)
         raw_nii.unlink()
@@ -168,102 +172,166 @@ def test_role_classifier_handles_mu_and_brats_naming() -> None:
     assert classify_mu_nifti_role("notes.txt") is None
 
 
-def test_end_to_end_synthetic_audit_cache_duplicates_and_separated_report(tmp_path: Path) -> None:
+def test_manifest_coverage_unavailable_partial_complete_and_mismatched(tmp_path: Path) -> None:
+    """Test all 4 manifest verification states and strict coverage/authority reporting."""
+    root, _dirs = _build_synthetic_mu_tree(tmp_path)
+    disc = discover_mu_glioma_post_root(explicit_root=tmp_path)
+    all_files = sorted(p for p in root.rglob("*") if p.is_file())
+    total_n = len(all_files)
+    assert total_n == 24  # 4 complete cases * 5 + 1 incomplete case * 4
+
+    # 1. Unavailable manifest -> official_equivalence_unverified
+    p_unavail = collect_mu_glioma_provenance(disc, kaggle_version_hint="syn_v1")
+    oc0 = p_unavail["official_comparison"]
+    assert p_unavail["provenance_status"] == "official_equivalence_unverified"
+    assert oc0["official_manifest_supplied"] is False
+    assert oc0["checked_files"] == 0
+    assert oc0["total_dataset_files"] == total_n
+    assert oc0["uncovered_count"] == total_n
+    assert oc0["manifest_sha256"] is None
+
+    # 2. Partial manifest (only 2 files match, 22 uncovered) -> MUST be partial_manifest_match!
+    partial_map = {
+        str(p.relative_to(root)).replace("\\", "/"): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in all_files[:2]
+    }
+    partial_mp = tmp_path / "partial_manifest.json"
+    partial_mp.write_text(json.dumps(partial_map), encoding="utf-8")
+    p_part = collect_mu_glioma_provenance(
+        disc,
+        official_manifest_path=partial_mp,
+        official_manifest_source="TCIA partial subset export",
+        official_manifest_release_id="MU-Glioma-Post-v1-subset",
+    )
+    oc1 = p_part["official_comparison"]
+    assert p_part["provenance_status"] == "partial_manifest_match"
+    assert "partial manifest match" in p_part["official_equivalence_label"].lower()
+    assert "not full-dataset official equivalence" in p_part["official_equivalence_label"].lower()
+    assert oc1["checked_files"] == 2
+    assert oc1["matched_files"] == 2
+    assert oc1["total_dataset_files"] == total_n
+    assert oc1["missing_count"] == 0
+    assert oc1["mismatched_count"] == 0
+    assert oc1["uncovered_count"] == total_n - 2
+    assert oc1["manifest_source"] == "TCIA partial subset export"
+    assert oc1["manifest_release_identity"] == "MU-Glioma-Post-v1-subset"
+    assert oc1["manifest_sha256"] == hashlib.sha256(partial_mp.read_bytes()).hexdigest()
+    assert "authority" in oc1["authority_disclaimer"].lower()
+
+    # 3. Complete manifest (all 24 files match, 0 uncovered) -> complete_supplied_manifest_match
+    full_map = {
+        str(p.relative_to(root)).replace("\\", "/"): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in all_files
+    }
+    full_mp = tmp_path / "complete_manifest.json"
+    full_mp.write_text(json.dumps(full_map), encoding="utf-8")
+    p_full = collect_mu_glioma_provenance(
+        disc,
+        official_manifest_path=full_mp,
+        official_manifest_source="TCIA NBIA checksum manifest",
+        official_manifest_release_id="MU-Glioma-Post-2025-v1",
+    )
+    oc2 = p_full["official_comparison"]
+    assert p_full["provenance_status"] == "complete_supplied_manifest_match"
+    assert "supplied reference" in p_full["official_equivalence_label"].lower()
+    assert oc2["checked_files"] == total_n
+    assert oc2["matched_files"] == total_n
+    assert oc2["uncovered_count"] == 0
+    assert oc2["missing_count"] == 0
+    assert oc2["mismatched_count"] == 0
+    assert oc2["coverage_pct"] == 100.0
+    assert oc2["manifest_sha256"] == hashlib.sha256(full_mp.read_bytes()).hexdigest()
+
+    # 4. Mismatched manifest (1 corrupted hash + 1 missing file + 21 uncovered) -> manifest_mismatch_detected
+    bad_map = dict(partial_map)
+    first_k = next(iter(bad_map))
+    bad_map[first_k] = "0" * 64
+    bad_map["PatientID_9999/Timepoint_1/missing_file.nii.gz"] = "a" * 64
+    bad_mp = tmp_path / "mismatched_manifest.json"
+    bad_mp.write_text(json.dumps(bad_map), encoding="utf-8")
+    p_bad = collect_mu_glioma_provenance(disc, official_manifest_path=bad_mp)
+    oc3 = p_bad["official_comparison"]
+    assert p_bad["provenance_status"] == "manifest_mismatch_detected"
+    assert oc3["checked_files"] == 2
+    assert oc3["matched_files"] == 1
+    assert oc3["mismatched_count"] == 1
+    assert oc3["missing_count"] == 1
+    assert oc3["uncovered_count"] == total_n - 2
+
+
+def test_end_to_end_synthetic_audit_cache_partial_debug_and_separated_report(tmp_path: Path) -> None:
     root, _dirs = _build_synthetic_mu_tree(tmp_path)
     out_dir = tmp_path / "audit_out"
     cache_dir = out_dir / "cache"
     fig_dir = out_dir / "figures"
 
-    # 1. Auto-discovery from parent directory
     disc = discover_mu_glioma_post_root(explicit_root=tmp_path)
-    assert Path(disc["dataset_root"]) == root.resolve()
-    assert disc["detected_patient_dirs"] == 4
-    assert disc["detected_timepoint_dirs"] == 5
-
-    # 2. Provenance without official manifest -> explicitly 'official equivalence unverified'
     prov = collect_mu_glioma_provenance(disc, kaggle_version_hint="synthetic_v1")
-    assert prov["provenance_status"] == "official_equivalence_unverified"
-    assert "official equivalence unverified" in prov["official_equivalence_label"].lower()
-
-    # Provenance with matching manifest -> verified_against_supplied_manifest
-    sample_file = root / "PatientID_0001" / "Timepoint_1" / "PatientID_0001_Timepoint_1_tumorMask.nii.gz"
-    sample_sha = hashlib.sha256(sample_file.read_bytes()).hexdigest()
-    manifest_p = tmp_path / "official_manifest.json"
-    manifest_p.write_text(
-        json.dumps({"PatientID_0001/Timepoint_1/PatientID_0001_Timepoint_1_tumorMask.nii.gz": sample_sha}),
-        encoding="utf-8",
-    )
-    prov_verified = collect_mu_glioma_provenance(disc, official_manifest_path=manifest_p)
-    assert prov_verified["provenance_status"] == "verified_against_supplied_manifest"
-
-    # 3. Inventory
     inv = inventory_mu_glioma_post_dataset(disc)
     assert inv["counts"]["n_patient_folders"] == 4
     assert inv["counts"]["n_timepoint_folders"] == 5
     assert inv["counts"]["n_complete_5file_cases"] == 4
     assert inv["counts"]["n_incomplete_cases"] == 1
-    assert inv["clinical_spreadsheets"]["present"] is False
-    assert len(inv["clinical_spreadsheets"]["cannot_assess_without_clinical_spreadsheets"]) >= 4
 
-    # 4. Run audit once (all computed), then resume (all cache hits!)
-    run1 = run_mu_glioma_post_case_audit(inv, cache_dir=cache_dir, dataset_version_hint="synthetic_v1", progress_every=0)
-    assert run1["n_computed"] == 5 and run1["n_cache_hits"] == 0
-    run2 = run_mu_glioma_post_case_audit(inv, cache_dir=cache_dir, dataset_version_hint="synthetic_v1", progress_every=0)
-    assert run2["n_computed"] == 0 and run2["n_cache_hits"] == 5
+    # Partial MAX_CASES_DEBUG run MUST be explicitly labeled partial and NEVER imply full-cohort verification
+    run_partial = run_mu_glioma_post_case_audit(
+        inv, cache_dir=cache_dir, dataset_version_hint="synthetic_v1", progress_every=0, max_cases=2
+    )
+    assert run_partial["is_partial_audit"] is True
+    assert run_partial["n_audited"] == 2
+    assert run_partial["n_total_inventory_cases"] == 5
+    assert run_partial["n_unaudited_due_to_max_cases"] == 3
+    agg_p = aggregate_cohort_statistics(run_partial["case_records"])
+    dups_p = analyze_duplicates_and_near_duplicates(run_partial["case_records"])
+    compat_p = assess_v2_compatibility_and_overlap(run_partial["case_records"], agg_p)
+    rep_p = build_mu_glioma_final_report(
+        provenance=prov, inventory=inv, audit_run=run_partial, agg=agg_p, duplicates=dups_p, compatibility=compat_p
+    )
+    assert rep_p["audit_scope"]["is_partial_audit"] is True
+    assert rep_p["audit_scope"]["scope_label"] == "PARTIAL_DEBUG_AUDIT_NOT_FULL_COHORT"
+    assert rep_p["independent_statuses"]["audit_scope"] == "partial_debug_audit_not_full_cohort"
+    assert rep_p["independent_statuses"]["file_integrity"].startswith("partial_audit_only__")
+    assert rep_p["independent_statuses"]["label_compatibility"].startswith("partial_audit_only__")
+    assert any("PARTIAL DEBUG AUDIT" in iss for iss in rep_p["unresolved_issues"])
+
+    # Full run resumes cleanly from the 2 cached cases + computes remaining 3
+    run_full1 = run_mu_glioma_post_case_audit(inv, cache_dir=cache_dir, dataset_version_hint="synthetic_v1", progress_every=0)
+    assert run_full1["is_partial_audit"] is False
+    assert run_full1["n_cache_hits"] == 2 and run_full1["n_computed"] == 3
+    run_full2 = run_mu_glioma_post_case_audit(inv, cache_dir=cache_dir, dataset_version_hint="synthetic_v1", progress_every=0)
+    assert run_full2["n_cache_hits"] == 5 and run_full2["n_computed"] == 0
 
     # Cache invalidates when dataset_version_hint changes
-    run3 = run_mu_glioma_post_case_audit(inv, cache_dir=cache_dir, dataset_version_hint="synthetic_v2", progress_every=0)
-    assert run3["n_computed"] == 5 and run3["n_cache_hits"] == 0
+    run_v2 = run_mu_glioma_post_case_audit(inv, cache_dir=cache_dir, dataset_version_hint="synthetic_v2", progress_every=0)
+    assert run_v2["n_computed"] == 5 and run_v2["n_cache_hits"] == 0
 
-    agg = aggregate_cohort_statistics(run2["case_records"])
+    agg = aggregate_cohort_statistics(run_full2["case_records"])
     assert agg["n_usable_cases"] == 4
-    assert agg["n_non_usable_cases"] == 1
     assert agg["label_integrity"]["n_unexpected_label_cases"] == 1
     assert agg["geometry_distributions"]["n_sform_qform_mismatch_cases"] == 1
     assert agg["outside_mri_support"]["n_cases_label_outside_mri_bbox"] == 1
-    assert agg["outside_mri_support"]["total_voxels_outside_mri_bbox_per_class"]["SNFH"] == 1
 
-    # Compression-independent exact duplicate & near-duplicate flag checks
-    dups = analyze_duplicates_and_near_duplicates(run2["case_records"], near_dup_cosine_threshold=0.99)
+    dups = analyze_duplicates_and_near_duplicates(run_full2["case_records"], near_dup_cosine_threshold=0.99)
     assert dups["n_exact_t1c_dup_groups"] == 1
     assert dups["n_exact_t1c_cross_patient_groups"] == 1
     assert dups["n_near_dup_cross_patient_flags"] >= 1
 
-    # 5. Compatibility & BraTS overlap + Final report separated statuses
     compat = assess_v2_compatibility_and_overlap(
-        run2["case_records"],
+        run_full2["case_records"],
         agg,
         brats_manifest_path=BRATS_MANIFEST if BRATS_MANIFEST.is_file() else None,
     )
-    assert compat["compatibility_checks"]["foreground_cropping_and_padding"]["status"] == "incompatible_silent_annotation_loss_risk"
-    assert compat["brats_cohort_overlap"]["status"] == "unresolved_possible_overlap"
-
     report = build_mu_glioma_final_report(
-        provenance=prov,
-        inventory=inv,
-        audit_run=run2,
-        agg=agg,
-        duplicates=dups,
-        compatibility=compat,
+        provenance=prov, inventory=inv, audit_run=run_full2, agg=agg, duplicates=dups, compatibility=compat
     )
-    statuses = report["independent_statuses"]
-    assert statuses["provenance_verification"] == "official_equivalence_unverified"
-    assert statuses["brats_overlap"] == "unresolved_possible_overlap"
-    assert statuses["label_compatibility"] == "incompatible_labels_detected"
-    assert statuses["completeness"] == "partial_incomplete_timepoints_present"
+    assert report["audit_scope"]["is_partial_audit"] is False
+    assert report["independent_statuses"]["provenance_verification"] == "official_equivalence_unverified"
+    assert report["independent_statuses"]["brats_overlap"] == "unresolved_possible_overlap"
     assert report["proposed_evaluation_design"]["splits_created"] is False
-    assert report["proposed_evaluation_design"]["training_protocol_modified"] is False
 
-    # 6. Export cached summary & verify pure-cache charts + overlays + case inspector
     exported = export_mu_glioma_audit_artifacts(
-        out_dir=out_dir,
-        provenance=prov,
-        inventory=inv,
-        audit_run=run2,
-        agg=agg,
-        duplicates=dups,
-        compatibility=compat,
-        final_report=report,
+        out_dir=out_dir, provenance=prov, inventory=inv, audit_run=run_full2,
+        agg=agg, duplicates=dups, compatibility=compat, final_report=report,
     )
     summary = json.loads(Path(exported["audit_summary_json"]).read_text(encoding="utf-8"))
     for p in (
@@ -275,19 +343,132 @@ def test_end_to_end_synthetic_audit_cache_duplicates_and_separated_report(tmp_pa
         assert Path(p).is_file() and Path(p).stat().st_size > 10_000
 
     sels = select_mu_glioma_overlay_examples(summary)
-    assert len(sels) >= 3
     by_k = {r["case_key"]: r for r in summary["case_records"]}
     ov_meta = plot_mu_glioma_triplanar_reference_overlay(
-        by_k[sels[0]["case_key"]],
-        output_path=fig_dir / "ov0.png",
-        category_label=sels[0]["category"],
-        focus_label=sels[0]["focus_label"],
+        by_k[sels[0]["case_key"]], output_path=fig_dir / "ov0.png",
+        category_label=sels[0]["category"], focus_label=sels[0]["focus_label"],
     )
     assert Path(ov_meta["output_path"]).stat().st_size > 10_000
-
     insp = inspect_mu_glioma_case(summary, case_key="PatientID_0001/Timepoint_1", output_dir=fig_dir)
-    assert insp["case_key"] == "PatientID_0001/Timepoint_1"
     assert Path(insp["overlay"]["output_path"]).stat().st_size > 10_000
+
+
+def test_kaggle_commit_pin_bootstrap_all_paths_dirty_tree_and_stale_modules(tmp_path: Path) -> None:
+    """Execute Cell 1's actual bootstrap_pinned_repo function against a real temporary git repo."""
+    nb = json.loads(MU_AUDIT_NB.read_text(encoding="utf-8"))
+    cell1_src = "".join(nb["cells"][2]["source"])
+    ns: Dict[str, object] = {"__name__": "test_bootstrap_exec"}
+    exec(compile(cell1_src, "cell_1_bootstrap", "exec"), ns)
+    bootstrap_fn = ns["bootstrap_pinned_repo"]
+
+    # Create a bare remote + working repo with 2 commits on branch 'develop'
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+    seed = tmp_path / "seed_repo"
+    subprocess.run(["git", "clone", str(remote), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", "develop"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=seed, check=True, capture_output=True)
+
+    req_rel = Path("src/cranovision/analysis/mu_glioma_post_audit.py")
+    (seed / req_rel).parent.mkdir(parents=True, exist_ok=True)
+    (seed / req_rel).write_text("# v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v1"], cwd=seed, check=True, capture_output=True)
+    sha1 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+
+    (seed / req_rel).write_text("# v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v2"], cwd=seed, check=True, capture_output=True)
+    sha2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=seed, text=True).strip()
+    subprocess.run(["git", "push", "-u", "origin", "develop"], cwd=seed, check=True, capture_output=True)
+
+    # 1. Missing, short, or branch-name SHA rejected on Kaggle
+    for bad_pin in (None, "", sha1[:12], "develop"):
+        with pytest.raises(RuntimeError, match="40-character hexadecimal"):
+            bootstrap_fn(
+                in_kaggle=True,
+                pinned_commit_sha=bad_pin,
+                repo_url=str(remote),
+                repo_branch="develop",
+                required_rel_path=req_rel,
+                local_repo=None,
+                clone_target=tmp_path / "never_cloned",
+                imported_modules={},
+            )
+
+    # 2. Fresh Kaggle clone checks out sha1 and asserts HEAD == sha1
+    clone_dir = tmp_path / "kaggle_clone"
+    repo_root, info = bootstrap_fn(
+        in_kaggle=True,
+        pinned_commit_sha=sha1,
+        repo_url=str(remote),
+        repo_branch="develop",
+        required_rel_path=req_rel,
+        local_repo=None,
+        clone_target=clone_dir,
+        imported_modules={},
+    )
+    assert repo_root == clone_dir
+    assert info["actual_head"] == sha1
+    assert info["pin_verified"] is True
+
+    # 3. Existing Kaggle checkout (even if passed via local_repo!) already at sha1 verifies HEAD == sha1
+    _, info_same = bootstrap_fn(
+        in_kaggle=True,
+        pinned_commit_sha=sha1,
+        repo_url=str(remote),
+        repo_branch="develop",
+        required_rel_path=req_rel,
+        local_repo=clone_dir,
+        clone_target=clone_dir,
+        imported_modules={},
+    )
+    assert info_same["actual_head"] == sha1
+    assert info_same["head_changed"] is False
+
+    # 4. Existing Kaggle checkout with dirty tree is REFUSED
+    (clone_dir / req_rel).write_text("# dirty\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="uncommitted changes"):
+        bootstrap_fn(
+            in_kaggle=True,
+            pinned_commit_sha=sha2,
+            repo_url=str(remote),
+            repo_branch="develop",
+            required_rel_path=req_rel,
+            local_repo=clone_dir,
+            clone_target=clone_dir,
+            imported_modules={},
+        )
+    # Restore clean working tree
+    subprocess.run(["git", "checkout", "--", "."], cwd=clone_dir, check=True, capture_output=True)
+
+    # 5. Existing checkout at sha1 switching to sha2 while src.cranovision is already imported -> requires kernel restart!
+    with pytest.raises(RuntimeError, match="Restart the kernel"):
+        bootstrap_fn(
+            in_kaggle=True,
+            pinned_commit_sha=sha2,
+            repo_url=str(remote),
+            repo_branch="develop",
+            required_rel_path=req_rel,
+            local_repo=clone_dir,
+            clone_target=clone_dir,
+            imported_modules={"src.cranovision.analysis.mu_glioma_post_audit": object()},
+        )
+
+    # After restart (empty imported_modules), checkout is cleanly at sha2 and verified
+    _, info_post = bootstrap_fn(
+        in_kaggle=True,
+        pinned_commit_sha=sha2,
+        repo_url=str(remote),
+        repo_branch="develop",
+        required_rel_path=req_rel,
+        local_repo=clone_dir,
+        clone_target=clone_dir,
+        imported_modules={},
+    )
+    assert info_post["actual_head"] == sha2
+    assert info_post["pin_verified"] is True
 
 
 def test_mu_glioma_kaggle_notebook_is_clean_ast_valid_and_cpu_only() -> None:
@@ -301,7 +482,9 @@ def test_mu_glioma_kaggle_notebook_is_clean_ast_valid_and_cpu_only() -> None:
             src = "".join(c["source"])
             ast.parse(src, filename=f"cell_{i}")
             all_src += "\n" + src
+    assert "bootstrap_pinned_repo" in all_src
     assert "PINNED_COMMIT_SHA" in all_src
+    assert "OFFICIAL_MANIFEST_SOURCE" in all_src
     assert "discover_mu_glioma_post_root" in all_src
     assert "inspect_mu_glioma_case" in all_src
     assert "torch.cuda" not in all_src

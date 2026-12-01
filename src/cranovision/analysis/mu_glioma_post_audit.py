@@ -311,17 +311,26 @@ def collect_mu_glioma_provenance(
     *,
     kaggle_version_hint: Optional[str] = None,
     official_manifest_path: Optional[Path] = None,
+    official_manifest_source: Optional[str] = None,
+    official_manifest_release_id: Optional[str] = None,
     compute_official_checksum_comparison: bool = True,
 ) -> Dict[str, Any]:
     """
     Stage 1: Record Kaggle mirror metadata, official TCIA/paper references,
-    license metadata, and optional authoritative checksum comparison.
+    license metadata, and optional supplied-reference checksum comparison.
 
-    Never infers official authenticity from filenames, directory layout, or
-    case counts alone. When no authoritative official manifest/checksum file
-    is supplied, explicitly reports ``official_equivalence_unverified``.
+    Strict verification discipline:
+      - Never infers official authenticity from filenames, folder counts, or
+        self-generated hashes alone.
+      - Always counts total files under ``dataset_root`` and reports checked,
+        matched, missing, mismatched, and uncovered files.
+      - A matching subset reports ``partial_manifest_match`` and NEVER claims
+        full-dataset official equivalence.
+      - Even a 100% file-coverage match is labeled ``complete_supplied_manifest_match``
+        and explicitly distinguishes matching a user-supplied reference from
+        independently established official TCIA authority.
     """
-    dataset_root = Path(discovery["dataset_root"])
+    dataset_root = Path(discovery["dataset_root"]).resolve()
     attached_meta: Dict[str, Any] = {}
     for mf in discovery.get("attached_metadata_files", []):
         mp = Path(mf)
@@ -342,13 +351,41 @@ def collect_mu_glioma_provenance(
         if os.environ.get(k) is not None
     }
 
+    # Enumerate all actual files under dataset_root so partial manifests can never masquerade as full coverage
+    dataset_relpaths = sorted(
+        str(p.relative_to(dataset_root)).replace("\\", "/")
+        for p in dataset_root.rglob("*")
+        if p.is_file()
+    )
+    dataset_relpath_set = set(dataset_relpaths)
+    total_dataset_files = len(dataset_relpaths)
+
     provenance_status = "official_equivalence_unverified"
     official_comparison: Dict[str, Any] = {
         "official_manifest_supplied": False,
         "official_manifest_path": None,
+        "manifest_sha256": None,
+        "manifest_source": official_manifest_source or "unavailable",
+        "manifest_release_identity": official_manifest_release_id or "unavailable",
+        "manifest_entry_count": 0,
+        "total_dataset_files": total_dataset_files,
+        "checked_files": 0,
+        "matched_files": 0,
+        "mismatched_count": 0,
+        "mismatched_files": [],
+        "missing_count": 0,
+        "missing_files": [],
+        "uncovered_count": total_dataset_files,
+        "uncovered_files": dataset_relpaths[:50],
+        "coverage_pct": 0.0,
         "status": "official_equivalence_unverified",
+        "authority_disclaimer": (
+            "Matching a supplied reference manifest confirms byte equality against that specific "
+            "supplied file only; independent official TCIA authority depends on external provenance "
+            "of the manifest itself and is not established by this script."
+        ),
         "reason": (
-            "No authoritative official TCIA manifest/checksum file was attached for comparison. "
+            "No reference manifest/checksum file was supplied for comparison. "
             "Self-generated hashes establish reproducibility of this Kaggle mirror snapshot only, "
             "NOT official TCIA equivalence or authenticity. Filenames and folder counts cannot "
             "establish official equivalence."
@@ -356,9 +393,14 @@ def collect_mu_glioma_provenance(
     }
 
     if official_manifest_path is not None and Path(official_manifest_path).is_file():
-        manifest_entries = _parse_official_manifest(Path(official_manifest_path))
+        mpath = Path(official_manifest_path).resolve()
+        manifest_sha256 = _sha256_file(mpath)
+        manifest_entries = _parse_official_manifest(mpath)
         official_comparison["official_manifest_supplied"] = True
-        official_comparison["official_manifest_path"] = str(Path(official_manifest_path).resolve())
+        official_comparison["official_manifest_path"] = str(mpath)
+        official_comparison["manifest_sha256"] = manifest_sha256
+        official_comparison["manifest_source"] = official_manifest_source or "user_supplied_source_unverified"
+        official_comparison["manifest_release_identity"] = official_manifest_release_id or "unspecified_release"
         official_comparison["manifest_entry_count"] = len(manifest_entries)
 
         if not manifest_entries:
@@ -367,13 +409,18 @@ def collect_mu_glioma_provenance(
             official_comparison["reason"] = "Supplied manifest contained 0 parseable checksum entries."
         elif compute_official_checksum_comparison:
             matched = 0
+            checked = 0
             mismatched: List[str] = []
             missing: List[str] = []
+            manifest_keys_norm: set[str] = set()
             for rel_key, expected_hex in manifest_entries.items():
-                fp = dataset_root / rel_key
+                norm_key = rel_key.lstrip("./")
+                manifest_keys_norm.add(norm_key)
+                fp = dataset_root / norm_key
                 if not fp.is_file():
-                    missing.append(rel_key)
+                    missing.append(norm_key)
                     continue
+                checked += 1
                 algo = "md5" if len(expected_hex) == 32 else "sha256"
                 h = hashlib.new(algo)
                 with fp.open("rb") as f:
@@ -385,29 +432,56 @@ def collect_mu_glioma_provenance(
                 if h.hexdigest().lower() == expected_hex:
                     matched += 1
                 else:
-                    mismatched.append(rel_key)
+                    mismatched.append(norm_key)
+
+            uncovered = sorted(dataset_relpath_set - manifest_keys_norm)
+            coverage_pct = round(100.0 * matched / max(1, total_dataset_files), 2)
             official_comparison.update(
                 {
+                    "checked_files": checked,
                     "matched_files": matched,
                     "mismatched_files": mismatched[:50],
                     "mismatched_count": len(mismatched),
                     "missing_files": missing[:50],
                     "missing_count": len(missing),
+                    "uncovered_files": uncovered[:50],
+                    "uncovered_count": len(uncovered),
+                    "coverage_pct": coverage_pct,
                 }
             )
-            if len(mismatched) == 0 and len(missing) == 0 and matched == len(manifest_entries):
-                provenance_status = "verified_against_supplied_manifest"
-                official_comparison["status"] = provenance_status
-                official_comparison["reason"] = (
-                    f"All {matched} entries matched checksums in the supplied official manifest."
-                )
-            else:
+            if len(mismatched) > 0 or len(missing) > 0:
                 provenance_status = "manifest_mismatch_detected"
                 official_comparison["status"] = provenance_status
                 official_comparison["reason"] = (
-                    f"Checksum/file discrepancy vs supplied manifest: matched={matched}, "
-                    f"mismatched={len(mismatched)}, missing={len(missing)}."
+                    f"Supplied-reference mismatch: checked={checked}/{total_dataset_files}, "
+                    f"matched={matched}, mismatched={len(mismatched)}, missing={len(missing)}, "
+                    f"uncovered={len(uncovered)}."
                 )
+            elif len(uncovered) > 0 or total_dataset_files == 0:
+                provenance_status = "partial_manifest_match"
+                official_comparison["status"] = provenance_status
+                official_comparison["reason"] = (
+                    f"Partial manifest match only: {matched}/{total_dataset_files} dataset files "
+                    f"({coverage_pct:.2f}%) matched the supplied manifest; {len(uncovered)} dataset files "
+                    "are NOT covered by the manifest and remain unverified. Do NOT treat this as "
+                    "full-dataset official equivalence."
+                )
+            else:
+                provenance_status = "complete_supplied_manifest_match"
+                official_comparison["status"] = provenance_status
+                official_comparison["reason"] = (
+                    f"All {matched}/{total_dataset_files} dataset files (100% coverage, 0 missing, "
+                    "0 mismatched, 0 uncovered) matched the supplied reference manifest. Note: this "
+                    "establishes match against the supplied reference only; independent official TCIA "
+                    "authority depends on verifying the manifest's external provenance."
+                )
+
+    label_map = {
+        "official_equivalence_unverified": "official equivalence unverified",
+        "manifest_mismatch_detected": "supplied-reference manifest mismatch detected",
+        "partial_manifest_match": "partial manifest match (uncovered files unverified; NOT full-dataset official equivalence)",
+        "complete_supplied_manifest_match": "complete match against supplied reference manifest (authority depends on manifest source)",
+    }
 
     return {
         "audit_schema_version": MU_GLIOMA_AUDIT_SCHEMA_VERSION,
@@ -415,18 +489,10 @@ def collect_mu_glioma_provenance(
         "mirror_metadata": dict(KAGGLE_MIRROR_METADATA),
         "kaggle_version_hint": kaggle_version_hint or "unavailable_in_runtime_metadata",
         "kaggle_runtime_env": kaggle_runtime_env,
-        "dataset_root": str(dataset_root.resolve()),
+        "dataset_root": str(dataset_root),
         "attached_metadata_files_parsed": attached_meta,
         "provenance_status": provenance_status,
-        "official_equivalence_label": (
-            "verified against supplied official manifest"
-            if provenance_status == "verified_against_supplied_manifest"
-            else (
-                "manifest mismatch detected"
-                if provenance_status == "manifest_mismatch_detected"
-                else "official equivalence unverified"
-            )
-        ),
+        "official_equivalence_label": label_map[provenance_status],
         "self_hash_disclaimer": (
             "Self-generated file and content hashes establish snapshot reproducibility only; "
             "they do not verify official TCIA provenance or authenticity."
@@ -1232,11 +1298,18 @@ def run_mu_glioma_post_case_audit(
     cache_cases_dir = Path(cache_dir) / "cases"
     cache_cases_dir.mkdir(parents=True, exist_ok=True)
 
-    cases_in = list(inventory["cases"])
-    if max_cases is not None:
-        cases_in = cases_in[: int(max_cases)]
-
+    all_inventory_cases = list(inventory["cases"])
+    n_total_inventory = len(all_inventory_cases)
+    cases_in = all_inventory_cases[: int(max_cases)] if max_cases is not None else all_inventory_cases
     n_total = len(cases_in)
+    n_unaudited = n_total_inventory - n_total
+    is_partial_audit = n_unaudited > 0
+    if is_partial_audit:
+        print(
+            f"[PARTIAL DEBUG AUDIT] max_cases={max_cases}: auditing only {n_total}/{n_total_inventory} "
+            f"timepoints ({n_unaudited} unaudited). Results do NOT represent full-cohort verification.",
+            flush=True,
+        )
     results: List[Dict[str, Any]] = []
     n_cache_hits = 0
     n_computed = 0
@@ -1289,7 +1362,11 @@ def run_mu_glioma_post_case_audit(
             )
 
     return {
+        "n_total_inventory_cases": n_total_inventory,
         "n_audited": len(results),
+        "n_unaudited_due_to_max_cases": n_unaudited,
+        "max_cases_limit": int(max_cases) if max_cases is not None else None,
+        "is_partial_audit": is_partial_audit,
         "n_cache_hits": n_cache_hits,
         "n_computed": n_computed,
         "elapsed_seconds": round(time.perf_counter() - t0, 3),
@@ -1800,21 +1877,30 @@ def build_mu_glioma_final_report(
             for m in MRI_MODALITIES
         )
     )
-    file_integrity_status = (
+    n_total_inv = int(audit_run.get("n_total_inventory_cases", inventory["counts"]["n_timepoint_folders"]))
+    n_audited = len(case_records)
+    n_unaudited = max(0, n_total_inv - n_audited)
+    is_partial_audit = bool(audit_run.get("is_partial_audit", False)) or (n_unaudited > 0)
+    max_cases_limit = audit_run.get("max_cases_limit")
+
+    file_integrity_base = (
         "verified_clean"
         if (n_unreadable == 0 and n_align_err == 0 and n_nonfinite_or_empty == 0 and agg["geometry_distributions"]["n_sform_qform_mismatch_cases"] == 0)
         else "issues_found"
     )
+    file_integrity_status = f"partial_audit_only__{file_integrity_base}_on_subset" if is_partial_audit else file_integrity_base
 
     # 2. Completeness status
-    completeness_status = (
+    completeness_base = (
         "complete_all_timepoints_have_5_files"
         if inventory["counts"]["n_incomplete_cases"] == 0
         else "partial_incomplete_timepoints_present"
     )
+    completeness_status = f"partial_audit_only__{completeness_base}" if is_partial_audit else completeness_base
 
     # 3. Label compatibility status
-    label_compat_status = compatibility["compatibility_checks"]["five_label_schema"]["status"]
+    label_compat_base = compatibility["compatibility_checks"]["five_label_schema"]["status"]
+    label_compat_status = f"partial_audit_only__{label_compat_base}_on_subset" if is_partial_audit else label_compat_base
 
     # 4. Provenance verification status (NEVER collapsed into PASS!)
     provenance_status = provenance["provenance_status"]
@@ -1823,9 +1909,31 @@ def build_mu_glioma_final_report(
     overlap_status = compatibility["brats_cohort_overlap"]["status"]
 
     unresolved_issues: List[str] = []
-    if provenance_status != "verified_against_supplied_manifest":
+    if is_partial_audit:
         unresolved_issues.append(
-            f"Provenance: {provenance['official_equivalence_label']} (no authoritative official TCIA checksum comparison)."
+            f"PARTIAL DEBUG AUDIT (MAX_CASES_DEBUG={max_cases_limit}): only {n_audited}/{n_total_inv} "
+            f"timepoints were audited ({n_unaudited} unaudited). Full-cohort verification has NOT been performed."
+        )
+    oc = provenance.get("official_comparison", {})
+    if provenance_status == "official_equivalence_unverified":
+        unresolved_issues.append(
+            "Provenance: official equivalence unverified (no reference manifest supplied for checksum comparison)."
+        )
+    elif provenance_status == "partial_manifest_match":
+        unresolved_issues.append(
+            f"Provenance: partial manifest match only — {oc.get('matched_files', 0)}/{oc.get('total_dataset_files', 0)} "
+            f"files matched ({oc.get('uncovered_count', 0)} uncovered files remain unverified; NOT full-dataset official equivalence)."
+        )
+    elif provenance_status == "manifest_mismatch_detected":
+        unresolved_issues.append(
+            f"Provenance: supplied-reference manifest mismatch detected (mismatched={oc.get('mismatched_count', 0)}, "
+            f"missing={oc.get('missing_count', 0)}, uncovered={oc.get('uncovered_count', 0)})."
+        )
+    elif provenance_status == "complete_supplied_manifest_match":
+        unresolved_issues.append(
+            "Provenance caveat: 100% match against user-supplied reference manifest only "
+            f"(source={oc.get('manifest_source')}, release={oc.get('manifest_release_identity')}); "
+            "independent official TCIA authority depends on external manifest provenance."
         )
     if overlap_status != "verified_disjoint_via_official_linkage":
         unresolved_issues.append(
@@ -1859,11 +1967,21 @@ def build_mu_glioma_final_report(
     return {
         "audit_schema_version": MU_GLIOMA_AUDIT_SCHEMA_VERSION,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "audit_scope": {
+            "is_partial_audit": is_partial_audit,
+            "scope_label": "PARTIAL_DEBUG_AUDIT_NOT_FULL_COHORT" if is_partial_audit else "FULL_COHORT_AUDIT",
+            "n_audited_cases": n_audited,
+            "n_total_inventory_cases": n_total_inv,
+            "n_unaudited_cases": n_unaudited,
+            "max_cases_limit": max_cases_limit,
+        },
         "no_overall_pass_policy": (
             "Independent status dimensions are intentionally reported separately. "
-            "Unresolved provenance or unresolved cohort overlap is NEVER collapsed into an overall PASS."
+            "Unresolved provenance, unresolved cohort overlap, or partial MAX_CASES_DEBUG runs "
+            "are NEVER collapsed into an overall PASS or implied full-cohort verification."
         ),
         "independent_statuses": {
+            "audit_scope": "partial_debug_audit_not_full_cohort" if is_partial_audit else "full_cohort_audited",
             "file_integrity": file_integrity_status,
             "completeness": completeness_status,
             "label_compatibility": label_compat_status,
