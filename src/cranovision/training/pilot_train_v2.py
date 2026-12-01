@@ -2526,8 +2526,14 @@ def verify_epoch_boundary_resume_v2(
 # VISUALIZATION HELPERS FOR NOTEBOOK (REQ 7)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def plot_pilot_training_curves_v2(history: Sequence[Mapping[str, Any]], output_path: Path) -> str:
-    """Render training loss & inner-validation Dice curves for the Fold 0 development pilot."""
+def plot_pilot_training_curves_v2(
+    history: Sequence[Mapping[str, Any]],
+    output_path: Path,
+    *,
+    title: Optional[str] = None,
+    train_loss_label: str = "Train Dice+CE loss",
+) -> str:
+    """Render training loss & inner-validation Dice curves for a Fold 0 development run."""
     if not history:
         raise ValueError("Cannot plot pilot training curves: history is empty.")
     import matplotlib
@@ -2542,7 +2548,7 @@ def plot_pilot_training_curves_v2(history: Sequence[Mapping[str, Any]], output_p
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 4.8), dpi=160)
     fig.subplots_adjust(left=0.07, right=0.97, top=0.80, bottom=0.14, wspace=0.25)
 
-    ax1.plot(epochs, tr_loss, "-o", color="#2563EB", lw=2.0, ms=4.5, label="Train Dice+CE loss")
+    ax1.plot(epochs, tr_loss, "-o", color="#2563EB", lw=2.0, ms=4.5, label=train_loss_label)
     ax1.set_xlabel("Epoch")
     ax1.set_ylabel("Mean Loss")
     ax1.set_title("Fold 0 Train Loss (Patient-Balanced)", fontweight="bold")
@@ -2567,10 +2573,8 @@ def plot_pilot_training_curves_v2(history: Sequence[Mapping[str, Any]], output_p
     ax2.grid(alpha=0.35, ls="--")
     ax2.legend(fontsize=7.8, ncol=2)
 
-    fig.suptitle(
-        "Milestone 3A — Fold 0 Attention U-Net Development Pilot (NOT Final Benchmark; Outer-Test Locked)",
-        fontsize=11.5, fontweight="bold", y=0.96,
-    )
+    default_title = "Milestone 3A — Fold 0 Attention U-Net Development Pilot (NOT Final Benchmark; Outer-Test Locked)"
+    fig.suptitle(title if title is not None else default_title, fontsize=11.5, fontweight="bold", y=0.96)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=160)
@@ -2578,7 +2582,12 @@ def plot_pilot_training_curves_v2(history: Sequence[Mapping[str, Any]], output_p
     return str(output_path)
 
 
-def plot_pilot_patient_summary_v2(patient_rows: Sequence[Mapping[str, Any]], output_path: Path) -> str:
+def plot_pilot_patient_summary_v2(
+    patient_rows: Sequence[Mapping[str, Any]],
+    output_path: Path,
+    *,
+    title: Optional[str] = None,
+) -> str:
     """Render horizontal per-patient inner-validation primary_macro_4 Dice summary."""
     if not patient_rows:
         raise ValueError("Cannot plot patient summary: patient_rows is empty.")
@@ -2600,7 +2609,8 @@ def plot_pilot_patient_summary_v2(patient_rows: Sequence[Mapping[str, Any]], out
         ax.text(min(v + 0.015, 0.96), b.get_y() + b.get_height() / 2.0, f"{v:.3f}", va="center", fontsize=8.5, fontweight="bold")
     ax.set_xlim(0.0, 1.05)
     ax.set_xlabel("Patient-Averaged Primary Macro-4 Dice (ET, TC, WT, RC)")
-    ax.set_title("Milestone 3A Inner-Validation Per-Patient Summary (Development Pilot)", fontweight="bold")
+    default_title = "Milestone 3A Inner-Validation Per-Patient Summary (Development Pilot)"
+    ax.set_title(title if title is not None else default_title, fontweight="bold")
     ax.grid(axis="x", alpha=0.35, ls="--")
     ax.legend(fontsize=8.5, loc="lower right")
 
