@@ -106,6 +106,14 @@ M3E_DEFAULT_LABEL = (
     "Max 50 Epochs / T_max=50, Pragmatic Dev Early Stopping patience=10/min_delta=0.002; "
     "Single-Seed Exploratory — NOT Final Benchmark)"
 )
+M3F_DEFAULT_RUN_ID = "m3f_fold0_instancenorm_cew10_50ep"
+M3F_DEFAULT_CE_CLASS_WEIGHTS: Tuple[float, float, float, float, float] = (1.0, 10.0, 1.0, 1.0, 1.0)
+M3F_DEFAULT_LABEL = (
+    "Milestone 3F Fold 0 InstanceNorm3d Single-Variable NETC CE-Weight Sensitivity Experiment "
+    "(Exploratory ce_class_weights=(1,10,1,1,1) vs M3E (1,5,1,1,1), Unweighted Dice, "
+    "Max 50 Epochs / T_max=50, Pragmatic Dev Early Stopping patience=10/min_delta=0.002; "
+    "Single-Seed Exploratory — NOT Final Benchmark)"
+)
 # Verified empirical timings measured during Milestone 3C on Kaggle Tesla T4 (commit 27bff8e2)
 M3C_EMPIRICAL_KAGGLE_T4_TIMINGS_V2: Dict[str, Any] = {
     "source": "outputs/m3c_kaggle_recovered/m3c_fold0_instancenorm_ablation (Kaggle Tesla T4, commit 27bff8e2)",
@@ -3017,6 +3025,313 @@ def plot_m3e_vs_m3d_comparison_curves_v2(
     )
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 8. MILESTONE 3F — SINGLE-VARIABLE NETC WEIGHT SENSITIVITY ((1,10,1,1,1) vs M3E)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def build_fold0_m3f_cew10_config_v2(
+    *,
+    run_training: bool = False,
+    ce_class_weights: Sequence[float] = M3F_DEFAULT_CE_CLASS_WEIGHTS,
+    max_epochs: int = M3D_DEFAULT_MAX_EPOCHS,
+    early_stopping_enabled: bool = True,
+    early_stopping_patience: Optional[int] = M3D_DEFAULT_EARLY_STOPPING_PATIENCE,
+    early_stopping_min_delta: float = M3D_DEFAULT_EARLY_STOPPING_MIN_DELTA,
+    num_workers: int = 2,
+    pin_memory: bool = True,
+    cache_mode: str = "disk",
+    val_n_bootstrap: int = 500,
+    run_id: str = M3F_DEFAULT_RUN_ID,
+    model_preset: str = "baseline_full_instancenorm",
+) -> Fold0PilotConfigV2:
+    """
+    Construct the Milestone 3F Fold 0 ``Fold0PilotConfigV2`` by reusing M3E
+    and changing ONLY ``loss_config.ce_class_weights`` from ``(1,5,1,1,1)`` to
+    ``(1,10,1,1,1)`` (exploratory sensitivity test; may worsen precision,
+    empty-reference false positives, or other-region scores).
+    """
+    cfg_m3e_base = build_fold0_m3e_ce_weighted_config_v2(
+        run_training=run_training,
+        ce_class_weights=ce_class_weights,
+        max_epochs=max_epochs,
+        early_stopping_enabled=early_stopping_enabled,
+        early_stopping_patience=early_stopping_patience,
+        early_stopping_min_delta=early_stopping_min_delta,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        cache_mode=cache_mode,
+        val_n_bootstrap=val_n_bootstrap,
+        run_id=run_id,
+        model_preset=model_preset,
+    )
+    return replace(cfg_m3e_base, run_id=run_id, pilot_label=M3F_DEFAULT_LABEL)
+
+
+def verify_m3f_vs_m3e_parity_v2(
+    *,
+    m3e_run_metadata_path: Optional[Path] = None,
+    m3e_epoch_history_path: Optional[Path] = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    ce_class_weights: Sequence[float] = M3F_DEFAULT_CE_CLASS_WEIGHTS,
+    max_epochs: int = M3D_DEFAULT_MAX_EPOCHS,
+    seed: int = 20260401,
+    model_preset: str = "baseline_full_instancenorm",
+) -> Dict[str, Any]:
+    """
+    Verify strict single-variable experimental parity between Milestone 3E
+    (comparator, ``ce_class_weights=(1,5,1,1,1)``) and Milestone 3F
+    (``ce_class_weights=(1,10,1,1,1)``):
+      - ONLY ``loss_config.ce_class_weights`` (plus run identifiers) may differ.
+      - Soft-Dice remains unweighted, fresh weights match M3E identically, and
+        reconstructed patient-balanced sampling plans match M3E's recovered
+        epoch hashes (lightweight hash check; no preprocessing replay).
+    """
+    cfg_m3f = build_fold0_m3f_cew10_config_v2(
+        run_training=False,
+        ce_class_weights=ce_class_weights,
+        max_epochs=int(max_epochs),
+        model_preset=model_preset,
+    ).to_dict()
+
+    if m3e_run_metadata_path is not None and Path(m3e_run_metadata_path).is_file():
+        m3e_meta = json.loads(Path(m3e_run_metadata_path).read_text(encoding="utf-8"))
+        ref_cfg = dict(m3e_meta["config"])
+        comparator_source = str(m3e_run_metadata_path)
+    else:
+        ref_cfg = build_fold0_m3e_ce_weighted_config_v2(
+            run_training=False, max_epochs=int(max_epochs), model_preset=model_preset
+        ).to_dict()
+        comparator_source = "build_fold0_m3e_ce_weighted_config_v2()"
+
+    model = build_attention_unet_v2(ATTENTION_UNET_PRESETS_V2[model_preset], seed=seed)
+    param_stats = count_model_parameters_v2(model)
+    norm_inv = inspect_model_normalization_v2(model)
+    del model
+
+    intended_top_keys = {"run_id", "pilot_label", "run_training"}
+    recorded_intended: Dict[str, Any] = {}
+    unexpected_diffs: Dict[str, Any] = {}
+
+    for k in sorted(set(ref_cfg.keys()) | set(cfg_m3f.keys())):
+        rv = ref_cfg.get(k)
+        mv = cfg_m3f.get(k)
+        if k == "loss_config" and isinstance(rv, Mapping) and isinstance(mv, Mapping):
+            loss_intended: Dict[str, Any] = {}
+            loss_unexpected: Dict[str, Any] = {}
+            for lk in sorted(set(rv.keys()) | set(mv.keys())):
+                if rv.get(lk) != mv.get(lk):
+                    if lk == "ce_class_weights":
+                        loss_intended[lk] = {"m3e": rv.get(lk), "m3f": mv.get(lk)}
+                    else:
+                        loss_unexpected[lk] = {"m3e": rv.get(lk), "m3f": mv.get(lk)}
+            if loss_intended:
+                recorded_intended["loss_config"] = loss_intended
+            if loss_unexpected:
+                unexpected_diffs["loss_config"] = loss_unexpected
+        elif k == "model_architecture" and isinstance(rv, Mapping) and isinstance(mv, Mapping):
+            if canonicalize_model_architecture_v2(rv) != canonicalize_model_architecture_v2(mv):
+                unexpected_diffs[k] = {"m3e": rv, "m3f": mv}
+        elif k == "early_stopping":
+            if canonicalize_early_stopping_config_v2(rv) != canonicalize_early_stopping_config_v2(mv):
+                unexpected_diffs[k] = {"m3e": rv, "m3f": mv}
+        elif rv != mv:
+            if k in intended_top_keys:
+                recorded_intended[k] = {"m3e": rv, "m3f": mv}
+            else:
+                unexpected_diffs[k] = {"m3e": rv, "m3f": mv}
+
+    sampling_check: Dict[str, Any] = {"checked": False, "epochs_planned": 0, "matched_m3e_epochs": None}
+    if manifest_path is not None and Path(manifest_path).is_file():
+        manifest = load_verified_manifest_v2(manifest_path)
+        fold0_cases = manifest["folds"][0]["train_cases"]
+        case_dicts = [
+            {"case_id": cid, "patient_id": cid.rsplit("-", 1)[0], "fold": 0, "partition": "train"}
+            for cid in fold0_cases
+        ]
+        sampler = PatientBalancedScanSamplerV2(
+            case_dicts,
+            config=PatientBalancedSamplerConfigV2(samples_per_epoch=None, base_seed=seed),
+        )
+        plan_shas = [hash_sampling_plan_v2(sampler.plan_epoch(ep)) for ep in range(int(max_epochs))]
+        sampling_check["checked"] = True
+        sampling_check["epochs_planned"] = len(plan_shas)
+        if m3e_epoch_history_path is not None and Path(m3e_epoch_history_path).is_file():
+            m3e_hist = json.loads(Path(m3e_epoch_history_path).read_text(encoding="utf-8")).get("history", [])
+            m3e_shas = [str(h["sampling_plan_sha256"]) for h in m3e_hist]
+            matches = [a == b for a, b in zip(plan_shas[: len(m3e_shas)], m3e_shas)]
+            sampling_check["m3e_history_epochs_compared"] = len(m3e_shas)
+            sampling_check["n_epochs_matched_m3e"] = int(sum(matches))
+            sampling_check["matched_m3e_epochs"] = bool(len(m3e_shas) > 0 and all(matches))
+
+    expected_w = [float(w) for w in ce_class_weights]
+    all_passed = bool(
+        param_stats["total"] == 23_628_677
+        and norm_inv["n_batchnorm3d"] == 0
+        and len(unexpected_diffs) == 0
+        and cfg_m3f["loss_config"]["ce_class_weights"] == expected_w
+        and cfg_m3f["loss_config"]["dice_class_weights"] is None
+        and cfg_m3f["outer_test_locked"] is True
+        and sampling_check.get("matched_m3e_epochs") in (None, True)
+    )
+
+    return {
+        "ablation_version": NORM_ABLATION_V2_VERSION,
+        "experiment_id": cfg_m3f["run_id"],
+        "comparator_source": comparator_source,
+        "all_parity_checks_passed": all_passed,
+        "only_experimental_change": {
+            "parameter": "loss_config.ce_class_weights",
+            "m3e_value": list(M3E_DEFAULT_CE_CLASS_WEIGHTS),
+            "m3f_value": expected_w,
+            "class_mapping": {CLASS_CODES_V2[i]: expected_w[i] for i in range(len(expected_w))},
+            "dice_class_weights": None,
+            "ce_reduction": "voxel_mean: F.cross_entropy(..., weight=ce_w, reduction='none').mean()",
+            "exploratory_disclaimer": (
+                "Weight 10.0 on class 1 (NETC) is a bounded exploratory sensitivity check against M3E (5.0); "
+                "it is NOT guaranteed to improve results and may increase empty-reference false positives "
+                "or degrade other-region / patient-level performance."
+            ),
+        },
+        "seed": int(seed),
+        "model_preset": model_preset,
+        "planned_max_epochs": int(max_epochs),
+        "model_parameters": param_stats,
+        "normalization_inventory": {k: v for k, v in norm_inv.items() if k != "layers"},
+        "config_parity": {
+            "intended_differences": recorded_intended,
+            "unexpected_differences": unexpected_diffs,
+        },
+        "sampling_plan_parity": sampling_check,
+    }
+
+
+def build_m3f_vs_m3e_comparison_v2(
+    m3e_diag: Mapping[str, Any],
+    m3f_diag: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """
+    Build the Milestone 3F (NETC-weighted CE ``(1,10,1,1,1)``) vs. Milestone 3E
+    (NETC-weighted CE ``(1,5,1,1,1)``) continuous comparison JSON.
+
+    Both runs use ``InstanceNorm3d``, ``T_max=50``, identical max 50-epoch budget,
+    unweighted 4-class soft-Dice, and identical early-stopping / checkpoint-selection
+    rules. Preserves M3C/M3D/M3E reporting unchanged.
+    """
+    raw = build_m3d_vs_m3c_comparison_v2(m3e_diag, m3f_diag)
+
+    def _remap_pair(blk: Mapping[str, Any]) -> Dict[str, Any]:
+        remapped_rows = [
+            {
+                "metric": r["metric"],
+                "category": r["category"],
+                "m3e_cew5": r["m3c_10ep"],
+                "m3f_cew10": r["m3d_50ep"],
+                "delta_m3f_minus_m3e": r["delta_m3d_minus_m3c"],
+            }
+            for r in blk["comparison_rows"]
+        ]
+        return {
+            "m3e_epoch_index": blk["m3c_epoch_index"],
+            "m3f_epoch_index": blk["m3d_epoch_index"],
+            "m3f_checkpoint_role": blk["m3d_checkpoint_role"],
+            "comparison_rows": remapped_rows,
+        }
+
+    remapped_patients = [
+        {
+            "patient_id": r["patient_id"],
+            "n_visits": r["n_visits"],
+            "m3e_cew5_macro4_all": r["m3c_10ep_macro4_all"],
+            "m3f_cew10_macro4_all": r["m3d_50ep_macro4_all"],
+            "delta_m3f_minus_m3e": r["delta_m3d_minus_m3c"],
+            "improved": r["improved"],
+        }
+        for r in raw["patient_level_best_comparison"]["rows"]
+    ]
+
+    return {
+        "ablation_version": NORM_ABLATION_V2_VERSION,
+        "comparison_id": "m3f_vs_m3e_netc_weight_sensitivity",
+        "outer_test_locked": True,
+        "baseline_label": "M3E: NETC-weighted CE (1,5,1,1,1) (InstanceNorm, T_max=50, max 50 epochs)",
+        "candidate_label": "M3F: NETC-weighted CE (1,10,1,1,1) (InstanceNorm, T_max=50, max 50 epochs)",
+        "m3f_run_status": raw["m3d_run_status"],
+        "m3f_stop_reason": raw["m3d_stop_reason"],
+        "m3f_stopped_early": raw["m3d_stopped_early"],
+        "m3f_is_partial_run": raw["m3d_is_partial_run"],
+        "m3f_epochs_completed": raw["m3d_epochs_completed"],
+        "m3f_planned_max_epochs": raw["m3d_planned_max_epochs"],
+        "m3f_latest_checkpoint_role": raw["m3d_latest_checkpoint_role"],
+        "m3f_early_stopping_state": raw["m3d_early_stopping_state"],
+        "partial_run_warning": raw["partial_run_warning"],
+        "protocol_framing": {
+            "single_variable_change_note": (
+                "Milestone 3F compares M3F (NETC-weighted CE (1,10,1,1,1), voxel-mean reduction) "
+                "against M3E (NETC-weighted CE (1,5,1,1,1)). Both runs share identical InstanceNorm3d, "
+                "fresh weights (seed=20260401), Fold 0 splits, sampling, augmentation, AdamW(lr=1e-4), "
+                "T_max=50, max 50-epoch budget, unweighted 4-class soft-Dice, early stopping "
+                "(patience=10, min_delta=0.002), and predeclared checkpoint-selection rule."
+            ),
+            "training_loss_comparability_note": (
+                "M3F (1,10,1,1,1) and M3E (1,5,1,1,1) optimize different CE loss objectives; "
+                "therefore absolute training total and CE loss values are NOT directly comparable "
+                "between M3E and M3F. Compare runs via inner-validation metrics."
+            ),
+            "exploratory_weight_note": (
+                "Weight 10.0 on class 1 (NETC) is exploratory and may worsen results (e.g., higher "
+                "empty-reference NETC/ET/RC false positives, degraded other-region Dice, or patient-level regressions)."
+            ),
+            "predeclared_evaluation_criteria": (
+                "Evaluate best.pt and last.pt separately on NETC present-reference Dice, actual spatial "
+                "overlap TP voxels and nonzero-overlap scan count (never all-state empty-case Dice or "
+                "disjoint both_present counts), NETC/ET/RC empty-reference false positives, other-region "
+                "performance (WT/SNFH/ET/TC/RC), operational all-four-zero MRI FG, and patient-level regressions."
+            ),
+        },
+        "best_checkpoint_comparison": _remap_pair(raw["best_checkpoint_comparison"]),
+        "final_or_latest_checkpoint_comparison": _remap_pair(raw["final_or_latest_checkpoint_comparison"]),
+        "patient_level_best_comparison": {
+            "n_patients": len(remapped_patients),
+            "n_improved": raw["patient_level_best_comparison"]["n_improved"],
+            "n_worsened": raw["patient_level_best_comparison"]["n_worsened"],
+            "rows": remapped_patients,
+        },
+        "m3f_best_netc_spatial_overlap": raw["m3d_best_netc_spatial_overlap"],
+        "m3f_final_or_latest_netc_spatial_overlap": raw["m3d_final_or_latest_netc_spatial_overlap"],
+    }
+
+
+def plot_m3f_vs_m3e_comparison_curves_v2(
+    m3e_history: Sequence[Mapping[str, Any]],
+    m3f_history: Sequence[Mapping[str, Any]],
+    output_path: Path,
+) -> str:
+    """
+    Render 3-panel learning-curve comparison for Milestone 3F ((1,10,1,1,1)) vs.
+    Milestone 3E ((1,5,1,1,1)) with accurate labels and explicit non-comparability
+    note for different training loss objectives.
+    """
+    return plot_norm_comparison_curves_v2(
+        m3e_history,
+        m3f_history,
+        output_path,
+        baseline_short_label="M3E",
+        candidate_short_label="M3F",
+        baseline_legend_label="M3E: NETC CE (1,5,1,1,1)",
+        candidate_legend_label="M3F: NETC CE (1,10,1,1,1)",
+        loss_panel_subtitle="(Dashed=M3E CE x5 | Solid=M3F CE x10)",
+        loss_panel_note=(
+            "Different objectives: CE (1,5,1,1,1) vs (1,10,1,1,1)\n"
+            "training losses are NOT directly comparable in absolute value."
+        ),
+        suptitle="Milestone 3F vs. M3E — Fold 0 Single-Variable NETC CE-Weight Sensitivity (Outer Test Locked)",
+        subtitle=(
+            "M3E: NETC CE (1,5,1,1,1)  |  M3F: NETC CE (1,10,1,1,1)  |  "
+            "Both: InstanceNorm, T_max=50, identical max 50-epoch budget"
+        ),
+    )
+
+
 __all__ = [
     "M3A_VERIFIED_KAGGLE_DATA_DIR",
     "M3C_DEFAULT_LABEL",
@@ -3030,13 +3345,18 @@ __all__ = [
     "M3E_DEFAULT_CE_CLASS_WEIGHTS",
     "M3E_DEFAULT_LABEL",
     "M3E_DEFAULT_RUN_ID",
+    "M3F_DEFAULT_CE_CLASS_WEIGHTS",
+    "M3F_DEFAULT_LABEL",
+    "M3F_DEFAULT_RUN_ID",
     "NORM_ABLATION_V2_VERSION",
     "assert_distinct_run_directories_v2",
     "build_fold0_instancenorm_50ep_config_v2",
     "build_fold0_instancenorm_config_v2",
     "build_fold0_m3e_ce_weighted_config_v2",
+    "build_fold0_m3f_cew10_config_v2",
     "build_m3d_vs_m3c_comparison_v2",
     "build_m3e_vs_m3d_comparison_v2",
+    "build_m3f_vs_m3e_comparison_v2",
     "build_predeclared_norm_comparison_v2",
     "compute_netc_spatial_overlap_summary_v2",
     "demonstrate_batch_size_1_norm_equivalence_v2",
@@ -3045,11 +3365,13 @@ __all__ = [
     "load_saved_norm_comparison_v2",
     "plot_m3c_patient_and_fp_deltas_v2",
     "plot_m3e_vs_m3d_comparison_curves_v2",
+    "plot_m3f_vs_m3e_comparison_curves_v2",
     "plot_norm_comparison_curves_v2",
     "plot_norm_matched_case_overlay_v2",
     "resolve_local_prediction_path_v2",
     "verify_50ep_budget_parity_v2",
     "verify_m3e_vs_m3d_parity_v2",
+    "verify_m3f_vs_m3e_parity_v2",
     "verify_normalization_experiment_parity_v2",
     "verify_recovered_m3a_m3c_identity_v2",
 ]
