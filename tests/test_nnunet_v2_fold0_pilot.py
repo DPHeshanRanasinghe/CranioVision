@@ -67,6 +67,7 @@ MANIFEST_PATH = REPO_ROOT / "data" / "splits" / "brats_gli_2024_5fold_patient_gr
 NNUNET_NB = REPO_ROOT / "research" / "training" / "nnunet_v2_fold0_3d_fullres_pilot_kaggle.ipynb"
 NNUNET_SEED2026_NB = REPO_ROOT / "research" / "training" / "nnunet_v2_fold0_3d_fullres_seed2026_kaggle.ipynb"
 NNUNET_REVIEW_NB = REPO_ROOT / "research" / "training" / "nnunet_v2_fold0_results_review.ipynb"
+NNUNET_STABILITY_REVIEW_NB = REPO_ROOT / "research" / "training" / "nnunet_v2_fold0_seed2026_stability_review.ipynb"
 
 
 def _save_nii(path: Path, data: np.ndarray, affine: np.ndarray) -> None:
@@ -868,3 +869,85 @@ def test_nnunet_seed2026_kaggle_notebook_is_clean_ast_valid_and_training_off() -
     assert "stage_val_gt_segmentations_v2" in all_src
     assert "checkpoint_best.pth" in all_src and "checkpoint_final.pth" in all_src
     assert "compare_nnunet_fold0_seeds_v2" in all_src
+
+
+def test_nnunet_seed2026_stability_review_notebook_is_clean_and_ast_valid() -> None:
+    assert NNUNET_STABILITY_REVIEW_NB.is_file()
+    nb = json.loads(NNUNET_STABILITY_REVIEW_NB.read_text(encoding="utf-8"))
+    assert sum(len(c.get("outputs", [])) for c in nb["cells"]) == 0
+    assert sum(1 for c in nb["cells"] if c.get("execution_count") is not None) == 0
+    all_src = ""
+    for i, c in enumerate(nb["cells"]):
+        if c["cell_type"] == "code":
+            src = "".join(c["source"])
+            ast.parse(src, filename=f"stability_review_cell_{i}")
+            all_src += "\n" + src
+    assert "verify_two_seed_recovered_artifacts_v2" in all_src
+    assert "build_two_seed_stability_summary_v2" in all_src
+    assert "selected_winning_seed" in all_src
+    assert "provenance_verification_complete" in all_src
+    assert "nnUNetv2_train" not in all_src
+    assert "nnUNetv2_predict" not in all_src
+
+
+def test_two_seed_stability_et_miss_and_provenance_if_recovered_present() -> None:
+    orig_root = REPO_ROOT / "outputs" / "nnunet_fold0_kaggle_recovered"
+    seed_root = REPO_ROOT / "outputs" / "nnunet_seed2026_kaggle_recovered"
+    prov_path = REPO_ROOT / "outputs" / "brats_provenance_review" / "research_findings.json"
+    if not (orig_root.is_dir() and seed_root.is_dir() and prov_path.is_file()):
+        pytest.skip("Local recovered two-seed or provenance artifacts not present.")
+
+    from src.cranovision.analysis.nnunet_seed_stability_v2 import (
+        analyze_et_misses_two_seed_v2,
+        load_brats_provenance_findings_v2,
+        verify_two_seed_recovered_artifacts_v2,
+    )
+
+    integ = verify_two_seed_recovered_artifacts_v2(
+        orig_recovered_root=orig_root,
+        seed_recovered_root=seed_root,
+        manifest_path=MANIFEST_PATH,
+    )
+    assert integ["all_checks_passed"] is True
+    assert integ["outer_test_locked"] is True
+    assert integ["original_run"]["explicit_seed"] is None
+    assert integ["seed2026_run"]["explicit_seed"] == 2026
+    assert integ["cross_run_parity"]["n_weight_tensors_differing_between_runs"] == 291
+
+    fold0 = load_fold0_manifest_partition_v2(MANIFEST_PATH)
+    orig_val = (
+        orig_root
+        / "outputs"
+        / "nnunet_v2_fold0_pilot"
+        / "nnUNet_results"
+        / NNUNET_DATASET_NAME
+        / f"{NNUNET_PILOT_TRAINER}__nnUNetPlans__3d_fullres"
+        / "fold_0"
+        / "validation"
+    )
+    seed_val = (
+        seed_root
+        / "outputs"
+        / "nnunet_v2_fold0_pilot_seed2026"
+        / "nnUNet_results"
+        / NNUNET_DATASET_NAME
+        / f"{NNUNET_REPRO_TRAINER_SEED2026}__nnUNetPlans__3d_fullres"
+        / "fold_0"
+        / "validation"
+    )
+    et = analyze_et_misses_two_seed_v2(
+        orig_pred_dir=orig_val,
+        seed_pred_dir=seed_val,
+        raw_data_dir=REPO_ROOT / "data" / "raw" / "BraTS2024_small_dataset",
+        fold0=fold0,
+    )
+    assert et["exact_same_9_scans_missed"] is True
+    assert et["n_recurring_empty_misses"] == 9
+    assert et["recurring_miss_mechanisms"]["bg_absorbed_case_ids"] == ["BraTS-GLI-02103-102"]
+    assert et["recurring_miss_mechanisms"]["netc_confused_voxels_original"] == 0
+    assert et["recurring_miss_mechanisms"]["netc_confused_voxels_seed2026"] == 0
+
+    prov = load_brats_provenance_findings_v2(prov_path)
+    assert prov["provenance_verification_complete"] is False
+    assert prov["official_label_correction"]["date"] == "2024-06-17"
+    assert prov["kaggle_mirror"]["official_release_identity"] == "unverified"
