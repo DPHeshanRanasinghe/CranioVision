@@ -22,7 +22,7 @@
 - **Two-phase train-only planning (`src/cranovision/training/nnunet_v2_fold0_pilot.py`):**
   1. **Phase A (Train-only staging):** Symlinks ONLY the `118` training scans into `nnUNet_raw/Dataset501_CranioVisionBraTSF0/` (`~0 MB` raw duplication).
   2. **Phase B (Train-only fingerprinting & planning):** Runs `nnUNetv2_extract_fingerprint`, `nnUNetv2_plan_experiment -pl ExperimentPlanner -gpu_memory_target 12`, and `nnUNetv2_preprocess -c 3d_fullres` strictly on the `118` training scans; freezes and records SHA-256 hashes of `dataset_fingerprint.json` and `nnUNetPlans.json`.
-  3. **Phase C (Frozen-plan val preprocessing & exact splits):** Stages the `41` inner-val scans, preprocesses them via `DefaultPreprocessor` using the frozen `nnUNetPlans.json` (asserting SHA-256 immutability of fingerprint & plans), and writes deterministic `splits_final.json` (`[{"train": 118, "val": 41}]`) so nnU-Net's default random 5-fold split is never used.
+  3. **Phase C (Frozen-plan val preprocessing, `gt_segmentations/` staging & exact splits):** Stages the `41` inner-val scans, preprocesses them via `DefaultPreprocessor` using the frozen `nnUNetPlans.json`, populates `nnUNet_preprocessed/Dataset501_CranioVisionBraTSF0/gt_segmentations/` with the `41` inner-val native reference masks (`stage_val_gt_segmentations_v2`, required by nnU-Net's post-training `perform_actual_validation` scoring, asserting zero outer-test masks and SHA-256 immutability of fingerprint & plans), and writes deterministic `splits_final.json` (`[{"train": 118, "val": 41}]`) so nnU-Net's default random 5-fold split is never used.
 
 ---
 

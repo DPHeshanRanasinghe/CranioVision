@@ -25,6 +25,10 @@ import nibabel as nib
 import numpy as np
 import pytest
 
+from src.cranovision.analysis.nnunet_fold0_recovery_v2 import (
+    verify_nnunet_best_vs_final_weights_v2,
+    verify_nnunet_recovered_artifacts_v2,
+)
 from src.cranovision.training.nnunet_v2_fold0_pilot import (
     NNUNET_CHANNEL_NAMES,
     NNUNET_DATASET_ID,
@@ -42,6 +46,7 @@ from src.cranovision.training.nnunet_v2_fold0_pilot import (
     run_nnunet_t4_preflight_probe_v2,
     stage_nnunet_fold0_train_only_raw_v2,
     stage_nnunet_fold0_val_after_frozen_plan_v2,
+    stage_val_gt_segmentations_v2,
     verify_frozen_nnunet_plan_hashes_v2,
     write_nnunet_fold0_splits_final_v2,
 )
@@ -49,6 +54,7 @@ from src.cranovision.training.nnunet_v2_fold0_pilot import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = REPO_ROOT / "data" / "splits" / "brats_gli_2024_5fold_patient_grouped_v1.json"
 NNUNET_NB = REPO_ROOT / "research" / "training" / "nnunet_v2_fold0_3d_fullres_pilot_kaggle.ipynb"
+NNUNET_REVIEW_NB = REPO_ROOT / "research" / "training" / "nnunet_v2_fold0_results_review.ipynb"
 
 
 def _save_nii(path: Path, data: np.ndarray, affine: np.ndarray) -> None:
@@ -269,6 +275,141 @@ def test_nnunet_kaggle_notebook_is_clean_ast_valid_and_training_off() -> None:
     assert "evaluate_nnunet_native_predictions_v2" in all_src
 
 
+def test_stage_val_gt_segmentations_populates_val_masks_locks_outer_test_and_preserves_plans(tmp_path: Path) -> None:
+    """
+    Regression test for the Kaggle post-training scoring failure:
+    Phase B nnUNetv2_preprocess populates gt_segmentations/ with train masks ONLY.
+    stage_val_gt_segmentations_v2 must populate all inner-val native reference masks
+    into gt_segmentations/, reject outer-test masks, and keep frozen plan hashes unchanged.
+    """
+    raw_dir, fold0 = _build_synthetic_brats_tree(tmp_path)
+    nnu_raw = tmp_path / "nnUNet_raw"
+    nnu_pp = tmp_path / "nnUNet_preprocessed"
+
+    stage_nnunet_fold0_train_only_raw_v2(
+        raw_data_dir=raw_dir, nnunet_raw_root=nnu_raw, fold0=fold0, link_mode="copy"
+    )
+    pp_ds = nnu_pp / NNUNET_DATASET_NAME
+    gt_dir = pp_ds / "gt_segmentations"
+    gt_dir.mkdir(parents=True)
+    # Simulate Phase B: only train masks in gt_segmentations/
+    for cid in fold0["train_cases"]:
+        src = nnu_raw / NNUNET_DATASET_NAME / "labelsTr" / f"{cid}.nii"
+        (gt_dir / f"{cid}.nii").write_bytes(src.read_bytes())
+
+    (pp_ds / "dataset_fingerprint.json").write_text(json.dumps({"shapes_after_crop": [[12, 12, 12]] * 2}), encoding="utf-8")
+    (pp_ds / "nnUNetPlans.json").write_text(json.dumps({"configurations": {"3d_fullres": {"patch_size": [128, 128, 128]}}}), encoding="utf-8")
+    frozen = record_frozen_nnunet_plan_hashes_v2(nnunet_preprocessed_root=nnu_pp)
+
+    stage_nnunet_fold0_val_after_frozen_plan_v2(
+        raw_data_dir=raw_dir, nnunet_raw_root=nnu_raw, fold0=fold0, frozen_record=frozen, link_mode="copy"
+    )
+    assert not (gt_dir / "BraTS-GLI-00003-100.nii").exists()
+    assert not (gt_dir / "BraTS-GLI-00004-100.nii").exists()
+
+    gt_res = stage_val_gt_segmentations_v2(
+        nnunet_raw_root=nnu_raw,
+        nnunet_preprocessed_root=nnu_pp,
+        fold0=fold0,
+        frozen_record=frozen,
+    )
+    assert gt_res["n_val_gt_copied"] == 2
+    assert gt_res["n_val_gt_verified"] == 2
+    assert gt_res["n_total_gt_segmentations"] == 4
+    assert gt_res["n_outer_test_gt_present"] == 0
+    assert gt_res["frozen_plan_post_check"]["fingerprint_unchanged"] is True
+    assert gt_res["frozen_plan_post_check"]["plans_unchanged"] is True
+    for cid in fold0["val_cases"]:
+        assert (gt_dir / f"{cid}.nii").is_file()
+
+    # Outer-test mask present in gt_segmentations/ -> immediate lock failure!
+    (gt_dir / "BraTS-GLI-00005-100.nii").write_bytes(b"leak")
+    with pytest.raises(RuntimeError, match="OUTER-TEST LOCK VIOLATION"):
+        stage_val_gt_segmentations_v2(
+            nnunet_raw_root=nnu_raw,
+            nnunet_preprocessed_root=nnu_pp,
+            fold0=fold0,
+            frozen_record=frozen,
+        )
+
+
+def test_verify_nnunet_best_vs_final_weights_identical_and_differing(tmp_path: Path) -> None:
+    import torch
+
+    d_same = tmp_path / "same"
+    d_same.mkdir()
+    w = {"layer.weight": torch.tensor([[1.0, -2.0], [3.0, 4.0]], dtype=torch.float32)}
+    ck = {"network_weights": w, "current_epoch": 50, "_best_ema": 0.7369}
+    torch.save(ck, d_same / "checkpoint_best.pth")
+    torch.save(ck, d_same / "checkpoint_final.pth")
+    res_same = verify_nnunet_best_vs_final_weights_v2(d_same)
+    assert res_same["weights_identical"] is True
+    assert res_same["n_differing_tensors"] == 0
+    assert res_same["max_abs_weight_diff"] == 0.0
+    assert res_same["additional_inference_required"] is False
+
+    d_diff = tmp_path / "diff"
+    d_diff.mkdir()
+    w2 = {"layer.weight": torch.tensor([[1.0, -2.0], [3.0, 4.25]], dtype=torch.float32)}
+    torch.save({"network_weights": w, "current_epoch": 42, "_best_ema": 0.74}, d_diff / "checkpoint_best.pth")
+    torch.save({"network_weights": w2, "current_epoch": 50, "_best_ema": 0.74}, d_diff / "checkpoint_final.pth")
+    res_diff = verify_nnunet_best_vs_final_weights_v2(d_diff)
+    assert res_diff["weights_identical"] is False
+    assert res_diff["n_differing_tensors"] == 1
+    assert res_diff["max_abs_weight_diff"] == pytest.approx(0.25)
+    assert res_diff["additional_inference_required"] is True
+
+
+def test_nnunet_results_review_notebook_is_clean_and_ast_valid() -> None:
+    assert NNUNET_REVIEW_NB.is_file()
+    nb = json.loads(NNUNET_REVIEW_NB.read_text(encoding="utf-8"))
+    assert sum(len(c.get("outputs", [])) for c in nb["cells"]) == 0
+    assert sum(1 for c in nb["cells"] if c.get("execution_count") is not None) == 0
+    all_src = ""
+    for i, c in enumerate(nb["cells"]):
+        if c["cell_type"] == "code":
+            src = "".join(c["source"])
+            ast.parse(src, filename=f"review_cell_{i}")
+            all_src += "\n" + src
+    assert "verify_nnunet_recovered_artifacts_v2" in all_src
+    assert "verify_nnunet_best_vs_final_weights_v2" in all_src
+    assert "build_nnunet_vs_m3e_recovery_summary_v2" in all_src
+    assert "select_nnunet_review_examples_v2" in all_src
+    assert "nnUNetv2_train" not in all_src  # Strictly evaluation-only recovery!
+
+
+def test_recovered_kaggle_fold0_artifacts_integrity_and_weight_identity_if_present() -> None:
+    rec_root = REPO_ROOT / "outputs" / "nnunet_fold0_kaggle_recovered"
+    if not rec_root.is_dir():
+        pytest.skip("Local private recovered nnU-Net Kaggle artifacts not present.")
+    integrity = verify_nnunet_recovered_artifacts_v2(
+        recovered_root=rec_root,
+        manifest_path=MANIFEST_PATH,
+    )
+    assert integrity["all_checks_passed"] is True
+    assert integrity["n_recovered_files_verified"] == integrity["n_recovered_files_expected"]
+    assert integrity["frozen_plan_check"]["fingerprint_unchanged"] is True
+    assert integrity["frozen_plan_check"]["plans_unchanged"] is True
+    assert integrity["splits_final_exact_fold0_match"] is True
+    assert integrity["n_saved_val_predictions"] == 41
+    assert integrity["outer_test_locked"] is True
+
+    res_fold0 = (
+        rec_root
+        / "outputs"
+        / "nnunet_v2_fold0_pilot"
+        / "nnUNet_results"
+        / NNUNET_DATASET_NAME
+        / f"{NNUNET_PILOT_TRAINER}__nnUNetPlans__3d_fullres"
+        / "fold_0"
+    )
+    wc = verify_nnunet_best_vs_final_weights_v2(res_fold0)
+    assert wc["weights_identical"] is True
+    assert wc["n_differing_tensors"] == 0
+    assert wc["max_abs_weight_diff"] == 0.0
+    assert wc["additional_inference_required"] is False
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # TIER 2: TINY REAL nnunetv2==2.6.4 FRAMEWORK INTEGRATION CHECK
 # (Distinct from full real-BraTS Kaggle T4 execution!)
@@ -328,6 +469,10 @@ def test_real_nnunetv2_264_preprocessing_trainer_step_checkpoint_resume_and_expo
     assert "3d_fullres" in frozen["configurations_planned"]
 
     # 2. Phase C: Stage val cases + real DefaultPreprocessor using FROZEN plans
+    # Confirm Phase B populated gt_segmentations/ with train masks ONLY (reproducing Kaggle failure mode)
+    gt_dir = nnu_pp / NNUNET_DATASET_NAME / "gt_segmentations"
+    assert sorted(p.name for p in gt_dir.glob("*.nii")) == [f"{c}.nii" for c in sorted(fold0["train_cases"])]
+
     stage_nnunet_fold0_val_after_frozen_plan_v2(
         raw_data_dir=raw_dir, nnunet_raw_root=nnu_raw, fold0=fold0, frozen_record=frozen, link_mode="copy"
     )
@@ -339,6 +484,13 @@ def test_real_nnunetv2_264_preprocessing_trainer_step_checkpoint_resume_and_expo
         configuration_name="3d_fullres",
     )
     assert val_pp["n_val_cases_preprocessed"] == 2
+    assert val_pp["gt_segmentations_staging"]["n_val_gt_copied"] == 2
+    assert val_pp["gt_segmentations_staging"]["n_val_gt_verified"] == 2
+    assert val_pp["gt_segmentations_staging"]["n_total_gt_segmentations"] == 4
+    assert val_pp["gt_segmentations_staging"]["n_outer_test_gt_present"] == 0
+    assert sorted(p.name for p in gt_dir.glob("*.nii")) == [
+        f"{c}.nii" for c in sorted(fold0["train_cases"] + fold0["val_cases"])
+    ]
     assert val_pp["frozen_plan_post_check"]["fingerprint_unchanged"] is True
     assert val_pp["frozen_plan_post_check"]["plans_unchanged"] is True
 
@@ -394,8 +546,10 @@ def test_real_nnunetv2_264_preprocessing_trainer_step_checkpoint_resume_and_expo
     assert abs(float(t2.optimizer.param_groups[0]["lr"]) - expected_resumed_lr) < 1e-10
     assert torch.equal(next(t2.network.parameters()).detach(), w1_ref)
 
-    # 5. Real NibabelIOWithReorient native-space export round-trip + strict metrics_v2 eval
+    # 5. Real NibabelIOWithReorient native-space export round-trip + nnU-Net compute_metrics_on_folder + strict metrics_v2 eval
+    from nnunetv2.evaluation.evaluate_predictions import compute_metrics_on_folder
     from nnunetv2.imageio.nibabel_reader_writer import NibabelIOWithReorient
+    from nnunetv2.utilities.label_handling.label_handling import LabelManager
 
     rw = NibabelIOWithReorient()
     pred_dir = tmp_path / "exported_native_preds"
@@ -405,8 +559,23 @@ def test_real_nnunetv2_264_preprocessing_trainer_step_checkpoint_resume_and_expo
         seg_file = str(nnu_raw / NNUNET_DATASET_NAME / "labelsTr" / f"{cid}.nii")
         _imgs, props = rw.read_images(img_files)
         seg_reoriented, _ = rw.read_seg(seg_file)
-        # Export segmentation back to native space via NibabelIOWithReorient.write_seg
-        rw.write_seg(seg_reoriented[0].astype(np.uint8), str(pred_dir / f"{cid}.nii.gz"), props)
+        # Export segmentation back to native space via NibabelIOWithReorient.write_seg (.nii matching dataset.json)
+        rw.write_seg(seg_reoriented[0].astype(np.uint8), str(pred_dir / f"{cid}.nii"), props)
+
+    # Prove nnU-Net's exact post-training scoring call succeeds against Phase-C populated gt_segmentations/
+    lm = LabelManager(ds_json["labels"], regions_class_order=None)
+    nnu_summary = compute_metrics_on_folder(
+        folder_ref=str(gt_dir),
+        folder_pred=str(pred_dir),
+        output_file=str(pred_dir / "summary.json"),
+        image_reader_writer=rw,
+        file_ending=".nii",
+        regions_or_labels=lm.foreground_labels,
+        ignore_label=lm.ignore_label,
+        num_processes=1,
+    )
+    assert (pred_dir / "summary.json").is_file()
+    assert nnu_summary["foreground_mean"]["Dice"] == pytest.approx(1.0)
 
     eval_out = evaluate_nnunet_native_predictions_v2(
         pred_dir=pred_dir,

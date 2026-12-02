@@ -524,6 +524,68 @@ def write_nnunet_fold0_splits_final_v2(
     }
 
 
+def stage_val_gt_segmentations_v2(
+    *,
+    nnunet_raw_root: Path,
+    nnunet_preprocessed_root: Path,
+    fold0: Mapping[str, Any],
+    frozen_record: Mapping[str, Any],
+    dataset_name: str = NNUNET_DATASET_NAME,
+) -> Dict[str, Any]:
+    """
+    Populate ``nnUNet_preprocessed/<dataset_name>/gt_segmentations/`` with the
+    Fold 0 inner-validation native reference masks so nnU-Net v2's post-training
+    ``perform_actual_validation`` scoring succeeds without touching frozen plans
+    or leaking outer-test masks.
+    """
+    verify_frozen_nnunet_plan_hashes_v2(frozen_record)
+
+    ds_raw = Path(nnunet_raw_root) / dataset_name
+    ds_pp = Path(nnunet_preprocessed_root) / dataset_name
+    dataset_json = json.loads((ds_raw / "dataset.json").read_text(encoding="utf-8"))
+    file_ending = str(dataset_json["file_ending"])
+
+    gt_dir = ds_pp / "gt_segmentations"
+    gt_dir.mkdir(parents=True, exist_ok=True)
+
+    val_cases = sorted(fold0["val_cases"])
+    test_set = set(fold0["test_cases_locked"])
+    copied = 0
+    already_present = 0
+    for cid in val_cases:
+        if cid in test_set:
+            raise ValueError(f"OUTER-TEST LOCK VIOLATION: {cid} is in outer test!")
+        src = ds_raw / "labelsTr" / f"{cid}{file_ending}"
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing staged val label mask: {src}")
+        dst = gt_dir / f"{cid}{file_ending}"
+        if dst.is_file():
+            already_present += 1
+        else:
+            shutil.copy2(str(src.resolve()), str(dst))
+            copied += 1
+
+    # Guard: ensure every val mask is present and ZERO outer-test masks exist in gt_segmentations/
+    gt_names = {p.name[:-len(file_ending)] for p in gt_dir.iterdir() if p.is_file() and p.name.endswith(file_ending)}
+    missing_val = sorted(set(val_cases) - gt_names)
+    leaked_test = sorted(gt_names & test_set)
+    if missing_val:
+        raise RuntimeError(f"gt_segmentations missing inner-val masks: {missing_val[:10]}")
+    if leaked_test:
+        raise RuntimeError(f"OUTER-TEST LOCK VIOLATION in gt_segmentations: {leaked_test[:10]}")
+
+    post_check = verify_frozen_nnunet_plan_hashes_v2(frozen_record)
+    return {
+        "gt_segmentations_dir": str(gt_dir),
+        "n_val_gt_copied": copied,
+        "n_val_gt_already_present": already_present,
+        "n_val_gt_verified": len(val_cases),
+        "n_total_gt_segmentations": len(gt_names),
+        "n_outer_test_gt_present": 0,
+        "frozen_plan_post_check": post_check,
+    }
+
+
 def preprocess_val_cases_with_frozen_plans_v2(
     *,
     nnunet_raw_root: Path,
@@ -537,8 +599,10 @@ def preprocess_val_cases_with_frozen_plans_v2(
     """
     Preprocess ONLY the Fold 0 inner-validation cases using nnU-Net v2's
     ``DefaultPreprocessor`` driven strictly by the frozen training plans
-    (``nnUNetPlans.json``). Never calls fingerprint extraction or planning.
-    Asserts fingerprint and plan SHA-256 hashes remain bit-identical afterward.
+    (``nnUNetPlans.json``), AND populate ``gt_segmentations/`` with the 41
+    inner-validation native reference masks required by nnU-Net's post-training
+    scoring. Never calls fingerprint extraction or planning. Asserts fingerprint
+    and plan SHA-256 hashes remain bit-identical afterward.
     """
     verify_frozen_nnunet_plan_hashes_v2(frozen_record)
     from nnunetv2.preprocessing.preprocessors.default_preprocessor import DefaultPreprocessor
@@ -563,12 +627,21 @@ def preprocess_val_cases_with_frozen_plans_v2(
         out_stub = str(out_dir / cid)
         preprocessor.run_case_save(out_stub, img_files, seg_file, plans_manager, config_manager, dataset_json)
 
+    gt_staging = stage_val_gt_segmentations_v2(
+        nnunet_raw_root=nnunet_raw_root,
+        nnunet_preprocessed_root=nnunet_preprocessed_root,
+        fold0=fold0,
+        frozen_record=frozen_record,
+        dataset_name=dataset_name,
+    )
+
     post_check = verify_frozen_nnunet_plan_hashes_v2(frozen_record)
     return {
         "n_val_cases_preprocessed": len(val_cases),
         "configuration": configuration_name,
         "output_dir": str(out_dir),
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
+        "gt_segmentations_staging": gt_staging,
         "frozen_plan_post_check": post_check,
     }
 
@@ -1070,6 +1143,7 @@ __all__ = [
     "run_nnunet_t4_preflight_probe_v2",
     "stage_nnunet_fold0_train_only_raw_v2",
     "stage_nnunet_fold0_val_after_frozen_plan_v2",
+    "stage_val_gt_segmentations_v2",
     "verify_frozen_nnunet_plan_hashes_v2",
     "write_nnunet_fold0_splits_final_v2",
 ]
