@@ -351,6 +351,43 @@ def test_per_epoch_checkpoint_resume_and_native_eval_best_last(tmp_path: Path) -
     assert len(best_ev["patient_level_results"]) == 2
 
 
+def test_native_validation_reads_nested_raw_modalities_for_zero_mri_audit(tmp_path: Path, monkeypatch) -> None:
+    """Exercise the real disk audit skipped by the original synthetic runner tests."""
+    cid = "BraTS-GLI-90005-100"
+    case = _write_synthetic_brats_case(
+        tmp_path, cid, patient_id="BraTS-GLI-90005", partition="val", seed=5
+    )
+    # Resolve MRI paths without requiring a segmentation in the raw audit.
+    Path(case["label"]).unlink()
+    # The evaluation loader still needs its reference, stored separately.
+    label_path = tmp_path / "reference.nii.gz"
+    nib.save(nib.Nifti1Image(np.zeros((64, 64, 64), dtype=np.uint8), np.eye(4)), label_path)
+    case["label"] = str(label_path)
+    loader, _ = swin_unetr_fold0_v2.build_eval_loader_v2(
+        data_dir=tmp_path, case_dicts_override=[case], allow_synthetic_override=True,
+        preprocess_config=PreprocessConfigV2(min_spatial_size=(64, 64, 64)),
+        cache_mode="memory", num_workers=0,
+    )
+    def fake_infer(model, image, *, config, device):
+        return {"pred_labels_pp": np.full(tuple(image.shape[-3:]), 4, dtype=np.uint8)}
+    monkeypatch.setattr(swin_unetr_fold0_v2, "sliding_window_infer_v2", fake_infer)
+    result = evaluate_swin_unetr_native_val_v2(
+        model=torch.nn.Identity(), val_loader=loader, sw_config=None,
+        device=torch.device("cpu"), data_dir=tmp_path, n_bootstrap=2,
+        save_predictions_dir=tmp_path / "predictions",
+    )
+    nonzero_any = np.zeros((64, 64, 64), dtype=bool)
+    for path in case["image"]:
+        nonzero_any |= np.asarray(nib.load(path).dataobj) != 0
+    assert not nonzero_any.all()
+    row = result["all_four_zero_mri_audit"]["per_scan"][0]
+    assert row["all_four_zero_mri_voxels"] == int((~nonzero_any).sum())
+    pred = np.asarray(nib.load(tmp_path / "predictions" / f"{cid}_pred.nii.gz").dataobj)
+    expected_fp = int(((pred > 0) & ~nonzero_any).sum())
+    assert expected_fp > 0
+    assert row["pred_fg_on_all_four_zero_mri_voxels"] == expected_fp
+
+
 def test_kaggle_notebook_hygiene_and_actual_helper_signatures() -> None:
     assert KAGGLE_NOTEBOOK_PATH.is_file(), f"Missing notebook: {KAGGLE_NOTEBOOK_PATH}"
     nb = json.loads(KAGGLE_NOTEBOOK_PATH.read_text(encoding="utf-8"))

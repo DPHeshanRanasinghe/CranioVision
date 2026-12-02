@@ -1848,7 +1848,7 @@ def evaluate_swin_unetr_native_val_v2(
             all4zero_fg_vox = 0
             all4zero_total_vox: Optional[int] = None
             if data_dir is not None:
-                cpaths = resolve_case_paths_v2(Path(data_dir), cid, require_seg=False)
+                cpaths = resolve_case_paths_v2(Path(data_dir) / cid, cid, require_label=False)
                 nonzero_any = np.zeros(pred_native.shape, dtype=np.bool_)
                 for mod in MODALITY_ORDER_V2:
                     vol = np.asarray(nib.load(str(cpaths[mod])).dataobj)
@@ -1960,7 +1960,7 @@ def evaluate_swin_unetr_best_and_last_v2(
     model, _ = build_swin_unetr_v2(arch_cfg, seed=config.seed, strict_monai_pin=strict_monai_pin)
     model = model.to(device)
 
-    raw_data_for_audit = None if allow_synthetic_override else Path(data_dir)
+    raw_data_for_audit = Path(data_dir)
 
     # 1. Evaluate best.pt
     load_checkpoint_v2(
@@ -2266,7 +2266,7 @@ def run_swin_unetr_fold0_baseline_v2(
 
     planned_steps_per_epoch = int(len(train_loader))
     planned_total_updates = int(config.max_epochs) * planned_steps_per_epoch
-    raw_data_for_audit = None if allow_synthetic_override else Path(data_dir)
+    raw_data_for_audit = Path(data_dir)
     epoch_log_lines: List[str] = []
     started_at_utc = datetime.now(timezone.utc).isoformat()
     code_provenance = get_git_provenance_v2()
