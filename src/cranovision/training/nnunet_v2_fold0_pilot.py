@@ -70,9 +70,95 @@ NNUNET_DATASET_ID = 501
 NNUNET_DATASET_NAME = f"Dataset{NNUNET_DATASET_ID:03d}_CranioVisionBraTSF0"
 NNUNET_PILOT_TRAINER = "nnUNetTrainer_50epochs_SaveEveryEpoch"
 NNUNET_PILOT_BASE_TRAINER = "nnUNetTrainer_50epochs"
+NNUNET_REPRO_SEED_DEFAULT = 2026
+NNUNET_REPRO_TRAINER_PREFIX = "nnUNetTrainer_50epochs_SaveEveryEpoch_Seed"
+NNUNET_REPRO_TRAINER_SEED2026 = f"{NNUNET_REPRO_TRAINER_PREFIX}{NNUNET_REPRO_SEED_DEFAULT}"
 NNUNET_PILOT_CONFIG = "3d_fullres"
 NNUNET_PILOT_PLANNER = "ExperimentPlanner"
 NNUNET_T4_GPU_MEMORY_TARGET_GB = 12.0
+
+# Factual audit of the completed original 50-epoch pilot (dpheshanranasinghe/notebook3348ff2a06)
+NNUNET_ORIGINAL_PILOT_SEED_AUDIT_V2: Dict[str, Any] = {
+    "source_kaggle_kernel": "dpheshanranasinghe/notebook3348ff2a06",
+    "source_commit_sha": "d8feeadbdaacaee5ca0c1fe68d8dc66b73774bd8",
+    "reviewed_commit_sha": "3a52e0de0ac38ae230fbc11791c297908d9338e8",
+    "trainer": NNUNET_PILOT_TRAINER,
+    "nnunetv2_version": "2.6.4",
+    "explicit_training_seed": None,
+    "matches_attention_unet_seed_42": False,
+    "model_init_seeded": False,
+    "dataloader_class": "batchgenerators.dataloading.nondet_multi_threaded_augmenter.NonDetMultiThreadedAugmenter",
+    "dataloader_train_num_processes": 4,
+    "dataloader_val_num_processes": 2,
+    "dataloader_worker_seeds": None,
+    "cudnn_deterministic": False,
+    "cudnn_benchmark": True,
+    "split_seed_12345_used": False,
+    "split_seed_note": (
+        "Stock nnUNetTrainer uses seed=12345 only inside do_split() when splits_final.json is absent; "
+        "this was bypassed because deterministic Fold 0 splits_final.json was written beforehand."
+    ),
+    "summary": (
+        "The original nnU-Net v2 Fold 0 pilot ran UNSEEDED (no torch/numpy/python seed set in run_training.py "
+        "or nnUNetTrainer; NonDetMultiThreadedAugmenter used seeds=None; cudnn.deterministic=False, "
+        "cudnn.benchmark=True). It did NOT use CranioVision Attention U-Net's seed 42."
+    ),
+}
+
+# Canonical training-only frozen plan contract recorded from the original Fold 0 pilot
+NNUNET_FOLD0_REFERENCE_PLAN_CONTRACT_V2: Dict[str, Any] = {
+    "dataset_name": NNUNET_DATASET_NAME,
+    "plans_name": "nnUNetPlans",
+    "dataset_fingerprint_sha256": "c2f03a83d6f16ac525fabd6590e0be7fe83d284fab4f6f92470d176d5f87c196",
+    "plans_sha256": "0f82bdaf2fe7128c042cdcdf0dd07a8347e2014193583e6d02ea22b974a6c7f4",
+    "n_fingerprinted_shapes": 118,
+    "image_reader_writer": "NibabelIOWithReorient",
+    "original_median_spacing_after_transp": [1.0, 1.0, 1.0],
+    "original_median_shape_after_transp": [146, 174, 135],
+    "transpose_forward": [0, 1, 2],
+    "transpose_backward": [0, 1, 2],
+    "configuration_name": NNUNET_PILOT_CONFIG,
+    "configuration_3d_fullres": {
+        "data_identifier": "nnUNetPlans_3d_fullres",
+        "preprocessor_name": "DefaultPreprocessor",
+        "batch_size": 2,
+        "patch_size": [160, 160, 128],
+        "spacing": [1.0, 1.0, 1.0],
+        "normalization_schemes": [
+            "ZScoreNormalization",
+            "ZScoreNormalization",
+            "ZScoreNormalization",
+            "ZScoreNormalization",
+        ],
+        "use_mask_for_norm": [True, True, True, True],
+        "batch_dice": False,
+        "architecture": {
+            "network_class_name": "dynamic_network_architectures.architectures.unet.PlainConvUNet",
+            "arch_kwargs": {
+                "n_stages": 6,
+                "features_per_stage": [32, 64, 128, 256, 320, 320],
+                "conv_op": "torch.nn.modules.conv.Conv3d",
+                "kernel_sizes": [[3, 3, 3]] * 6,
+                "strides": [[1, 1, 1], [2, 2, 2], [2, 2, 2], [2, 2, 2], [2, 2, 2], [2, 2, 2]],
+                "n_conv_per_stage": [2, 2, 2, 2, 2, 2],
+                "n_conv_per_stage_decoder": [2, 2, 2, 2, 2],
+                "conv_bias": True,
+                "norm_op": "torch.nn.modules.instancenorm.InstanceNorm3d",
+                "norm_op_kwargs": {"eps": 1e-05, "affine": True},
+                "dropout_op": None,
+                "dropout_op_kwargs": None,
+                "nonlin": "torch.nn.LeakyReLU",
+                "nonlin_kwargs": {"inplace": True},
+            },
+        },
+    },
+    "foreground_intensity_properties_per_channel": {
+        "0": {"mean": 594.3777465820312, "median": 344.19122314453125, "std": 600.077392578125},
+        "1": {"mean": 671.2333984375, "median": 382.90869140625, "std": 685.2700805664062},
+        "2": {"mean": 837.6295166015625, "median": 670.3825073242188, "std": 537.2117309570312},
+        "3": {"mean": 468.31646728515625, "median": 349.9529113769531, "std": 428.37725830078125},
+    },
+}
 
 NNUNET_OFFICIAL_REFERENCES: Dict[str, Any] = {
     "package_pin": NNUNET_V2_PINNED_SPEC,
@@ -167,6 +253,499 @@ def install_nnunet_save_every_epoch_trainer_v2() -> Dict[str, Any]:
         "trainer_name": NNUNET_PILOT_TRAINER,
         "installed_path": str(target_path),
         "discovered_class": f"{cls.__module__}.{cls.__name__}",
+    }
+
+
+def derive_nnunet_worker_seeds_v2(
+    seed: int,
+    *,
+    n_train_workers: int,
+    n_val_workers: int,
+) -> Dict[str, Any]:
+    """
+    Deterministically derive distinct uint32 worker seeds for nnU-Net training
+    and validation augmentation workers from a single explicit integer seed.
+    """
+    seed_int = int(seed)
+    if seed_int < 0 or seed_int >= 2**31:
+        raise ValueError(f"Explicit seed must be in [0, 2^31 - 1], got {seed_int}")
+    n_tr = max(1, int(n_train_workers))
+    n_va = max(1, int(n_val_workers))
+    ss = np.random.SeedSequence(seed_int)
+    c_tr, c_va = ss.spawn(2)
+    train_seeds = [int(x) for x in c_tr.generate_state(n_tr, dtype=np.uint32)]
+    val_seeds = [int(x) for x in c_va.generate_state(n_va, dtype=np.uint32)]
+    return {
+        "base_seed": seed_int,
+        "train_worker_seeds": train_seeds,
+        "val_worker_seeds": val_seeds,
+    }
+
+
+def _render_seeded_trainer_source_v2(seed: int) -> Tuple[str, str]:
+    seed_int = int(seed)
+    trainer_name = f"{NNUNET_REPRO_TRAINER_PREFIX}{seed_int}"
+    src = f'''"""CranioVision custom seeded nnU-Net v2 trainer (50-epoch horizon, save_every=1, explicit seed={seed_int})."""
+import random
+import numpy as np
+import torch
+from batchgenerators.dataloading.nondet_multi_threaded_augmenter import NonDetMultiThreadedAugmenter
+from batchgenerators.dataloading.single_threaded_augmenter import SingleThreadedAugmenter
+from nnunetv2.training.dataloading.data_loader import nnUNetDataLoader
+from nnunetv2.training.dataloading.nnunet_dataset import infer_dataset_class
+from nnunetv2.training.nnUNetTrainer.variants.training_length.nnUNetTrainer_50epochs_SaveEveryEpoch import (
+    nnUNetTrainer_50epochs_SaveEveryEpoch,
+)
+from nnunetv2.utilities.default_n_proc_DA import get_allowed_n_proc_DA
+
+
+def _cranovision_apply_seed(seed_val: int) -> None:
+    random.seed(int(seed_val))
+    np.random.seed(int(seed_val))
+    torch.manual_seed(int(seed_val))
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(int(seed_val))
+
+
+def _cranovision_derive_worker_seeds(base_seed: int, n_tr: int, n_va: int):
+    ss = np.random.SeedSequence(int(base_seed))
+    c_tr, c_va = ss.spawn(2)
+    tr_seeds = [int(x) for x in c_tr.generate_state(max(1, int(n_tr)), dtype=np.uint32)]
+    va_seeds = [int(x) for x in c_va.generate_state(max(1, int(n_va)), dtype=np.uint32)]
+    return tr_seeds, va_seeds
+
+
+class {trainer_name}(nnUNetTrainer_50epochs_SaveEveryEpoch):
+    """
+    Preserves nnUNetTrainer_50epochs_SaveEveryEpoch (num_epochs=50, save_every=1,
+    250 iter/ep, PolyLR, SGD, DC_and_CE_loss, deep supervision, DA policy, EMA
+    selection, and inference settings) while propagating explicit seed={seed_int}
+    to:
+      1. Model weight initialization (random/numpy/torch/cuda seeded before initialize()),
+      2. Patch sampling (nnUNetDataLoader RNG seeded per worker via init_worker(seed)),
+      3. Augmentation workers (NonDetMultiThreadedAugmenter passed explicit seeds=[...],
+         or SingleThreadedAugmenter seeded deterministically when n_proc_DA==0).
+
+    Determinism disclosure: keeps nnU-Net's Kaggle runtime profile (NonDetMultiThreadedAugmenter
+    and run_training.py's cudnn.deterministic=False / cudnn.benchmark=True), so multi-worker
+    queue ordering and cuDNN kernel selection remain non-bitwise across GPU runs while ensuring
+    a distinct, explicitly propagated seed reaches model init, patch sampling, and DA workers.
+    """
+
+    CRANOVISION_SEED = {seed_int}
+
+    def __init__(
+        self,
+        plans: dict,
+        configuration: str,
+        fold: int,
+        dataset_json: dict,
+        device: torch.device = torch.device("cuda"),
+    ):
+        super().__init__(plans, configuration, fold, dataset_json, device)
+        self.num_epochs = 50
+        self.save_every = 1
+        self.cranovision_seed = int(self.CRANOVISION_SEED)
+        self.cranovision_train_worker_seeds = None
+        self.cranovision_val_worker_seeds = None
+        self.cranovision_determinism_disclosure = (
+            "Explicit seed propagated to model initialization, nnUNetDataLoader patch sampling, "
+            "and augmentation worker init_worker(seed) (numpy+random+torch). Preserves stock "
+            "NonDetMultiThreadedAugmenter and cudnn.benchmark=True / cudnn.deterministic=False "
+            "from run_training.py for runtime parity with the original Kaggle pilot."
+        )
+
+    def initialize(self):
+        if not self.was_initialized:
+            _cranovision_apply_seed(self.cranovision_seed)
+        super().initialize()
+
+    def get_dataloaders(self):
+        if self.dataset_class is None:
+            self.dataset_class = infer_dataset_class(self.preprocessed_dataset_folder)
+
+        patch_size = self.configuration_manager.patch_size
+        deep_supervision_scales = self._get_deep_supervision_scales()
+        (
+            rotation_for_DA,
+            do_dummy_2d_data_aug,
+            initial_patch_size,
+            mirror_axes,
+        ) = self.configure_rotation_dummyDA_mirroring_and_inital_patch_size()
+
+        tr_transforms = self.get_training_transforms(
+            patch_size,
+            rotation_for_DA,
+            deep_supervision_scales,
+            mirror_axes,
+            do_dummy_2d_data_aug,
+            use_mask_for_norm=self.configuration_manager.use_mask_for_norm,
+            is_cascaded=self.is_cascaded,
+            foreground_labels=self.label_manager.foreground_labels,
+            regions=self.label_manager.foreground_regions if self.label_manager.has_regions else None,
+            ignore_label=self.label_manager.ignore_label,
+        )
+        val_transforms = self.get_validation_transforms(
+            deep_supervision_scales,
+            is_cascaded=self.is_cascaded,
+            foreground_labels=self.label_manager.foreground_labels,
+            regions=self.label_manager.foreground_regions if self.label_manager.has_regions else None,
+            ignore_label=self.label_manager.ignore_label,
+        )
+
+        dataset_tr, dataset_val = self.get_tr_and_val_datasets()
+
+        dl_tr = nnUNetDataLoader(
+            dataset_tr,
+            self.batch_size,
+            initial_patch_size,
+            self.configuration_manager.patch_size,
+            self.label_manager,
+            oversample_foreground_percent=self.oversample_foreground_percent,
+            sampling_probabilities=None,
+            pad_sides=None,
+            transforms=tr_transforms,
+            probabilistic_oversampling=self.probabilistic_oversampling,
+        )
+        dl_val = nnUNetDataLoader(
+            dataset_val,
+            self.batch_size,
+            self.configuration_manager.patch_size,
+            self.configuration_manager.patch_size,
+            self.label_manager,
+            oversample_foreground_percent=self.oversample_foreground_percent,
+            sampling_probabilities=None,
+            pad_sides=None,
+            transforms=val_transforms,
+            probabilistic_oversampling=self.probabilistic_oversampling,
+        )
+
+        allowed_num_processes = get_allowed_n_proc_DA()
+        n_val_proc = max(1, allowed_num_processes // 2) if allowed_num_processes > 0 else 1
+        tr_seeds, va_seeds = _cranovision_derive_worker_seeds(
+            self.cranovision_seed,
+            max(1, allowed_num_processes),
+            n_val_proc,
+        )
+        self.cranovision_train_worker_seeds = list(tr_seeds)
+        self.cranovision_val_worker_seeds = list(va_seeds)
+
+        if allowed_num_processes == 0:
+            mt_gen_train = SingleThreadedAugmenter(dl_tr, None)
+            mt_gen_val = SingleThreadedAugmenter(dl_val, None)
+            mt_gen_train.seeds = list(tr_seeds)
+            mt_gen_val.seeds = list(va_seeds)
+            _cranovision_apply_seed(tr_seeds[0])
+            _ = next(mt_gen_train)
+            _cranovision_apply_seed(va_seeds[0])
+            _ = next(mt_gen_val)
+            # Re-seed active train RNG deterministically for subsequent single-threaded iterations
+            _cranovision_apply_seed(tr_seeds[0] ^ 0x5A5A5A5A)
+        else:
+            mt_gen_train = NonDetMultiThreadedAugmenter(
+                data_loader=dl_tr,
+                transform=None,
+                num_processes=allowed_num_processes,
+                num_cached=max(6, allowed_num_processes // 2),
+                seeds=tr_seeds,
+                pin_memory=self.device.type == "cuda",
+                wait_time=0.002,
+            )
+            mt_gen_val = NonDetMultiThreadedAugmenter(
+                data_loader=dl_val,
+                transform=None,
+                num_processes=n_val_proc,
+                num_cached=max(3, allowed_num_processes // 4),
+                seeds=va_seeds,
+                pin_memory=self.device.type == "cuda",
+                wait_time=0.002,
+            )
+            _ = next(mt_gen_train)
+            _ = next(mt_gen_val)
+        return mt_gen_train, mt_gen_val
+'''
+    return trainer_name, src
+
+
+def install_nnunet_seeded_save_every_epoch_trainer_v2(
+    seed: int = NNUNET_REPRO_SEED_DEFAULT,
+) -> Dict[str, Any]:
+    """
+    Idempotently install ``nnUNetTrainer_50epochs_SaveEveryEpoch_Seed<seed>`` into
+    the active ``nnunetv2`` package so both ``nnUNetv2_train -tr ...`` and
+    ``nnUNetv2_predict -tr ...`` discover it automatically.
+    """
+    import importlib
+    import nnunetv2
+    from nnunetv2.utilities.find_class_by_name import recursive_find_python_class
+
+    seed_int = int(seed)
+    if seed_int < 0 or seed_int >= 2**31:
+        raise ValueError(f"Explicit seed must be in [0, 2^31 - 1], got {seed_int}")
+
+    # Ensure base SaveEveryEpoch trainer is installed first
+    install_nnunet_save_every_epoch_trainer_v2()
+
+    trainer_name, src = _render_seeded_trainer_source_v2(seed_int)
+    pkg_root = Path(nnunetv2.__file__).resolve().parent
+    target_path = (
+        pkg_root
+        / "training"
+        / "nnUNetTrainer"
+        / "variants"
+        / "training_length"
+        / f"{trainer_name}.py"
+    )
+    if not target_path.is_file() or target_path.read_text(encoding="utf-8") != src:
+        target_path.write_text(src, encoding="utf-8")
+        importlib.invalidate_caches()
+
+    cls = recursive_find_python_class(
+        str(pkg_root / "training" / "nnUNetTrainer"),
+        trainer_name,
+        current_module="nnunetv2.training.nnUNetTrainer",
+    )
+    if cls is None:
+        raise RuntimeError(f"Failed to discover installed seeded nnU-Net trainer {trainer_name!r}")
+    return {
+        "trainer_name": trainer_name,
+        "seed": seed_int,
+        "installed_path": str(target_path),
+        "discovered_class": f"{cls.__module__}.{cls.__name__}",
+    }
+
+
+def verify_output_isolation_v2(
+    *,
+    new_work_root: Path,
+    reference_work_root: Path,
+    new_trainer: str,
+    reference_trainer: str = NNUNET_PILOT_TRAINER,
+) -> Dict[str, Any]:
+    """Verify strict output-directory and trainer-name isolation from the original pilot."""
+    nr = Path(new_work_root).resolve()
+    rr = Path(reference_work_root).resolve()
+    if nr == rr:
+        raise RuntimeError(f"OUTPUT ISOLATION VIOLATION: new_work_root == reference_work_root ({nr})")
+    try:
+        nr.relative_to(rr)
+        raise RuntimeError(f"OUTPUT ISOLATION VIOLATION: new_work_root ({nr}) is nested inside reference ({rr})")
+    except ValueError:
+        pass
+    try:
+        rr.relative_to(nr)
+        raise RuntimeError(f"OUTPUT ISOLATION VIOLATION: reference ({rr}) is nested inside new_work_root ({nr})")
+    except ValueError:
+        pass
+    if str(new_trainer) == str(reference_trainer):
+        raise RuntimeError(f"OUTPUT ISOLATION VIOLATION: new_trainer == reference_trainer ({new_trainer})")
+    return {
+        "isolated": True,
+        "new_work_root": str(nr),
+        "reference_work_root": str(rr),
+        "new_trainer": str(new_trainer),
+        "reference_trainer": str(reference_trainer),
+    }
+
+
+def verify_nnunet_plan_equivalence_v2(
+    *,
+    nnunet_preprocessed_root: Path,
+    reference_contract: Mapping[str, Any] = NNUNET_FOLD0_REFERENCE_PLAN_CONTRACT_V2,
+    dataset_name: str = NNUNET_DATASET_NAME,
+    intensity_rtol: float = 1e-4,
+    intensity_atol: float = 1e-4,
+) -> Dict[str, Any]:
+    """
+    Verify that a prepared ``nnUNet_preprocessed/<dataset_name>/`` folder matches
+    the original training-only Fold 0 frozen plan contract (reporting both exact
+    SHA-256 identity and strict structural equivalence of all load-bearing fields).
+    Raises ``RuntimeError`` on any structural mismatch.
+    """
+    pp_dir = Path(nnunet_preprocessed_root) / dataset_name
+    fp_path = pp_dir / "dataset_fingerprint.json"
+    pl_path = pp_dir / "nnUNetPlans.json"
+    if not fp_path.is_file() or not pl_path.is_file():
+        raise FileNotFoundError(f"Missing fingerprint or plans in {pp_dir}")
+
+    fp = json.loads(fp_path.read_text(encoding="utf-8"))
+    pl = json.loads(pl_path.read_text(encoding="utf-8"))
+    fp_sha = _sha256_file(fp_path)
+    pl_sha = _sha256_file(pl_path)
+
+    mismatches: List[str] = []
+    n_shapes = len(fp.get("shapes_after_crop", []))
+    if n_shapes != int(reference_contract["n_fingerprinted_shapes"]):
+        mismatches.append(f"n_fingerprinted_shapes={n_shapes} != {reference_contract['n_fingerprinted_shapes']}")
+
+    for key in (
+        "dataset_name",
+        "plans_name",
+        "image_reader_writer",
+        "original_median_spacing_after_transp",
+        "original_median_shape_after_transp",
+        "transpose_forward",
+        "transpose_backward",
+    ):
+        if pl.get(key) != reference_contract[key]:
+            mismatches.append(f"plans[{key!r}]={pl.get(key)!r} != {reference_contract[key]!r}")
+
+    cfg_name = str(reference_contract["configuration_name"])
+    cfg_now = pl.get("configurations", {}).get(cfg_name)
+    cfg_ref = reference_contract["configuration_3d_fullres"]
+    if cfg_now is None:
+        mismatches.append(f"Missing configuration {cfg_name!r} in nnUNetPlans.json")
+    else:
+        for k in (
+            "data_identifier",
+            "preprocessor_name",
+            "batch_size",
+            "patch_size",
+            "spacing",
+            "normalization_schemes",
+            "use_mask_for_norm",
+            "batch_dice",
+        ):
+            if cfg_now.get(k) != cfg_ref[k]:
+                mismatches.append(f"{cfg_name}[{k!r}]={cfg_now.get(k)!r} != {cfg_ref[k]!r}")
+        arch_now = cfg_now.get("architecture", {})
+        arch_ref = cfg_ref["architecture"]
+        if arch_now.get("network_class_name") != arch_ref["network_class_name"]:
+            mismatches.append(
+                f"architecture.network_class_name={arch_now.get('network_class_name')!r} != {arch_ref['network_class_name']!r}"
+            )
+        ak_now = arch_now.get("arch_kwargs", {})
+        for ak, aval in arch_ref["arch_kwargs"].items():
+            if ak_now.get(ak) != aval:
+                mismatches.append(f"arch_kwargs[{ak!r}]={ak_now.get(ak)!r} != {aval!r}")
+
+    fg_now = pl.get("foreground_intensity_properties_per_channel", {})
+    for ch, stats_ref in reference_contract["foreground_intensity_properties_per_channel"].items():
+        stats_now = fg_now.get(ch)
+        if stats_now is None:
+            mismatches.append(f"Missing foreground_intensity_properties_per_channel[{ch!r}]")
+            continue
+        for sk, sval in stats_ref.items():
+            cur = float(stats_now.get(sk, float("nan")))
+            if not np.isclose(cur, float(sval), rtol=intensity_rtol, atol=intensity_atol):
+                mismatches.append(f"channel {ch} {sk}={cur} != {sval}")
+
+    if mismatches:
+        raise RuntimeError(
+            "PLAN EQUIVALENCE CHECK FAILED against original Fold 0 frozen plans:\n  - "
+            + "\n  - ".join(mismatches)
+        )
+
+    return {
+        "plan_equivalent": True,
+        "dataset_fingerprint_sha256": fp_sha,
+        "plans_sha256": pl_sha,
+        "fingerprint_sha256_identical": fp_sha == reference_contract["dataset_fingerprint_sha256"],
+        "plans_sha256_identical": pl_sha == reference_contract["plans_sha256"],
+        "n_fingerprinted_shapes": n_shapes,
+        "patch_size": list(cfg_now["patch_size"]),
+        "batch_size": int(cfg_now["batch_size"]),
+    }
+
+
+def resolve_or_reuse_frozen_nnunet_preprocessed_v2(
+    *,
+    candidate_preprocessed_roots: Sequence[Path],
+    target_preprocessed_root: Path,
+    fold0: Mapping[str, Any],
+    reference_contract: Mapping[str, Any] = NNUNET_FOLD0_REFERENCE_PLAN_CONTRACT_V2,
+    dataset_name: str = NNUNET_DATASET_NAME,
+    configuration_data_id: str = "nnUNetPlans_3d_fullres",
+) -> Dict[str, Any]:
+    """
+    Inspect candidate existing ``nnUNet_preprocessed`` roots for a verified,
+    complete frozen Fold 0 preprocessed dataset (matching the reference plan
+    contract, exact ``splits_final.json``, and all 159 preprocessed + ``gt_segmentations``
+    files with zero outer-test cases). If found, safely link/copy it into
+    ``target_preprocessed_root`` without mutating the source; otherwise return
+    ``reused=False`` so the caller generates it from training scans only.
+    """
+    target_root = Path(target_preprocessed_root)
+    target_ds = target_root / dataset_name
+    train_set = set(fold0["train_cases"])
+    val_set = set(fold0["val_cases"])
+    test_set = set(fold0["test_cases_locked"])
+    expected_cases = train_set | val_set
+
+    checked: List[Dict[str, Any]] = []
+    for cand_root in candidate_preprocessed_roots:
+        cand_root = Path(cand_root)
+        cand_ds = cand_root / dataset_name
+        if not cand_ds.is_dir():
+            checked.append({"candidate": str(cand_ds), "status": "not_found"})
+            continue
+        try:
+            eq = verify_nnunet_plan_equivalence_v2(
+                nnunet_preprocessed_root=cand_root,
+                reference_contract=reference_contract,
+                dataset_name=dataset_name,
+            )
+            splits_p = cand_ds / "splits_final.json"
+            data_dir = cand_ds / configuration_data_id
+            gt_dir = cand_ds / "gt_segmentations"
+            if not (splits_p.is_file() and data_dir.is_dir() and gt_dir.is_dir()):
+                checked.append({"candidate": str(cand_ds), "status": "incomplete_subdirs"})
+                continue
+
+            splits = json.loads(splits_p.read_text(encoding="utf-8"))
+            if not (
+                isinstance(splits, list)
+                and len(splits) >= 1
+                and set(splits[0].get("train", [])) == train_set
+                and set(splits[0].get("val", [])) == val_set
+            ):
+                checked.append({"candidate": str(cand_ds), "status": "splits_mismatch"})
+                continue
+
+            # Check preprocessed .pkl/.b2nd or .npz files cover all 159 train+val cases and 0 outer test
+            pkl_ids = {p.stem for p in data_dir.glob("*.pkl")}
+            if not expected_cases.issubset(pkl_ids) or (pkl_ids & test_set):
+                checked.append({"candidate": str(cand_ds), "status": "preprocessed_cases_incomplete_or_leak"})
+                continue
+
+            gt_ids = {p.name.replace(".nii.gz", "").replace(".nii", "") for p in gt_dir.iterdir() if p.is_file()}
+            if not expected_cases.issubset(gt_ids) or (gt_ids & test_set):
+                checked.append({"candidate": str(cand_ds), "status": "gt_segmentations_incomplete_or_leak"})
+                continue
+
+            # Verified complete! Materialize into target_ds if different from cand_ds
+            if cand_ds.resolve() != target_ds.resolve():
+                target_ds.mkdir(parents=True, exist_ok=True)
+                for item in cand_ds.iterdir():
+                    dst = target_ds / item.name
+                    if dst.exists() or dst.is_symlink():
+                        continue
+                    if item.is_dir():
+                        try:
+                            dst.symlink_to(item.resolve(), target_is_directory=True)
+                        except OSError:
+                            shutil.copytree(str(item), str(dst))
+                    else:
+                        shutil.copy2(str(item), str(dst))
+
+            return {
+                "reused": True,
+                "source_preprocessed_root": str(cand_root),
+                "target_preprocessed_root": str(target_root),
+                "plan_equivalence": eq,
+                "n_preprocessed_cases_verified": len(expected_cases),
+                "n_gt_segmentations_verified": len(gt_ids),
+                "outer_test_locked": True,
+                "checked_candidates": checked,
+            }
+        except Exception as exc:
+            checked.append({"candidate": str(cand_ds), "status": f"rejected: {exc}"})
+
+    return {
+        "reused": False,
+        "source_preprocessed_root": None,
+        "target_preprocessed_root": str(target_root),
+        "checked_candidates": checked,
     }
 
 
@@ -809,6 +1388,9 @@ def run_nnunet_t4_preflight_probe_v2(
 
     if trainer_name == NNUNET_PILOT_TRAINER:
         install_nnunet_save_every_epoch_trainer_v2()
+    elif trainer_name.startswith(NNUNET_REPRO_TRAINER_PREFIX):
+        seed_suffix = trainer_name[len(NNUNET_REPRO_TRAINER_PREFIX):]
+        install_nnunet_seeded_save_every_epoch_trainer_v2(seed=int(seed_suffix))
 
     use_device = device_str or ("cuda" if torch.cuda.is_available() else "cpu")
     device = torch.device(use_device)
@@ -1124,26 +1706,36 @@ __all__ = [
     "NNUNET_CHANNEL_NAMES",
     "NNUNET_DATASET_ID",
     "NNUNET_DATASET_NAME",
+    "NNUNET_FOLD0_REFERENCE_PLAN_CONTRACT_V2",
     "NNUNET_LABELS_MAP",
     "NNUNET_OFFICIAL_REFERENCES",
+    "NNUNET_ORIGINAL_PILOT_SEED_AUDIT_V2",
     "NNUNET_PILOT_ADAPTER_VERSION",
     "NNUNET_PILOT_BASE_TRAINER",
     "NNUNET_PILOT_CONFIG",
     "NNUNET_PILOT_PLANNER",
     "NNUNET_PILOT_TRAINER",
+    "NNUNET_REPRO_SEED_DEFAULT",
+    "NNUNET_REPRO_TRAINER_PREFIX",
+    "NNUNET_REPRO_TRAINER_SEED2026",
     "NNUNET_T4_GPU_MEMORY_TARGET_GB",
     "NNUNET_V2_PINNED_SPEC",
     "NNUNET_V2_REQUIRES_PYTHON",
     "build_nnunet_fold0_pilot_spec_v2",
+    "derive_nnunet_worker_seeds_v2",
     "evaluate_nnunet_native_predictions_v2",
     "install_nnunet_save_every_epoch_trainer_v2",
+    "install_nnunet_seeded_save_every_epoch_trainer_v2",
     "load_fold0_manifest_partition_v2",
     "preprocess_val_cases_with_frozen_plans_v2",
     "record_frozen_nnunet_plan_hashes_v2",
+    "resolve_or_reuse_frozen_nnunet_preprocessed_v2",
     "run_nnunet_t4_preflight_probe_v2",
     "stage_nnunet_fold0_train_only_raw_v2",
     "stage_nnunet_fold0_val_after_frozen_plan_v2",
     "stage_val_gt_segmentations_v2",
     "verify_frozen_nnunet_plan_hashes_v2",
+    "verify_nnunet_plan_equivalence_v2",
+    "verify_output_isolation_v2",
     "write_nnunet_fold0_splits_final_v2",
 ]

@@ -26,6 +26,8 @@ import numpy as np
 import pytest
 
 from src.cranovision.analysis.nnunet_fold0_recovery_v2 import (
+    NNUNET_ORIGINAL_FOLD0_PILOT_REFERENCE_SUMMARY_V2,
+    compare_nnunet_fold0_seeds_v2,
     verify_nnunet_best_vs_final_weights_v2,
     verify_nnunet_recovered_artifacts_v2,
 )
@@ -33,27 +35,37 @@ from src.cranovision.training.nnunet_v2_fold0_pilot import (
     NNUNET_CHANNEL_NAMES,
     NNUNET_DATASET_ID,
     NNUNET_DATASET_NAME,
+    NNUNET_FOLD0_REFERENCE_PLAN_CONTRACT_V2,
     NNUNET_LABELS_MAP,
+    NNUNET_ORIGINAL_PILOT_SEED_AUDIT_V2,
     NNUNET_PILOT_TRAINER,
+    NNUNET_REPRO_SEED_DEFAULT,
+    NNUNET_REPRO_TRAINER_SEED2026,
     NNUNET_V2_PINNED_SPEC,
     NNUNET_V2_REQUIRES_PYTHON,
     build_nnunet_fold0_pilot_spec_v2,
+    derive_nnunet_worker_seeds_v2,
     evaluate_nnunet_native_predictions_v2,
     install_nnunet_save_every_epoch_trainer_v2,
+    install_nnunet_seeded_save_every_epoch_trainer_v2,
     load_fold0_manifest_partition_v2,
     preprocess_val_cases_with_frozen_plans_v2,
     record_frozen_nnunet_plan_hashes_v2,
+    resolve_or_reuse_frozen_nnunet_preprocessed_v2,
     run_nnunet_t4_preflight_probe_v2,
     stage_nnunet_fold0_train_only_raw_v2,
     stage_nnunet_fold0_val_after_frozen_plan_v2,
     stage_val_gt_segmentations_v2,
     verify_frozen_nnunet_plan_hashes_v2,
+    verify_nnunet_plan_equivalence_v2,
+    verify_output_isolation_v2,
     write_nnunet_fold0_splits_final_v2,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = REPO_ROOT / "data" / "splits" / "brats_gli_2024_5fold_patient_grouped_v1.json"
 NNUNET_NB = REPO_ROOT / "research" / "training" / "nnunet_v2_fold0_3d_fullres_pilot_kaggle.ipynb"
+NNUNET_SEED2026_NB = REPO_ROOT / "research" / "training" / "nnunet_v2_fold0_3d_fullres_seed2026_kaggle.ipynb"
 NNUNET_REVIEW_NB = REPO_ROOT / "research" / "training" / "nnunet_v2_fold0_results_review.ipynb"
 
 
@@ -593,3 +605,233 @@ def test_real_nnunetv2_264_preprocessing_trainer_step_checkpoint_resume_and_expo
     )
     assert eval_out["native_geometry_verified_scans"] == 2
     assert eval_out["cohort_metrics_v2"]["primary_macro_4"]["dice_all"]["patient_averaged"]["mean"] == pytest.approx(1.0)
+
+    # 6. Real nnunetv2==2.6.4 seed propagation check (model init, patch sampling, and augmentation workers)
+    reg_2026 = install_nnunet_seeded_save_every_epoch_trainer_v2(seed=NNUNET_REPRO_SEED_DEFAULT)
+    reg_2027 = install_nnunet_seeded_save_every_epoch_trainer_v2(seed=2027)
+    assert reg_2026["trainer_name"] == NNUNET_REPRO_TRAINER_SEED2026
+    assert reg_2027["trainer_name"] == "nnUNetTrainer_50epochs_SaveEveryEpoch_Seed2027"
+
+    from nnunetv2.training.nnUNetTrainer.variants.training_length.nnUNetTrainer_50epochs_SaveEveryEpoch_Seed2026 import (
+        nnUNetTrainer_50epochs_SaveEveryEpoch_Seed2026,
+    )
+    from nnunetv2.training.nnUNetTrainer.variants.training_length.nnUNetTrainer_50epochs_SaveEveryEpoch_Seed2027 import (
+        nnUNetTrainer_50epochs_SaveEveryEpoch_Seed2027,
+    )
+
+    # (a) Model initialization: identical initial weights for same seed, distinct for different seeds
+    s26_a = nnUNetTrainer_50epochs_SaveEveryEpoch_Seed2026(plans, "3d_fullres", 0, ds_json, device=torch.device("cpu"))
+    s26_a.initialize()
+    s26_b = nnUNetTrainer_50epochs_SaveEveryEpoch_Seed2026(plans, "3d_fullres", 0, ds_json, device=torch.device("cpu"))
+    s26_b.initialize()
+    s27 = nnUNetTrainer_50epochs_SaveEveryEpoch_Seed2027(plans, "3d_fullres", 0, ds_json, device=torch.device("cpu"))
+    s27.initialize()
+
+    assert s26_a.num_epochs == 50 and s26_a.save_every == 1
+    assert s26_a.cranovision_seed == 2026 and s27.cranovision_seed == 2027
+    for p_a, p_b in zip(s26_a.network.parameters(), s26_b.network.parameters()):
+        assert torch.equal(p_a.detach(), p_b.detach()), "Same explicit seed must yield identical initial weights!"
+    assert any(
+        not torch.equal(p_a.detach(), p_c.detach())
+        for p_a, p_c in zip(s26_a.network.parameters(), s27.network.parameters())
+    ), "Distinct explicit seeds must yield distinct initial weights!"
+
+    # (b) Patch sampling & augmentation propagation (single-threaded n_proc_DA=0 -> exact deterministic replay)
+    monkeypatch.setenv("nnUNet_n_proc_DA", "0")
+    dl_tr_26a, _ = s26_a.get_dataloaders()
+    b_26a = next(dl_tr_26a)
+    dl_tr_26b, _ = s26_b.get_dataloaders()
+    b_26b = next(dl_tr_26b)
+    dl_tr_27, _ = s27.get_dataloaders()
+    b_27 = next(dl_tr_27)
+
+    assert torch.equal(b_26a["data"], b_26b["data"]), "Same explicit seed must yield identical sampled/augmented batch!"
+    assert not torch.equal(b_26a["data"], b_27["data"]), "Distinct explicit seeds must yield distinct sampled/augmented batches!"
+
+    # (c) Multi-process NonDetMultiThreadedAugmenter worker seeds (n_proc_DA=2 -> explicit non-None distinct seeds)
+    monkeypatch.setenv("nnUNet_n_proc_DA", "2")
+    mp_tr_26, mp_va_26 = s26_a.get_dataloaders()
+    try:
+        expected_ws = derive_nnunet_worker_seeds_v2(2026, n_train_workers=2, n_val_workers=1)
+        assert mp_tr_26.seeds == expected_ws["train_worker_seeds"]
+        assert mp_va_26.seeds == expected_ws["val_worker_seeds"]
+        assert len(mp_tr_26.seeds) == 2 and all(isinstance(s, int) for s in mp_tr_26.seeds)
+        assert len(set(mp_tr_26.seeds + mp_va_26.seeds)) == 3
+    finally:
+        mp_tr_26._finish()
+        mp_va_26._finish()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TIER 3: ADDITIONAL-SEED REPRODUCIBILITY, ISOLATION, MONAI-FREE IMPORT & HYGIENE
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_monai_free_import_of_nnunet_pilot_and_recovery_modules() -> None:
+    """Verify nnU-Net pilot & recovery modules import cleanly when MONAI is unavailable."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; sys.modules['monai'] = None; "
+        "from src.cranovision.training.nnunet_v2_fold0_pilot import install_nnunet_seeded_save_every_epoch_trainer_v2; "
+        "from src.cranovision.analysis.nnunet_fold0_recovery_v2 import compare_nnunet_fold0_seeds_v2; "
+        "print('MONAI_FREE_OK')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "MONAI_FREE_OK" in proc.stdout
+
+
+def test_output_isolation_and_original_seed_audit_contract(tmp_path: Path) -> None:
+    assert NNUNET_ORIGINAL_PILOT_SEED_AUDIT_V2["explicit_training_seed"] is None
+    assert NNUNET_ORIGINAL_PILOT_SEED_AUDIT_V2["matches_attention_unet_seed_42"] is False
+    assert NNUNET_ORIGINAL_PILOT_SEED_AUDIT_V2["dataloader_worker_seeds"] is None
+    assert NNUNET_ORIGINAL_PILOT_SEED_AUDIT_V2["cudnn_deterministic"] is False
+    assert NNUNET_ORIGINAL_PILOT_SEED_AUDIT_V2["cudnn_benchmark"] is True
+
+    orig = tmp_path / "nnunet_v2_fold0_pilot"
+    iso = tmp_path / "nnunet_v2_fold0_pilot_seed2026"
+    ok = verify_output_isolation_v2(
+        new_work_root=iso,
+        reference_work_root=orig,
+        new_trainer=NNUNET_REPRO_TRAINER_SEED2026,
+        reference_trainer=NNUNET_PILOT_TRAINER,
+    )
+    assert ok["isolated"] is True
+
+    with pytest.raises(RuntimeError, match="OUTPUT ISOLATION VIOLATION"):
+        verify_output_isolation_v2(new_work_root=orig, reference_work_root=orig, new_trainer=NNUNET_REPRO_TRAINER_SEED2026)
+    with pytest.raises(RuntimeError, match="OUTPUT ISOLATION VIOLATION"):
+        verify_output_isolation_v2(new_work_root=orig / "nested", reference_work_root=orig, new_trainer=NNUNET_REPRO_TRAINER_SEED2026)
+    with pytest.raises(RuntimeError, match="OUTPUT ISOLATION VIOLATION"):
+        verify_output_isolation_v2(new_work_root=iso, reference_work_root=orig, new_trainer=NNUNET_PILOT_TRAINER)
+
+
+def test_plan_equivalence_and_frozen_preprocessed_reuse_and_gt_completeness(tmp_path: Path) -> None:
+    # 1. Verify against real recovered frozen plans if present locally
+    rec_pp = REPO_ROOT / "outputs" / "nnunet_fold0_kaggle_recovered" / "outputs" / "nnunet_v2_fold0_pilot" / "nnUNet_preprocessed"
+    if (rec_pp / NNUNET_DATASET_NAME / "nnUNetPlans.json").is_file():
+        eq_real = verify_nnunet_plan_equivalence_v2(nnunet_preprocessed_root=rec_pp)
+        assert eq_real["plan_equivalent"] is True
+        assert eq_real["fingerprint_sha256_identical"] is True
+        assert eq_real["plans_sha256_identical"] is True
+
+    # 2. Synthetic plan equivalence + reuse + incomplete gt_segmentations rejection
+    _, fold0 = _build_synthetic_brats_tree(tmp_path)
+    cand_root = tmp_path / "cand_pp"
+    cand_ds = cand_root / NNUNET_DATASET_NAME
+    (cand_ds / "nnUNetPlans_3d_fullres").mkdir(parents=True)
+    (cand_ds / "gt_segmentations").mkdir(parents=True)
+
+    ref_contract = json.loads(json.dumps(NNUNET_FOLD0_REFERENCE_PLAN_CONTRACT_V2))
+    ref_contract["n_fingerprinted_shapes"] = 2
+    fp_obj = {"shapes_after_crop": [[16, 16, 16], [16, 16, 16]]}
+    pl_obj = {
+        "dataset_name": ref_contract["dataset_name"],
+        "plans_name": ref_contract["plans_name"],
+        "image_reader_writer": ref_contract["image_reader_writer"],
+        "original_median_spacing_after_transp": ref_contract["original_median_spacing_after_transp"],
+        "original_median_shape_after_transp": ref_contract["original_median_shape_after_transp"],
+        "transpose_forward": ref_contract["transpose_forward"],
+        "transpose_backward": ref_contract["transpose_backward"],
+        "configurations": {"3d_fullres": ref_contract["configuration_3d_fullres"]},
+        "foreground_intensity_properties_per_channel": ref_contract["foreground_intensity_properties_per_channel"],
+    }
+    (cand_ds / "dataset_fingerprint.json").write_text(json.dumps(fp_obj), encoding="utf-8")
+    (cand_ds / "nnUNetPlans.json").write_text(json.dumps(pl_obj), encoding="utf-8")
+    (cand_ds / "splits_final.json").write_text(
+        json.dumps([{"train": sorted(fold0["train_cases"]), "val": sorted(fold0["val_cases"])}]),
+        encoding="utf-8",
+    )
+    for cid in fold0["train_cases"] + fold0["val_cases"]:
+        (cand_ds / "nnUNetPlans_3d_fullres" / f"{cid}.pkl").write_bytes(b"ok")
+    # Missing val masks in gt_segmentations -> reuse MUST reject!
+    for cid in fold0["train_cases"]:
+        (cand_ds / "gt_segmentations" / f"{cid}.nii").write_bytes(b"ok")
+
+    target_root = tmp_path / "target_pp"
+    res_incomplete = resolve_or_reuse_frozen_nnunet_preprocessed_v2(
+        candidate_preprocessed_roots=[cand_root],
+        target_preprocessed_root=target_root,
+        fold0=fold0,
+        reference_contract=ref_contract,
+    )
+    assert res_incomplete["reused"] is False
+
+    # Populate missing val masks -> reuse succeeds!
+    for cid in fold0["val_cases"]:
+        (cand_ds / "gt_segmentations" / f"{cid}.nii").write_bytes(b"ok")
+    res_ok = resolve_or_reuse_frozen_nnunet_preprocessed_v2(
+        candidate_preprocessed_roots=[cand_root],
+        target_preprocessed_root=target_root,
+        fold0=fold0,
+        reference_contract=ref_contract,
+    )
+    assert res_ok["reused"] is True
+    assert res_ok["outer_test_locked"] is True
+    assert res_ok["n_gt_segmentations_verified"] == 4
+
+    # Mutate patch_size -> plan equivalence MUST fail!
+    pl_bad = json.loads(json.dumps(pl_obj))
+    pl_bad["configurations"]["3d_fullres"]["patch_size"] = [128, 128, 128]
+    (cand_ds / "nnUNetPlans.json").write_text(json.dumps(pl_bad), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="PLAN EQUIVALENCE CHECK FAILED"):
+        verify_nnunet_plan_equivalence_v2(nnunet_preprocessed_root=cand_root, reference_contract=ref_contract)
+
+
+def test_two_seed_comparison_schema_and_non_winning_seed_policy() -> None:
+    seed_b = json.loads(json.dumps(NNUNET_ORIGINAL_FOLD0_PILOT_REFERENCE_SUMMARY_V2))
+    seed_b["run_label"] = "seed2026_synthetic_check"
+    seed_b["explicit_seed"] = 2026
+    seed_b["macro_4"]["dice_all"] = 0.752137
+    seed_b["regions"]["ET"]["hd95_defined_n_scans"] = 25
+    seed_b["regions"]["ET"]["empty_pred_fn_scans"] = 7
+
+    comp = compare_nnunet_fold0_seeds_v2(
+        seed_a=NNUNET_ORIGINAL_FOLD0_PILOT_REFERENCE_SUMMARY_V2,
+        seed_b=seed_b,
+        seed_a_label="original_unseeded",
+        seed_b_label="seed2026",
+        seed_a_explicit_seed=None,
+        seed_b_explicit_seed=2026,
+    )
+    assert comp["reproducibility_policy"] == "REPORT_BOTH_SEEDS_DO_NOT_SELECT_WINNING_SEED_AS_UNBIASED_BENCHMARK"
+    assert comp["selected_winning_seed"] is None
+    assert comp["outer_test_locked"] is True
+    assert comp["macro_4_comparison"]["delta_dice_all"] == pytest.approx(0.006, abs=1e-6)
+    assert len(comp["region_comparison"]) == 6
+    et_row = next(r for r in comp["region_comparison"] if r["region"] == "ET")
+    assert et_row["seed_a_hd95_defined_n_scans"] == 23 and et_row["seed_a_hd95_defined_n_patients"] == 4
+    assert et_row["seed_a_hd95_penalized_mm"] == 87.98
+    assert et_row["seed_b_hd95_defined_n_scans"] == 25 and et_row["seed_b_empty_pred_fn_scans"] == 7
+    assert len(comp["patient_comparison"]) == 8
+
+
+def test_nnunet_seed2026_kaggle_notebook_is_clean_ast_valid_and_training_off() -> None:
+    assert NNUNET_SEED2026_NB.is_file()
+    nb = json.loads(NNUNET_SEED2026_NB.read_text(encoding="utf-8"))
+    assert sum(len(c.get("outputs", [])) for c in nb["cells"]) == 0
+    assert sum(1 for c in nb["cells"] if c.get("execution_count") is not None) == 0
+    all_src = ""
+    for i, c in enumerate(nb["cells"]):
+        if c["cell_type"] == "code":
+            src = "".join(c["source"])
+            ast.parse(src, filename=f"seed2026_cell_{i}")
+            all_src += "\n" + src
+    assert "REPRO_SEED: int = 2026" in all_src
+    assert "RUN_TRAINING: bool = False" in all_src
+    assert "RUN_NATIVE_VAL_EVAL: bool = True" in all_src
+    assert 'NNUNET_PACKAGE_PIN = "nnunetv2==2.6.4"' in all_src
+    assert "install_nnunet_seeded_save_every_epoch_trainer_v2" in all_src
+    assert "verify_output_isolation_v2" in all_src
+    assert "resolve_or_reuse_frozen_nnunet_preprocessed_v2" in all_src
+    assert "verify_nnunet_plan_equivalence_v2" in all_src
+    assert "stage_val_gt_segmentations_v2" in all_src
+    assert "checkpoint_best.pth" in all_src and "checkpoint_final.pth" in all_src
+    assert "compare_nnunet_fold0_seeds_v2" in all_src

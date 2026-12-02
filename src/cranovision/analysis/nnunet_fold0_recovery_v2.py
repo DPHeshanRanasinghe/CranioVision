@@ -1036,15 +1036,286 @@ def plot_nnunet_vs_m3e_matched_triplanar_v2(
     }
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# 4. MULTI-SEED REPRODUCIBILITY COMPARISON (SHARED metrics_v2, NO WINNING SEED)
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Compact verified cohort & patient-level summary of the original completed 50-epoch
+# pilot (dpheshanranasinghe/notebook3348ff2a06, reviewed at commit 3a52e0de0ac38ae230fbc11791c297908d9338e8)
+# so Kaggle runs with ONLY BraTS raw data attached can still print a complete side-by-side
+# seed comparison without needing private local recovery artifacts.
+NNUNET_ORIGINAL_FOLD0_PILOT_REFERENCE_SUMMARY_V2: Dict[str, Any] = {
+    "run_label": "original_pilot_unseeded_best_eq_final",
+    "source_kaggle_kernel": "dpheshanranasinghe/notebook3348ff2a06",
+    "reviewed_commit_sha": "3a52e0de0ac38ae230fbc11791c297908d9338e8",
+    "explicit_seed": None,
+    "outer_test_locked": True,
+    "macro_4": {
+        "dice_all": 0.746137,
+        "dice_all_ci95": [0.6533, 0.8295],
+        "dice_present_ref": 0.761980,
+        "dice_present_ref_ci95": [0.6686, 0.8529],
+        "hd95_defined_mm": 3.56,
+        "hd95_penalized_mm": 58.31,
+    },
+    "regions": {
+        "ET": {"present_dice": 0.4074, "all_dice": 0.6699, "hd95_defined_mm": 4.23, "hd95_defined_n_scans": 23, "hd95_defined_n_patients": 4, "hd95_penalized_mm": 87.98, "empty_pred_fn_scans": 9, "empty_ref_fp_scans": 0},
+        "TC": {"present_dice": 0.4052, "all_dice": 0.6677, "hd95_defined_mm": 4.40, "hd95_defined_n_scans": 23, "hd95_defined_n_patients": 4, "hd95_penalized_mm": 88.07, "empty_pred_fn_scans": 9, "empty_ref_fp_scans": 0},
+        "WT": {"present_dice": 0.9124, "all_dice": 0.9124, "hd95_defined_mm": 3.72, "hd95_defined_n_scans": 41, "hd95_defined_n_patients": 8, "hd95_penalized_mm": 3.72, "empty_pred_fn_scans": 0, "empty_ref_fp_scans": 0},
+        "RC": {"present_dice": 0.8038, "all_dice": 0.7346, "hd95_defined_mm": 6.38, "hd95_defined_n_scans": 34, "hd95_defined_n_patients": 7, "hd95_penalized_mm": 53.48, "empty_pred_fn_scans": 2, "empty_ref_fp_scans": 4},
+        "NETC": {"present_dice": 0.3111, "all_dice": 0.7521, "hd95_defined_mm": 12.69, "hd95_defined_n_scans": 11, "hd95_defined_n_patients": 4, "hd95_penalized_mm": 35.79, "empty_pred_fn_scans": 6, "empty_ref_fp_scans": 0},
+        "SNFH": {"present_dice": 0.9032, "all_dice": 0.9032, "hd95_defined_mm": 3.53, "hd95_defined_n_scans": 41, "hd95_defined_n_patients": 8, "hd95_penalized_mm": 3.53, "empty_pred_fn_scans": 0, "empty_ref_fp_scans": 0},
+    },
+    "et_and_netc_misses": {
+        "ET_empty_pred_fn_scans": 9,
+        "NETC_n_present_ref_scans": 17,
+        "NETC_n_nonzero_spatial_overlap_scans": 11,
+        "NETC_n_disjoint_both_present_scans": 0,
+        "NETC_n_missed_empty_pred_scans": 6,
+        "NETC_total_overlap_tp_voxels": 1405,
+        "NETC_total_within_scan_fp_voxels": 837,
+    },
+    "empty_ref_fp_voxels": {
+        "NETC": 0,
+        "ET": 0,
+        "RC": 2945,
+        "all_four_zero_mri_fg": 2227,
+    },
+    "per_patient": {
+        "BraTS-GLI-02092": {"n_scans": 5, "macro4_all": 0.779142, "macro4_present_ref": 0.768790},
+        "BraTS-GLI-02103": {"n_scans": 7, "macro4_all": 0.516326, "macro4_present_ref": 0.539993},
+        "BraTS-GLI-02194": {"n_scans": 8, "macro4_all": 0.835786, "macro4_present_ref": 0.835786},
+        "BraTS-GLI-02199": {"n_scans": 4, "macro4_all": 0.827228, "macro4_present_ref": 0.797485},
+        "BraTS-GLI-02244": {"n_scans": 4, "macro4_all": 0.601546, "macro4_present_ref": 0.595372},
+        "BraTS-GLI-02247": {"n_scans": 4, "macro4_all": 0.714103, "macro4_present_ref": 0.692917},
+        "BraTS-GLI-02608": {"n_scans": 5, "macro4_all": 0.933388, "macro4_present_ref": 0.933388},
+        "BraTS-GLI-02609": {"n_scans": 4, "macro4_all": 0.761579, "macro4_present_ref": 0.932106},
+    },
+}
+
+
+def summarize_nnunet_eval_for_seed_comparison_v2(
+    eval_out: Mapping[str, Any],
+    *,
+    run_label: str,
+    explicit_seed: Optional[int],
+) -> Dict[str, Any]:
+    """Convert ``evaluate_nnunet_native_predictions_v2`` output into the canonical seed-comparison schema."""
+    cm = eval_out["cohort_metrics_v2"]
+    cases = eval_out["per_case_results"]
+    netc_diag = eval_out["netc_overlap_and_fp_diagnostics"]
+    other_fp = eval_out["other_empty_ref_fp_voxels"]
+
+    regions: Dict[str, Dict[str, Any]] = {}
+    for grp, rlist in (("primary_regions", ("ET", "TC", "WT", "RC")), ("auxiliary_regions", ("NETC", "SNFH"))):
+        for r in rlist:
+            blk = cm[grp][r]
+            def_scans = [c for c in cases if c[grp][r]["hd95_defined"]]
+            def_pts = {c["patient_id"] for c in def_scans}
+            hd_def = blk["hd95_defined_mm"]["patient_averaged"]["mean"]
+            hd_pen = blk["hd95_penalized_mm"]["patient_averaged"]["mean"]
+            st = blk["state_counts"]
+            regions[r] = {
+                "present_dice": round(float(blk["dice_present_ref"]["patient_averaged"]["mean"]), 4),
+                "all_dice": round(float(blk["dice_all"]["patient_averaged"]["mean"]), 4),
+                "hd95_defined_mm": round(float(hd_def), 2) if hd_def is not None else None,
+                "hd95_defined_n_scans": len(def_scans),
+                "hd95_defined_n_patients": len(def_pts),
+                "hd95_penalized_mm": round(float(hd_pen), 2) if hd_pen is not None else None,
+                "empty_pred_fn_scans": int(st["false_negative_empty_pred"]),
+                "empty_ref_fp_scans": int(st["false_positive_empty_ref"]),
+            }
+
+    pt_all: Dict[str, List[float]] = defaultdict(list)
+    pt_pres: Dict[str, List[float]] = defaultdict(list)
+    for c in cases:
+        pid = str(c["patient_id"])
+        pt_all[pid].append(float(c["primary_macro_4"]["dice_all"]))
+        pt_pres[pid].append(float(c["primary_macro_4"]["dice_present_ref"]))
+    per_patient = {
+        pid: {
+            "n_scans": len(pt_all[pid]),
+            "macro4_all": round(float(np.mean(pt_all[pid])), 6),
+            "macro4_present_ref": round(float(np.mean(pt_pres[pid])), 6),
+        }
+        for pid in sorted(pt_all.keys())
+    }
+
+    m4 = cm["primary_macro_4"]
+    m4_hd_def = m4["hd95_defined_mm"]["patient_averaged"]["mean"]
+    m4_hd_pen = m4["hd95_penalized_mm"]["patient_averaged"]["mean"]
+    return {
+        "run_label": run_label,
+        "explicit_seed": explicit_seed,
+        "outer_test_locked": bool(eval_out.get("outer_test_locked", True)),
+        "macro_4": {
+            "dice_all": round(float(m4["dice_all"]["patient_averaged"]["mean"]), 6),
+            "dice_all_ci95": [
+                round(float(m4["dice_all"]["patient_averaged"]["ci_low"]), 4),
+                round(float(m4["dice_all"]["patient_averaged"]["ci_high"]), 4),
+            ],
+            "dice_present_ref": round(float(m4["dice_present_ref"]["patient_averaged"]["mean"]), 6),
+            "dice_present_ref_ci95": [
+                round(float(m4["dice_present_ref"]["patient_averaged"]["ci_low"]), 4),
+                round(float(m4["dice_present_ref"]["patient_averaged"]["ci_high"]), 4),
+            ],
+            "hd95_defined_mm": round(float(m4_hd_def), 2) if m4_hd_def is not None else None,
+            "hd95_penalized_mm": round(float(m4_hd_pen), 2) if m4_hd_pen is not None else None,
+        },
+        "regions": regions,
+        "et_and_netc_misses": {
+            "ET_empty_pred_fn_scans": int(regions["ET"]["empty_pred_fn_scans"]),
+            "NETC_n_present_ref_scans": int(netc_diag["n_present_ref_scans"]),
+            "NETC_n_nonzero_spatial_overlap_scans": int(netc_diag["n_nonzero_spatial_overlap_scans"]),
+            "NETC_n_disjoint_both_present_scans": int(netc_diag["n_disjoint_both_present_scans"]),
+            "NETC_n_missed_empty_pred_scans": int(netc_diag["n_missed_empty_pred_scans"]),
+            "NETC_total_overlap_tp_voxels": int(netc_diag["total_overlap_tp_voxels"]),
+            "NETC_total_within_scan_fp_voxels": int(netc_diag["total_within_scan_fp_voxels"]),
+        },
+        "empty_ref_fp_voxels": {
+            "NETC": int(netc_diag["total_absent_ref_fp_voxels"]),
+            "ET": int(other_fp["ET"]),
+            "RC": int(other_fp["RC"]),
+            "all_four_zero_mri_fg": int(other_fp["all_four_zero_mri_fg"]),
+        },
+        "per_patient": per_patient,
+    }
+
+
+def compare_nnunet_fold0_seeds_v2(
+    *,
+    seed_a: Mapping[str, Any],
+    seed_b: Mapping[str, Any],
+    seed_a_label: Optional[str] = None,
+    seed_b_label: Optional[str] = None,
+    seed_a_explicit_seed: Optional[int] = None,
+    seed_b_explicit_seed: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Compare two Fold 0 nnU-Net v2 runs evaluated with shared ``metrics_v2`` across:
+      - Patient-averaged Macro-4 All-State & Present-Ref (both runs, delta, mean, spread)
+      - Per-region Present-Ref & All-State Dice
+      - Defined-only HD95 (with exact scan/patient counts & FN/FP strata) and Penalized HD95
+      - ET & NETC misses and NETC spatial overlap
+      - Empty-reference false positives (NETC, ET, RC, all-4-zero-MRI foreground)
+      - Patient-level changes across all Fold 0 inner-validation patients
+
+    Explicitly reports BOTH runs and NEVER selects a "winning seed" as an unbiased benchmark.
+    """
+    sa = (
+        summarize_nnunet_eval_for_seed_comparison_v2(
+            seed_a,
+            run_label=seed_a_label or str(seed_a.get("checkpoint_label", "seed_a")),
+            explicit_seed=seed_a_explicit_seed,
+        )
+        if "cohort_metrics_v2" in seed_a
+        else dict(seed_a)
+    )
+    sb = (
+        summarize_nnunet_eval_for_seed_comparison_v2(
+            seed_b,
+            run_label=seed_b_label or str(seed_b.get("checkpoint_label", "seed_b")),
+            explicit_seed=seed_b_explicit_seed,
+        )
+        if "cohort_metrics_v2" in seed_b
+        else dict(seed_b)
+    )
+
+    ma, mb = sa["macro_4"], sb["macro_4"]
+    region_rows: List[Dict[str, Any]] = []
+    for r in ("ET", "TC", "WT", "RC", "NETC", "SNFH"):
+        ra, rb = sa["regions"][r], sb["regions"][r]
+        region_rows.append(
+            {
+                "region": r,
+                "seed_a_present_dice": ra["present_dice"],
+                "seed_b_present_dice": rb["present_dice"],
+                "delta_present_dice": round(rb["present_dice"] - ra["present_dice"], 4),
+                "seed_a_all_dice": ra["all_dice"],
+                "seed_b_all_dice": rb["all_dice"],
+                "delta_all_dice": round(rb["all_dice"] - ra["all_dice"], 4),
+                "seed_a_hd95_defined_mm": ra["hd95_defined_mm"],
+                "seed_a_hd95_defined_n_scans": ra["hd95_defined_n_scans"],
+                "seed_a_hd95_defined_n_patients": ra["hd95_defined_n_patients"],
+                "seed_a_hd95_penalized_mm": ra["hd95_penalized_mm"],
+                "seed_a_empty_pred_fn_scans": ra["empty_pred_fn_scans"],
+                "seed_a_empty_ref_fp_scans": ra["empty_ref_fp_scans"],
+                "seed_b_hd95_defined_mm": rb["hd95_defined_mm"],
+                "seed_b_hd95_defined_n_scans": rb["hd95_defined_n_scans"],
+                "seed_b_hd95_defined_n_patients": rb["hd95_defined_n_patients"],
+                "seed_b_hd95_penalized_mm": rb["hd95_penalized_mm"],
+                "seed_b_empty_pred_fn_scans": rb["empty_pred_fn_scans"],
+                "seed_b_empty_ref_fp_scans": rb["empty_ref_fp_scans"],
+            }
+        )
+
+    shared_pids = sorted(set(sa["per_patient"].keys()) & set(sb["per_patient"].keys()))
+    patient_rows = [
+        {
+            "patient_id": pid,
+            "n_scans": sa["per_patient"][pid]["n_scans"],
+            "seed_a_macro4_all": sa["per_patient"][pid]["macro4_all"],
+            "seed_b_macro4_all": sb["per_patient"][pid]["macro4_all"],
+            "delta_macro4_all": round(sb["per_patient"][pid]["macro4_all"] - sa["per_patient"][pid]["macro4_all"], 6),
+            "seed_a_macro4_present_ref": sa["per_patient"][pid]["macro4_present_ref"],
+            "seed_b_macro4_present_ref": sb["per_patient"][pid]["macro4_present_ref"],
+            "delta_macro4_present_ref": round(
+                sb["per_patient"][pid]["macro4_present_ref"] - sa["per_patient"][pid]["macro4_present_ref"], 6
+            ),
+        }
+        for pid in shared_pids
+    ]
+
+    return {
+        "comparison_version": "cranovision_nnunet_fold0_seed_comparison_v1.0.0",
+        "reproducibility_policy": "REPORT_BOTH_SEEDS_DO_NOT_SELECT_WINNING_SEED_AS_UNBIASED_BENCHMARK",
+        "selected_winning_seed": None,
+        "outer_test_locked": bool(sa.get("outer_test_locked", True) and sb.get("outer_test_locked", True)),
+        "seed_a_label": seed_a_label or sa["run_label"],
+        "seed_b_label": seed_b_label or sb["run_label"],
+        "seed_a_explicit_seed": sa.get("explicit_seed"),
+        "seed_b_explicit_seed": sb.get("explicit_seed"),
+        "macro_4_comparison": {
+            "seed_a_dice_all": ma["dice_all"],
+            "seed_b_dice_all": mb["dice_all"],
+            "delta_dice_all": round(mb["dice_all"] - ma["dice_all"], 6),
+            "two_seed_mean_dice_all": round(0.5 * (ma["dice_all"] + mb["dice_all"]), 6),
+            "two_seed_abs_spread_dice_all": round(abs(mb["dice_all"] - ma["dice_all"]), 6),
+            "seed_a_dice_present_ref": ma["dice_present_ref"],
+            "seed_b_dice_present_ref": mb["dice_present_ref"],
+            "delta_dice_present_ref": round(mb["dice_present_ref"] - ma["dice_present_ref"], 6),
+            "two_seed_mean_dice_present_ref": round(0.5 * (ma["dice_present_ref"] + mb["dice_present_ref"]), 6),
+            "two_seed_abs_spread_dice_present_ref": round(abs(mb["dice_present_ref"] - ma["dice_present_ref"]), 6),
+            "seed_a_hd95_defined_mm": ma["hd95_defined_mm"],
+            "seed_b_hd95_defined_mm": mb["hd95_defined_mm"],
+            "seed_a_hd95_penalized_mm": ma["hd95_penalized_mm"],
+            "seed_b_hd95_penalized_mm": mb["hd95_penalized_mm"],
+        },
+        "region_comparison": region_rows,
+        "et_and_netc_misses": {
+            "seed_a": sa["et_and_netc_misses"],
+            "seed_b": sb["et_and_netc_misses"],
+        },
+        "empty_ref_fp_voxels": {
+            "seed_a": sa["empty_ref_fp_voxels"],
+            "seed_b": sb["empty_ref_fp_voxels"],
+        },
+        "patient_comparison": patient_rows,
+    }
+
+
 __all__ = [
+    "NNUNET_ORIGINAL_FOLD0_PILOT_REFERENCE_SUMMARY_V2",
     "NNUNET_RECOVERY_REVIEW_VERSION",
     "build_nnunet_vs_m3e_recovery_summary_v2",
+    "compare_nnunet_fold0_seeds_v2",
     "extract_nnunet_training_history_v2",
     "plot_nnunet_50ep_training_curves_v2",
     "plot_nnunet_vs_m3e_matched_triplanar_v2",
     "plot_nnunet_vs_m3e_patient_comparison_v2",
     "plot_nnunet_vs_m3e_region_and_netc_v2",
     "select_nnunet_review_examples_v2",
+    "summarize_nnunet_eval_for_seed_comparison_v2",
     "verify_nnunet_best_vs_final_weights_v2",
     "verify_nnunet_recovered_artifacts_v2",
 ]
