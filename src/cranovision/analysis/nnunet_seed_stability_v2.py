@@ -354,6 +354,15 @@ def analyze_et_misses_two_seed_v2(
     ]
     snfh_rc_misses = [r["case_id"] for r in recurring_misses if r["case_id"] not in bg_dominant_misses]
 
+    # Patient-ID group counts derived directly from the recurring-miss case IDs
+    recurring_miss_patient_groups = sorted({r["patient_id"] for r in recurring_misses})
+    zero_et_det_patient_groups = sorted(
+        pid
+        for pid in sorted(fold0["val_patients"])
+        if any(r["patient_id"] == pid for r in et_present_cases)
+        and all(r["status"] == "recurring_empty_miss" for r in et_present_cases if r["patient_id"] == pid)
+    )
+
     # Patient-level miss summary
     pt_et_summary: Dict[str, Dict[str, int]] = {}
     for pid in sorted(fold0["val_patients"]):
@@ -373,6 +382,9 @@ def analyze_et_misses_two_seed_v2(
         "seed2026_empty_miss_case_ids": seed_missed_ids,
         "exact_same_9_scans_missed": orig_missed_ids == seed_missed_ids and len(orig_missed_ids) == 9,
         "n_recurring_empty_misses": len(recurring_misses),
+        "n_recurring_miss_patient_groups": len(recurring_miss_patient_groups),
+        "recurring_miss_patient_group_ids": recurring_miss_patient_groups,
+        "zero_et_detection_patient_group_ids": zero_et_det_patient_groups,
         "n_borderline_zero_overlap_one_run": len(borderline),
         "n_detected_both_runs": len(detected_both),
         "recurring_miss_volume_range_voxels": [
@@ -386,18 +398,21 @@ def analyze_et_misses_two_seed_v2(
         "recurring_miss_total_ref_et_voxels": tot_ref_missed,
         "recurring_miss_aggregate_confusion_original": agg_o,
         "recurring_miss_aggregate_confusion_seed2026": agg_s,
-        "recurring_miss_mechanisms": {
-            "snfh_or_rc_absorbed_case_ids": snfh_rc_misses,
-            "bg_absorbed_case_ids": bg_dominant_misses,
+        "recurring_miss_confusion_patterns": {
+            "snfh_or_rc_predominant_case_ids": snfh_rc_misses,
+            "bg_predominant_case_ids": bg_dominant_misses,
             "netc_confused_voxels_original": agg_o["NETC"],
             "netc_confused_voxels_seed2026": agg_s["NETC"],
             "note": (
-                "Size is strongly associated with recurring ET misses (all 9 missed scans are 3-208 voxels, "
-                "whereas all 22 scans >=968 voxels are detected in both runs), but size is NOT the sole cause: "
-                "8/9 recurring misses are absorbed into surrounding SNFH/RC (post-treatment edema/cavity border), "
-                "whereas BraTS-GLI-02103-102 (192 voxels, 1 compact component) and borderline BraTS-GLI-02103-103 "
-                "(249 voxels: 47 pred / 0.264 Dice in Original vs 1 disjoint pred / 0.000 Dice in Seed2026) are "
-                "overwhelmingly predicted as Background (BG), indicating contrast/anatomical-context ambiguity."
+                "All 9 recurring ET misses span 5 base-ID patient groups "
+                f"({', '.join(recurring_miss_patient_groups)}; 4 groups with 0 ET detections across all "
+                "ET-present scans plus BraTS-GLI-02103 with 1 recurring miss and 6 non-empty ET predictions). "
+                "While all 9 missed scans are small (3-208 voxels vs >=968 voxels for the 22 scans detected "
+                "in both runs), volume is not assumed to be the sole cause: observed class-confusion patterns "
+                "inside reference ET show 8/9 scans predicted predominantly as SNFH or RC (0 voxels as NETC), "
+                "whereas BraTS-GLI-02103-102 (192 voxels, 1 CC26) and borderline BraTS-GLI-02103-103 "
+                "(249 voxels: 47 pred / 0.264 Dice in Original vs 1 disjoint pred / 0.000 Dice in Seed2026) "
+                "are predicted predominantly as Background (BG)."
             ),
         },
         "patient_et_detection_summary": pt_et_summary,
@@ -432,10 +447,10 @@ def select_et_stability_overlay_examples_v2(et_analysis: Mapping[str, Any]) -> L
 
     return [
         {
-            "category": "recurring_et_miss_snfh_absorption",
+            "category": "recurring_et_miss_snfh_confusion",
             "case_id": ex_snfh["case_id"],
             "patient_id": ex_snfh["patient_id"],
-            "selection_rule": "Largest recurring ET miss (missed by both runs) whose reference ET is absorbed into SNFH/RC.",
+            "selection_rule": "Largest recurring ET miss (missed by both runs) whose reference ET is predicted predominantly as SNFH/RC.",
             "plain_language_summary": (
                 f"Ref ET={ex_snfh['ref_et_voxels']}v ({ex_snfh['n_cc_26']} CC26, max {ex_snfh['largest_cc_26']}v): "
                 f"both runs predict 0 ET voxels; Orig ({_conf_str(ex_snfh['original_ref_et_confusion'])}), "
@@ -443,12 +458,12 @@ def select_et_stability_overlay_examples_v2(et_analysis: Mapping[str, Any]) -> L
             ),
         },
         {
-            "category": "recurring_et_miss_bg_absorption",
+            "category": "recurring_et_miss_bg_confusion",
             "case_id": ex_bg["case_id"],
             "patient_id": ex_bg["patient_id"],
-            "selection_rule": "Largest recurring ET miss (missed by both runs) whose reference ET is predominantly predicted as Background (BG).",
+            "selection_rule": "Largest recurring ET miss (missed by both runs) whose reference ET is predicted predominantly as Background (BG).",
             "plain_language_summary": (
-                f"Ref ET={ex_bg['ref_et_voxels']}v ({ex_bg['n_cc_26']} compact CC26): both runs predict 0 ET voxels, "
+                f"Ref ET={ex_bg['ref_et_voxels']}v ({ex_bg['n_cc_26']} CC26): both runs predict 0 ET voxels, "
                 f"predicting >92% as BG — Orig ({_conf_str(ex_bg['original_ref_et_confusion'])}), "
                 f"Seed2026 ({_conf_str(ex_bg['seed2026_ref_et_confusion'])})."
             ),
@@ -576,16 +591,43 @@ def build_two_seed_stability_summary_v2(
     median_ep_s = 0.5 * (orig_hist["median_epoch_seconds"] + seed_hist["median_epoch_seconds"])
     est_100ep_train_h = round(100.0 * median_ep_s / 3600.0, 2)
     next_experiment = {
-        "recommended_experiment": "Single-session 100-epoch Fold 0 nnU-Net v2 training-horizon ablation (25,000 updates, Seed2026, identical frozen plans/split/loss/DA, fresh weights)",
+        "recommended_experiment": (
+            "100-epoch Fold 0 nnU-Net v2 coupled training-budget and PolyLR-horizon experiment "
+            "(12,500 -> 25,000 updates, Seed2026, identical frozen plans/split/loss/DA, fresh weights)"
+        ),
+        "coupled_schedule_note": (
+            "Changing num_epochs from 50 to 100 in nnU-Net v2 is a COUPLED training-budget and PolyLR-horizon "
+            "change: it doubles optimizer updates (12,500 -> 25,000) AND alters the PolyLR learning-rate "
+            "trajectory from epoch 1 onward (rather than extending a finished 50-epoch schedule)."
+        ),
         "rationale": [
-            "Run-to-run variance at 50 epochs is small (Macro-4 All spread 0.0028; Present-Ref spread 0.0027; exact same 9/9 ET misses), so additional 50-epoch seeds will not resolve recurring ET/NETC errors.",
-            f"Online EMA foreground pseudo-Dice was still climbing sharply through epoch 50 in BOTH runs (Original +0.0336 over epochs 40-50 to {orig_hist['best_ema_fg_pseudo_dice']:.4f}; Seed2026 +0.0300 over epochs 40-50 to {seed_hist['best_ema_fg_pseudo_dice']:.4f}; best == final at epoch 50 in both), indicating under-training at 5% of nnU-Net's standard 1,000-epoch schedule.",
-            "Testing 100 epochs on Fold 0 first directly evaluates whether doubling the PolyLR horizon improves recurring ET boundary absorption (8/9 SNFH/RC-absorbed misses), BG-absorbed ET misses (BraTS-GLI-02103-102/103), NETC detection (10-11/17), and penalized HD95 before committing 5x compute to multi-fold CV.",
+            (
+                "Two runs do not establish that further seeds could not improve some of these cases; however, "
+                "the small observed two-run Macro-4 spread (All-State 0.0028; Present-Ref 0.0027) and identical "
+                "9/9 recurring ET misses across 5 base-ID patient groups suggest prioritizing a schedule/budget "
+                "test before additional 50-epoch seed runs or multi-fold CV."
+            ),
+            (
+                f"Online EMA foreground pseudo-Dice was still climbing through epoch 50 in both runs "
+                f"(Original +0.0336 over epochs 40-50 to {orig_hist['best_ema_fg_pseudo_dice']:.4f}; "
+                f"Seed2026 +0.0300 over epochs 40-50 to {seed_hist['best_ema_fg_pseudo_dice']:.4f}; "
+                "best == final at epoch 50 in both), which supports evaluating a longer training budget "
+                "(50 epochs is 5% of nnU-Net's standard 1,000-epoch schedule)."
+            ),
+            (
+                "Evaluating 100 epochs (25,000 updates) on Fold 0 tests whether the longer coupled budget/PolyLR "
+                "horizon improves recurring ET misses (observed SNFH/RC and BG class-confusion patterns), NETC "
+                "detection (10-11/17), and penalized HD95 before committing 5x compute to multi-fold CV."
+            ),
         ],
         "compute_estimate_kaggle_t4": {
             "measured_median_epoch_seconds_2run_mean": round(median_ep_s, 1),
             "estimated_100ep_training_hours": est_100ep_train_h,
-            "estimated_end_to_end_session_hours": f"{est_100ep_train_h + 0.4:.1f}-{est_100ep_train_h + 0.8:.1f} h (fits inside one 12 h Kaggle T4 session with ~2 h safety margin; save_every=1 preserves resume safety)",
+            "estimated_end_to_end_session_hours": (
+                f"~{est_100ep_train_h + 0.4:.1f}-{est_100ep_train_h + 0.8:.1f} h rough estimate "
+                "(not guaranteed under Kaggle CPU/I/O variability or GPU throttling; save_every=1 and --c resume remain required for session safety)"
+            ),
+            "runtime_guaranteed": False,
             "estimated_peak_vram_gb": 7.42,
             "estimated_working_storage_gb": "3.0-4.5 GB",
         },
@@ -895,17 +937,17 @@ def plot_et_miss_volume_and_confusion_v2(et_analysis: Mapping[str, Any], *, outp
     fig.text(
         0.5,
         0.955,
-        "ET-Miss Diagnostic: Identical 9/9 Recurring Misses Across Both Runs & Two Distinct Confusion Modes",
+        "ET-Miss Diagnostic: Identical 9/9 Recurring Misses (5 Patient-ID Groups) & Measured Class-Confusion Patterns",
         ha="center",
         va="top",
         color="#FFFFFF",
-        fontsize=11.6,
+        fontsize=11.4,
         fontweight="bold",
     )
     fig.text(
         0.5,
         0.892,
-        "8/9 recurring misses are absorbed into SNFH/RC (0 voxels confused with NETC); BraTS-GLI-02103-102 (192v, 1 CC) is >92% predicted as Background (BG).",
+        "Measured confusion inside reference ET: 8/9 scans predicted predominantly as SNFH/RC (0 voxels as NETC); BraTS-GLI-02103-102 (192v, 1 CC) is >92% predicted as BG.",
         ha="center",
         va="top",
         color="#CBD5E1",

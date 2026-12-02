@@ -943,9 +943,25 @@ def test_two_seed_stability_et_miss_and_provenance_if_recovered_present() -> Non
     )
     assert et["exact_same_9_scans_missed"] is True
     assert et["n_recurring_empty_misses"] == 9
-    assert et["recurring_miss_mechanisms"]["bg_absorbed_case_ids"] == ["BraTS-GLI-02103-102"]
-    assert et["recurring_miss_mechanisms"]["netc_confused_voxels_original"] == 0
-    assert et["recurring_miss_mechanisms"]["netc_confused_voxels_seed2026"] == 0
+    assert et["n_recurring_miss_patient_groups"] == 5
+    assert et["recurring_miss_patient_group_ids"] == [
+        "BraTS-GLI-02092",
+        "BraTS-GLI-02103",
+        "BraTS-GLI-02199",
+        "BraTS-GLI-02244",
+        "BraTS-GLI-02247",
+    ]
+    assert et["recurring_miss_confusion_patterns"]["bg_predominant_case_ids"] == ["BraTS-GLI-02103-102"]
+    assert et["recurring_miss_confusion_patterns"]["netc_confused_voxels_original"] == 0
+    assert et["recurring_miss_confusion_patterns"]["netc_confused_voxels_seed2026"] == 0
+
+    doc_txt = (REPO_ROOT / "research" / "training" / "NNUNET_V2_FOLD0_SEED2026_STABILITY_REVIEW.md").read_text(encoding="utf-8")
+    assert "FIVE patient-ID groups" in doc_txt
+    assert "confirms under-training" not in doc_txt.lower()
+    assert "vascular" not in doc_txt.lower()
+    assert "consecutive visit" not in doc_txt.lower()
+    assert "coupled training-budget and PolyLR-horizon" in doc_txt
+    assert "not guaranteed" in doc_txt.lower()
 
     prov = load_brats_provenance_findings_v2(prov_path)
     assert prov["provenance_verification_complete"] is False

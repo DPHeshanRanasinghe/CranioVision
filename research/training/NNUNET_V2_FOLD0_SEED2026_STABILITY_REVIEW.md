@@ -66,12 +66,19 @@
 
 ## 3. Deep-Dive ET-Miss Investigation (32 ET-Present Scans of 41)
 
-- **Exact same 9 scans missed in BOTH runs (`9/9` overlap, `100%` identical set):** Every scan with `>= 968` ref ET voxels (`22/22`) is robustly detected in both runs (`Dice 0.534–0.972`), while all `9` recurring empty-prediction misses fall in `3–208` voxels (`0.003–0.208 cm³`) and concentrate in **4 patients** (`02092`: `2/2`, `02199`: `1/1`, `02244`: `3/3`, `02247`: `2/2`, plus `02103`: `1/7`), explaining why defined-only ET HD95 covers only `23` scans / `4` patients in both runs.
-- **Size is NOT the sole failure mechanism — two distinct confusion patterns emerge across the `578` total reference ET voxels in the 9 recurring misses (`0` voxels confused with NETC in either run):**
-  1. **SNFH/RC boundary absorption (`8/9` scans, `386` ref ET voxels):** `347/386` (`89.9%`, Orig) and `362/386` (`93.8%`, Seed2026) are absorbed into **SNFH**, with `29` / `24` voxels absorbed into **RC** (thin focal enhancing rims embedded inside post-treatment edema/cavity walls, e.g., `BraTS-GLI-02244-104`).
-  2. **Skull-base / extralesional Background (BG) absorption (`BraTS-GLI-02103-102`, `192` vox, 1 compact CC26 — and borderline `BraTS-GLI-02103-103`, `249` vox):** **`180/192` (`93.8%`, Orig) and `177/192` (`92.2%`, Seed2026)** of `BraTS-GLI-02103-102`'s reference ET are predicted as **Background (BG)** at the inferior frontal/skull-base margin adjacent to bright vessels/dura. On the consecutive visit `BraTS-GLI-02103-103` at the exact same anatomical site (`[x=102, y=148, z=61]`), Original barely catches `47` voxels (`39` TP, `D=0.264`, `205/249` BG), whereas Seed2026 predicts only `1` disjoint voxel (`0` TP, `D=0.000`, `242/249` BG) — accounting for both `BraTS-GLI-02103`'s `-0.0207` delta and Seed2026's defined-only ET HD95 increase (`4.23 -> 5.94 mm`).
+- **Exact same 9 scans missed in BOTH runs (`9/9` overlap, `100%` identical set), spanning FIVE patient-ID groups (derived directly from the 9 case IDs):**
+  - `BraTS-GLI-02092` (`-101`, `-102`; `2/2` ET-present scans missed)
+  - `BraTS-GLI-02103` (`-102`; `1/7` ET-present scans missed; `6` remaining ET-present scans have non-empty ET predictions)
+  - `BraTS-GLI-02199` (`-104`; `1/1` ET-present scan missed)
+  - `BraTS-GLI-02244` (`-101`, `-103`, `-104`; `3/3` ET-present scans missed)
+  - `BraTS-GLI-02247` (`-101`, `-103`; `2/2` ET-present scans missed)
+  - Because `4` of those `5` patient-ID groups (`02092`, `02199`, `02244`, `02247`) have `0` detected ET scans across all their ET-present scans while `02103` retains non-empty ET predictions on its other scans, defined-only ET HD95 covers `23` scans across `4` patient-ID groups (`02103`, `02194`, `02608`, `02609`) in both runs.
+  - Every scan with `>= 968` ref ET voxels (`22/22`) is detected in both runs (`Dice 0.534–0.972`), while all `9` recurring empty-prediction misses fall in `3–208` voxels (`0.003–0.208 cm³`).
+- **Measured class-confusion patterns inside reference ET (volume is not assumed to be the sole cause; these are observed prediction-confusion patterns, not proven causal mechanisms; `0` reference ET voxels are predicted as NETC in either run):**
+  1. **SNFH/RC-predominant confusion (`8/9` scans, `386` ref ET voxels):** `347/386` (`89.9%`, Orig) and `362/386` (`93.8%`, Seed2026) of reference ET voxels are predicted as **SNFH**, with `29` (Orig) and `24` (Seed2026) predicted as **RC** (e.g., `BraTS-GLI-02244-104`, `208` vox, 4 CC26).
+  2. **Background (BG)-predominant confusion (`BraTS-GLI-02103-102`, `192` vox, 1 CC26 — and borderline `BraTS-GLI-02103-103`, `249` vox):** **`180/192` (`93.8%`, Orig) and `177/192` (`92.2%`, Seed2026)** of `BraTS-GLI-02103-102`'s reference ET voxels are predicted as **Background (BG)**. On a second scan from the same base-ID group `BraTS-GLI-02103` (`BraTS-GLI-02103-103`, `249` vox, overlapping native coordinates `[x=102, y=148, z=61]` vs. `[x=102, y=147, z=60]`; visit order/timing is not inferred from numeric suffixes), Original predicts `47` ET voxels (`39` TP, `D=0.264`, `205/249` BG), whereas Seed2026 predicts `1` disjoint ET voxel (`0` TP, `D=0.000`, `242/249` BG) — accounting for both `BraTS-GLI-02103`'s `-0.0207` delta and Seed2026's defined-only ET HD95 shift (`4.23 -> 5.94 mm`).
 
-| Case ID | Ref ET (v) | CC26 (max) | CC6 | Orig Pred / Dice | Orig Confusion (`BG/NETC/SNFH/ET/RC`) | Seed2026 Pred / Dice | Seed2026 Confusion (`BG/NETC/SNFH/ET/RC`) | Status |
+| Case ID | Ref ET (v) | CC26 (max) | CC6 | Orig Pred / Dice | Orig Confusion (`BG/NETC/SNFH/ET/RC`) | Seed2026 Pred / Dice | Seed2026 Confusion (`BG/NETC/SNFH/ET/RC`) | Status / Observed Confusion |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | `BraTS-GLI-02244-101` | `3` | `2` (`2`) | `3` | `0` / `0.000` | `0 / 0 / 0 / 0 / 3` | `0` / `0.000` | `0 / 0 / 0 / 0 / 3` | Recurring miss (RC) |
 | `BraTS-GLI-02247-101` | `12` | `1` (`12`) | `1` | `0` / `0.000` | `0 / 0 / 12 / 0 / 0` | `0` / `0.000` | `0 / 0 / 12 / 0 / 0` | Recurring miss (SNFH) |
@@ -102,13 +109,14 @@ Matched triplanar MRI overlays (`Reference / Original / Seed2026`) for `BraTS-GL
 
 ## 5. One Evidence-Backed Next-Experiment Recommendation (Not Yet Prepared or Launched)
 
-- **Recommended single next experiment:** **Single-session 100-epoch Fold 0 nnU-Net v2 training-horizon ablation** (`25,000` updates, explicit `Seed2026`, identical frozen training-only plans, Fold 0 split, loss, augmentation, optimizer, and fresh weights — changing **only** the PolyLR horizon from `50` to `100` epochs).
-- **Why this single experiment (evidence-backed):**
-  1. Two-run variance at `50` epochs is tiny (`Macro-4 All spread = 0.0028`, `9/9` identical ET misses), so additional `50`-epoch seeds will not resolve recurring ET/NETC errors.
-  2. Online EMA foreground pseudo-Dice was still climbing steeply through epoch 50 in **both** runs (Original `+0.0336` over epochs 40–50 to `0.7369`; Seed2026 `+0.0300` over epochs 40–50 to `0.7469`; `best == final` at epoch 50 in both), confirming that `50` epochs (`5%` of nnU-Net's standard `1,000`-epoch schedule) is under-trained.
-  3. Testing `100` epochs on Fold 0 directly measures whether doubling the horizon reduces recurring SNFH/RC-absorbed and BG-absorbed ET misses, NETC misses (`6–7/17`), and penalized HD95 (`ET ~88 mm`, `Macro-4 ~58 mm`) before committing `5×` compute to multi-fold CV.
-- **Compute estimate (Kaggle GPU T4 x1):**
+- **Recommended single next experiment:** **100-epoch Fold 0 nnU-Net v2 coupled training-budget and PolyLR-horizon experiment** (`12,500 -> 25,000` optimizer updates, explicit `Seed2026`, identical frozen training-only plans, Fold 0 split, loss, augmentation, optimizer, and fresh weights).
+  - **Coupled schedule disclosure:** Changing `num_epochs` from `50` to `100` in nnU-Net v2 is a **coupled training-budget and PolyLR-horizon change** — it doubles total updates (`12,500 -> 25,000`) and alters the PolyLR learning-rate trajectory from epoch 1 onward (rather than merely extending a completed 50-epoch schedule).
+- **Evidence-backed rationale:**
+  1. Two runs do **not** establish that further seeds could not improve some of these cases; however, the small observed two-run Macro-4 spread (`All-State 0.0028`, `Present-Ref 0.0027`) and identical `9/9` recurring ET misses across `5` patient-ID groups support testing a longer training budget before running additional 50-epoch seeds or committing `5×` compute to multi-fold CV.
+  2. Online EMA foreground pseudo-Dice was still climbing through epoch 50 in **both** runs (Original `+0.0336` over epochs 40–50 to `0.7369`; Seed2026 `+0.0300` over epochs 40–50 to `0.7469`; `best == final` at epoch 50 in both), which **supports evaluating a longer training budget** (`50` epochs is `5%` of nnU-Net's standard `1,000`-epoch schedule).
+  3. Testing `100` epochs on Fold 0 directly evaluates whether the coupled `25,000`-update budget and 100-epoch PolyLR horizon improves recurring ET misses (observed SNFH/RC and BG class-confusion patterns), NETC detection (`10–11/17`), and penalized HD95 (`ET ~88 mm`, `Macro-4 ~58 mm`).
+- **Compute estimate (Kaggle GPU T4 x1; estimate is NOT guaranteed):**
   - Measured two-run mean epoch duration: **`333.4 s/epoch`** (`340.0 s` Orig, `326.7 s` Seed2026).
-  - Estimated 100-epoch training time: **`9.26 h`** (`~9.7–10.1 h` end-to-end including preprocessing and native evaluation — fits inside **one** 12-hour Kaggle T4 session with `~2 h` safety margin; `save_every=1` preserves `--c` resume protection).
+  - Estimated 100-epoch training time: **`~9.26 h`** (`~9.7–10.1 h` rough end-to-end estimate including preprocessing and native evaluation). **This ~10-hour runtime estimate is not guaranteed** — Kaggle CPU/I/O contention or GPU throttling can extend wall time toward the 12-hour session cap, so `save_every=1` checkpointing and `--c` resume readiness remain required.
   - Peak VRAM: **`~7.42 GB`**; working storage: **`~3.0–4.5 GB`**.
   - **Outer test (`8` patients / `41` scans) remains strictly locked.** Independently of Fold 0 modeling, official Synapse source authentication and CLAIM/licensing compliance remain required before any publication claim.
