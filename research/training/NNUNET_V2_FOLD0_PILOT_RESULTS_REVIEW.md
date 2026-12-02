@@ -2,7 +2,7 @@
 
 **Source run:** Kaggle kernel `dpheshanranasinghe/notebook3348ff2a06`, recovered locally under git-ignored `outputs/nnunet_fold0_kaggle_recovered/`.  
 **Review mode:** **Evaluation-only recovery** using saved artifacts (**zero optimizer updates, zero training reruns, zero additional inference, outer test strictly locked**).  
-**Comparison framing:** Reduced-budget development pilot (`50` epochs × `250` iter/ep = `12,500` updates; standard nnU-Net uses `1,000` epochs) vs. the current Attention U-Net development reference (**M3E best**, NETC CE weight `x5`, early-stopped at epoch 27 with best at epoch 17 / `3,186` updates). This is a **full pipeline comparison** — architecture, optimizer, LR schedule, loss, deep supervision, augmentation, updates, and checkpoint selection all differ — scored identically in native BraTS space via shared `metrics_v2` on Fold 0 inner validation (`8` patients / `41` scans; `8`-patient / `41`-scan outer test locked).
+**Comparison framing:** Reduced-budget development pilot (`50` epochs × `250` iter/ep = `12,500` updates; standard nnU-Net uses `1,000` epochs) vs. the current Attention U-Net development reference (**M3E best**, NETC CE weight `x5`, best checkpoint at **epoch 17 / `2,006` updates** = `17 × 118`; M3E's completed 27-epoch early-stopped run reached `3,186` updates = `27 × 118`). This is a **full pipeline comparison** — architecture, optimizer, LR schedule, loss, deep supervision, augmentation, updates, and checkpoint selection all differ — scored identically in native BraTS space via shared `metrics_v2` on Fold 0 inner validation (`8` patients / `41` scans; `8`-patient / `41`-scan outer test locked).
 
 ---
 
@@ -27,22 +27,37 @@
 
 ### Headline Patient-Averaged Macro-4
 
-| Metric (Patient-Averaged, Shared `metrics_v2`) | M3E Best (Attn U-Net, CE x5) | nnU-Net v2 50ep (`best == final`) | Delta | nnU-Net 95% Bootstrap CI |
+| Metric (Patient-Averaged, Shared `metrics_v2`) | M3E Best (ep 17 / `2,006` upd; full 27-ep run = `3,186` upd) | nnU-Net v2 50ep (`best == final`, `12,500` upd) | Delta | nnU-Net 95% Bootstrap CI |
 | :--- | :---: | :---: | :---: | :---: |
 | **Macro-4 All-State Dice** | `0.6065` | **`0.7461`** | **`+0.1396`** | `0.6533 – 0.8295` |
 | **Macro-4 Present-Ref Dice** | `0.6847` | **`0.7620`** | **`+0.0773`** | `0.6686 – 0.8529` |
+| **Macro-4 Defined-Only HD95 (mm)** *(excludes empty-case failures)* | `22.12` | `3.56` | `-18.56` | — |
+| **Macro-4 Penalized HD95 (mm)** *(penalizes empty-case failures)* | `70.09` | **`58.31`** | **`-11.78`** | — |
 | **Patients Improved (Macro-4 All / Present-Ref)** | — | **`8/8` All / `7/8` Present-Ref** | — | — |
 
-### Per-Region Breakdown (Patient-Averaged)
+### Per-Region Dice Breakdown (Patient-Averaged)
 
-| Region | Group | M3E Pres Dice | nnU-Net Pres Dice | Delta Pres | M3E All Dice | nnU-Net All Dice | Delta All | M3E HD95 (mm) | nnU-Net HD95 (mm) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **ET** | Primary | `0.3976` | `0.4074` | `+0.0098` | `0.4970` | **`0.6699`** | **`+0.1729`** | `23.84` | **`4.23`** |
-| **TC** | Primary | `0.3975` | `0.4052` | `+0.0077` | `0.4969` | **`0.6677`** | **`+0.1707`** | `23.92` | **`4.40`** |
-| **WT** | Primary | `0.7984` | **`0.9124`** | **`+0.1140`** | `0.7984` | **`0.9124`** | **`+0.1140`** | `25.40` | **`3.72`** |
-| **RC** | Primary | `0.7243` | **`0.8038`** | **`+0.0795`** | `0.6338` | **`0.7346`** | **`+0.1008`** | `21.19` | **`6.38`** |
-| **NETC** | Auxiliary | `0.0887` | **`0.3111`** | **`+0.2224`** | `0.5863` | **`0.7521`** | **`+0.1658`** | `17.00` | **`12.69`** |
-| **SNFH** | Auxiliary | `0.7835` | **`0.9032`** | **`+0.1196`** | `0.7835` | **`0.9032`** | **`+0.1196`** | `25.10` | **`3.53`** |
+| Region | Group | M3E Pres Dice | nnU-Net Pres Dice | Delta Pres | M3E All Dice | nnU-Net All Dice | Delta All |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **ET** | Primary | `0.3976` | `0.4074` | `+0.0098` | `0.4970` | **`0.6699`** | **`+0.1729`** |
+| **TC** | Primary | `0.3975` | `0.4052` | `+0.0077` | `0.4969` | **`0.6677`** | **`+0.1707`** |
+| **WT** | Primary | `0.7984` | **`0.9124`** | **`+0.1140`** | `0.7984` | **`0.9124`** | **`+0.1140`** |
+| **RC** | Primary | `0.7243` | **`0.8038`** | **`+0.0795`** | `0.6338` | **`0.7346`** | **`+0.1008`** |
+| **NETC** | Auxiliary | `0.0887` | **`0.3111`** | **`+0.2224`** | `0.5863` | **`0.7521`** | **`+0.1658`** |
+| **SNFH** | Auxiliary | `0.7835` | **`0.9032`** | **`+0.1196`** | `0.7835` | **`0.9032`** | **`+0.1196`** |
+
+### Defined-Only HD95 (with Contributing Counts) vs. Penalized HD95 (mm)
+
+> **Important interpretation note:** **Defined-only HD95** averages only over `both_present` scans where both reference and prediction are non-empty, so it **excludes empty-prediction false negatives (FN) and empty-reference false positives (FP)**. In particular, nnU-Net's **ET defined-only HD95 (`4.23 mm`)** and **TC defined-only HD95 (`4.40 mm`)** each cover **only `23` scans / `4` patients** and exclude **`9` empty-prediction false negatives** (versus M3E's `29` scans / `8` patients with `3` FN and `5` FP). **Penalized HD95** assigns the cohort penalty (`373.13 mm`) to empty-case failures (`FN` and `FP`) and `0 mm` to `both_empty`.
+
+| Region | M3E Defined-Only HD95 (mm) | M3E Contributing (`scans / pts`; `FN, FP`) | M3E Penalized HD95 (mm) | nnU-Net Defined-Only HD95 (mm) | nnU-Net Contributing (`scans / pts`; `FN, FP`) | nnU-Net Penalized HD95 (mm) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **ET** | `23.84` | `29 / 8` (`FN=3, FP=5`) | `91.95` | `4.23` | **`23 / 4`** (`FN=9, FP=0`) | `87.98` |
+| **TC** | `23.92` | `29 / 8` (`FN=3, FP=5`) | `92.03` | `4.40` | **`23 / 4`** (`FN=9, FP=0`) | `88.07` |
+| **WT** | `25.40` | `41 / 8` (`FN=0, FP=0`) | `25.40` | **`3.72`** | `41 / 8` (`FN=0, FP=0`) | **`3.72`** |
+| **RC** | `21.19` | `35 / 7` (`FN=1, FP=5`) | `70.99` | **`6.38`** | `34 / 7` (`FN=2, FP=4`) | **`53.48`** |
+| **NETC** | `17.00` | `9 / 4` (`FN=8, FP=3`) | `78.88` | **`12.69`** | `11 / 4` (`FN=6, FP=0`) | **`35.79`** |
+| **SNFH** | `25.10` | `41 / 8` (`FN=0, FP=0`) | `25.10` | **`3.53`** | `41 / 8` (`FN=0, FP=0`) | **`3.53`** |
 
 ### NETC Spatial Overlap, Empty-Reference False Positives & Zero-MRI Foreground
 
@@ -79,5 +94,6 @@
   3. `BraTS-GLI-02199-101` (*largest patient gain*): M3E produced widespread posterior false positives (`ET=1,690v`, `NETC=29v` on absent refs -> Macro-4 All `0.272`), whereas nnU-Net achieved **`0.967`** with `0` ET/NETC FP.
   4. `BraTS-GLI-02244-104` (*worst scan delta*): a small `208`-voxel ET rim was detected by M3E (`ET=234v`, `D=0.62`, Macro-4 All `0.745`) but missed by nnU-Net (`ET=0v`, Macro-4 All `0.476`, `RC D=0.97` vs `0.94`), explaining `BraTS-GLI-02244`'s `-0.0471` Present-Ref delta.
 - **Key interpretation & limitations:**
-  - Even at a reduced `50`-epoch budget (with **unweighted** CE+Dice and still-rising EMA pseudo-Dice), nnU-Net v2 substantially outperformed M3E across all `8/8` patients on Macro-4 All-State, cut HD95 by `3–7x` across primary regions, tripled NETC Present-Ref Dice (`0.0887 -> 0.3111`), and drove both ET and NETC empty-reference false positives to `0` voxels.
-  - Small-lesion sensitivity on challenging ET (`Present-Ref 0.4074`) and `6/17` missed NETC scans remains an open limitation, and online EMA pseudo-Dice was still climbing at epoch 50. Any future longer-budget (`e.g., 150–250` epochs) or multi-fold nnU-Net investigation remains a separate decision; the outer test set (`8` patients / `41` scans) remains strictly locked.
+  - Even at a reduced `50`-epoch budget (with **unweighted** CE+Dice and still-rising EMA pseudo-Dice), nnU-Net v2 substantially outperformed M3E across all `8/8` patients on Macro-4 All-State (`0.6065 -> 0.7461`), tripled NETC Present-Ref Dice (`0.0887 -> 0.3111`), and drove both ET and NETC empty-reference false positives to `0` voxels.
+  - **Qualified HD95 interpretation:** On full-coverage regions (`WT`: `25.40 -> 3.72 mm`, `SNFH`: `25.10 -> 3.53 mm` across all `41/41` scans / `8/8` patients, where defined-only equals penalized) and on `RC` (defined-only `21.19 -> 6.38 mm` across `34` scans / `7` patients; penalized `70.99 -> 53.48 mm`) and `NETC` (defined-only `17.00 -> 12.69 mm` across `11` scans / `4` patients; penalized `78.88 -> 35.79 mm`), boundary error improved markedly. By contrast, on **`ET`** and **`TC`**, nnU-Net's low defined-only HD95 (`4.23` and `4.40 mm`) reflects only the **`23` detected scans / `4` patients** while excluding **`9` empty-prediction false negatives**; when empty-case failures are included, **penalized HD95** improves only modestly (`ET: 91.95 -> 87.98 mm`; `TC: 92.03 -> 88.07 mm`; `Macro-4: 70.09 -> 58.31 mm`).
+  - Small-lesion sensitivity on challenging ET (`Present-Ref 0.4074`, `9` empty-prediction FN scans) and `6/17` missed NETC scans remains an open limitation, and online EMA pseudo-Dice was still climbing at epoch 50. Any future longer-budget (`e.g., 150–250` epochs) or multi-fold nnU-Net investigation remains a separate decision; the outer test set (`8` patients / `41` scans) remains strictly locked.

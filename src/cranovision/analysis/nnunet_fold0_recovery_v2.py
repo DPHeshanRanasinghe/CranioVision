@@ -393,9 +393,11 @@ def build_nnunet_vs_m3e_recovery_summary_v2(
             }
         )
 
-    # Region-level comparison rows (shared metrics_v2)
+    # Region-level comparison rows (shared metrics_v2) — including defined-only HD95 counts + penalized HD95
     m3e_per_reg = m3e_best_blk["per_region"]
     nnu_cm = nnunet_eval["cohort_metrics_v2"]
+    nnu_cases = nnunet_eval["per_case_results"]
+    m3e_cases = m3e_diag["best_case_diagnostics"]
     region_comparison: List[Dict[str, Any]] = []
     for grp, rlist in (("primary_regions", ("ET", "TC", "WT", "RC")), ("auxiliary_regions", ("NETC", "SNFH"))):
         for r in rlist:
@@ -405,6 +407,20 @@ def build_nnunet_vs_m3e_recovery_summary_v2(
             n_all = float(nnu_cm[grp][r]["dice_all"]["patient_averaged"]["mean"])
             m_hd = m3e_per_reg[r]["patient_avg_hd95_defined_mm"]
             n_hd = nnu_cm[grp][r]["hd95_defined_mm"]["patient_averaged"]["mean"]
+
+            m_def_scans = [c for c in m3e_cases if c["regions"][r]["hd95_defined"]]
+            m_def_pts = {c["patient_id"] for c in m_def_scans}
+            n_def_scans = [c for c in nnu_cases if c[grp][r]["hd95_defined"]]
+            n_def_pts = {c["patient_id"] for c in n_def_scans}
+
+            m_pen_by_pt: Dict[str, List[float]] = defaultdict(list)
+            for c in m3e_cases:
+                m_pen_by_pt[c["patient_id"]].append(float(c["regions"][r]["hd95_penalized_mm"]))
+            m_hd_pen = float(np.mean([np.mean(v) for v in m_pen_by_pt.values()]))
+            n_hd_pen = float(nnu_cm[grp][r]["hd95_penalized_mm"]["patient_averaged"]["mean"])
+
+            m_st = m3e_per_reg[r]["empty_reference_strata"]
+            n_st = nnu_cm[grp][r]["state_counts"]
             region_comparison.append(
                 {
                     "region": r,
@@ -416,7 +432,17 @@ def build_nnunet_vs_m3e_recovery_summary_v2(
                     "nnunet_50ep_all_dice": round(n_all, 4),
                     "delta_all_dice": round(n_all - m_all, 4),
                     "m3e_best_hd95_defined_mm": round(float(m_hd), 2) if m_hd is not None else None,
+                    "m3e_best_hd95_defined_n_scans": len(m_def_scans),
+                    "m3e_best_hd95_defined_n_patients": len(m_def_pts),
+                    "m3e_best_hd95_penalized_mm": round(m_hd_pen, 2),
+                    "m3e_best_empty_pred_fn_scans": int(m_st["false_negative_empty_pred"]),
+                    "m3e_best_empty_ref_fp_scans": int(m_st["false_positive_empty_ref"]),
                     "nnunet_50ep_hd95_defined_mm": round(float(n_hd), 2) if n_hd is not None else None,
+                    "nnunet_50ep_hd95_defined_n_scans": len(n_def_scans),
+                    "nnunet_50ep_hd95_defined_n_patients": len(n_def_pts),
+                    "nnunet_50ep_hd95_penalized_mm": round(n_hd_pen, 2),
+                    "nnunet_50ep_empty_pred_fn_scans": int(n_st["false_negative_empty_pred"]),
+                    "nnunet_50ep_empty_ref_fp_scans": int(n_st["false_positive_empty_ref"]),
                 }
             )
 
@@ -455,6 +481,11 @@ def build_nnunet_vs_m3e_recovery_summary_v2(
         "training_history": history,
         "pipeline_disclosures": pilot_spec["pipeline_comparison_disclosures"],
         "headline_comparison": {
+            "m3e_best_epoch_1based": int(m3e_diag["best_epoch"]) + 1,
+            "m3e_best_optimizer_updates": (int(m3e_diag["best_epoch"]) + 1) * len(fold0["train_cases"]),
+            "m3e_completed_epochs": int(m3e_diag["epochs_completed"]),
+            "m3e_completed_optimizer_updates": int(m3e_diag["epochs_completed"]) * len(fold0["train_cases"]),
+            "nnunet_50ep_optimizer_updates": int(history["n_epochs_completed"]) * 250,
             "m3e_best_macro4_all": round(m3e_m4_all_mean, 6),
             "nnunet_50ep_macro4_all": round(nnu_m4_all_mean, 6),
             "delta_macro4_all": round(nnu_m4_all_mean - m3e_m4_all_mean, 6),
@@ -469,6 +500,10 @@ def build_nnunet_vs_m3e_recovery_summary_v2(
                 round(float(nnu_cm["primary_macro_4"]["dice_present_ref"]["patient_averaged"]["ci_low"]), 4),
                 round(float(nnu_cm["primary_macro_4"]["dice_present_ref"]["patient_averaged"]["ci_high"]), 4),
             ],
+            "m3e_best_macro4_hd95_defined_mm": round(float(m3e_best_blk["primary_macro_4"]["patient_avg_hd95_defined_mm"]), 2),
+            "nnunet_50ep_macro4_hd95_defined_mm": round(float(nnu_cm["primary_macro_4"]["hd95_defined_mm"]["patient_averaged"]["mean"]), 2),
+            "m3e_best_macro4_hd95_penalized_mm": round(float(m3e_best_blk["primary_macro_4"]["patient_avg_hd95_penalized_mm"]), 2),
+            "nnunet_50ep_macro4_hd95_penalized_mm": round(float(nnu_cm["primary_macro_4"]["hd95_penalized_mm"]["patient_averaged"]["mean"]), 2),
             "patients_improved": sum(1 for p in patient_comparison if p["delta_macro4_all"] > 0),
             "patients_total": len(patient_comparison),
         },
@@ -724,7 +759,7 @@ def plot_nnunet_vs_m3e_region_and_netc_v2(summary: Mapping[str, Any], *, output_
     w = 0.34
     v_m3e = [r["m3e_best_present_dice"] for r in rc]
     v_nnu = [r["nnunet_50ep_present_dice"] for r in rc]
-    ax.bar(x - w / 2, v_m3e, width=w, color="#64748B", label="M3E best (Attention U-Net, CE x5, 3,186 upd)")
+    ax.bar(x - w / 2, v_m3e, width=w, color="#64748B", label="M3E best (Attn U-Net, CE x5, ep 17 / 2,006 upd)")
     ax.bar(x + w / 2, v_nnu, width=w, color="#34D399", label="nnU-Net v2 50ep (3d_fullres, best==final, 12,500 upd)")
     for i, r in enumerate(rc):
         top = max(v_m3e[i], v_nnu[i])
@@ -858,7 +893,7 @@ def plot_nnunet_vs_m3e_patient_comparison_v2(summary: Mapping[str, Any], *, outp
     )
     leg = fig.legend(
         handles,
-        ["M3E best (Attention U-Net, CE x5, 3,186 upd)", "nnU-Net v2 50ep (3d_fullres, best==final, 12,500 upd)"],
+        ["M3E best (Attn U-Net, CE x5, ep 17 / 2,006 upd)", "nnU-Net v2 50ep (3d_fullres, best==final, 12,500 upd)"],
         loc="upper center",
         bbox_to_anchor=(0.5, 0.902),
         ncol=2,

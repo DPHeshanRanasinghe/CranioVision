@@ -375,7 +375,14 @@ def test_nnunet_results_review_notebook_is_clean_and_ast_valid() -> None:
     assert "verify_nnunet_best_vs_final_weights_v2" in all_src
     assert "build_nnunet_vs_m3e_recovery_summary_v2" in all_src
     assert "select_nnunet_review_examples_v2" in all_src
+    assert "m3e_best_optimizer_updates" in all_src
+    assert "hd95_penalized_mm" in all_src
     assert "nnUNetv2_train" not in all_src  # Strictly evaluation-only recovery!
+
+    # Reporting-accuracy guard: M3E best is ep 17 (2,006 updates = 17x118), not 3,186
+    rec_src = (REPO_ROOT / "src" / "cranovision" / "analysis" / "nnunet_fold0_recovery_v2.py").read_text(encoding="utf-8")
+    assert "ep 17 / 2,006 upd" in rec_src
+    assert "CE x5, 3,186 upd" not in rec_src
 
 
 def test_recovered_kaggle_fold0_artifacts_integrity_and_weight_identity_if_present() -> None:
