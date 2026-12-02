@@ -813,6 +813,39 @@ def test_two_seed_comparison_schema_and_non_winning_seed_policy() -> None:
     assert len(comp["patient_comparison"]) == 8
 
 
+def test_seed2026_notebook_freeze_calls_use_real_helper_api(tmp_path: Path) -> None:
+    """Execute both live notebook freeze calls, including the fresh Kaggle path."""
+    pp_dir = tmp_path / NNUNET_DATASET_NAME
+    pp_dir.mkdir()
+    (pp_dir / "dataset_fingerprint.json").write_text(
+        json.dumps({"shapes_after_crop": [[32, 32, 32]]}), encoding="utf-8"
+    )
+    (pp_dir / "nnUNetPlans.json").write_text(
+        json.dumps({"configurations": {"3d_fullres": {}}}), encoding="utf-8"
+    )
+    nb = json.loads(NNUNET_SEED2026_NB.read_text(encoding="utf-8"))
+    calls = [
+        node
+        for cell in nb["cells"] if cell["cell_type"] == "code"
+        for node in ast.walk(ast.parse("".join(cell["source"])))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "record_frozen_nnunet_plan_hashes_v2"
+    ]
+    assert len(calls) == 2
+    ns = {
+        "record_frozen_nnunet_plan_hashes_v2": record_frozen_nnunet_plan_hashes_v2,
+        "NNUNET_PREPROCESSED": tmp_path,
+        "NNUNET_DATASET_NAME": NNUNET_DATASET_NAME,
+        "frozen_hash_file": pp_dir / "cranovision_frozen_train_plan_hashes.json",
+    }
+    for call in calls:
+        record = eval(compile(ast.Expression(body=call), "notebook_freeze_call", "eval"), ns)
+        saved = json.loads(ns["frozen_hash_file"].read_text(encoding="utf-8"))
+        assert saved == record
+        assert record["n_fingerprinted_shapes"] == 1
+        assert verify_frozen_nnunet_plan_hashes_v2(record)["plans_unchanged"] is True
+
+
 def test_nnunet_seed2026_kaggle_notebook_is_clean_ast_valid_and_training_off() -> None:
     assert NNUNET_SEED2026_NB.is_file()
     nb = json.loads(NNUNET_SEED2026_NB.read_text(encoding="utf-8"))
