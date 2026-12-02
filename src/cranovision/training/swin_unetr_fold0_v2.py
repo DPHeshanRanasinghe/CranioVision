@@ -1043,6 +1043,338 @@ def validate_swin_unetr_resume_compatibility_v2(
     }
 
 
+def _build_swin_unetr_run_metadata_v2(
+    *,
+    config: SwinUNETRFold0ConfigV2,
+    effective_config_dict: Mapping[str, Any],
+    run_status: str,
+    stop_reason: str,
+    stopped_early: bool,
+    is_partial_run: bool,
+    planned_total_updates: int,
+    epochs_completed: int,
+    global_step: int,
+    best_epoch: int,
+    best_selection_score: float,
+    resumed_from_path: Optional[str],
+    resume_compatibility: Optional[Mapping[str, Any]],
+    resume_staging_verification: Optional[Mapping[str, Any]],
+    early_stopping_state: Mapping[str, Any],
+    session_wall_seconds: float,
+    manifest_id: str,
+    manifest_sha: str,
+    code_provenance: Mapping[str, Any],
+    model_meta: Mapping[str, Any],
+    pipeline_comparison: Mapping[str, Any],
+    started_at_utc: str,
+) -> Dict[str, Any]:
+    now_utc = datetime.now(timezone.utc).isoformat()
+    return {
+        "baseline_version": SWIN_UNETR_V2_VERSION,
+        "run_id": config.run_id,
+        "pilot_label": config.pilot_label,
+        "is_development_baseline": True,
+        "outer_test_locked": True,
+        "run_status": run_status,
+        "stop_reason": stop_reason,
+        "stopped_early": bool(stopped_early),
+        "is_partial_run": bool(is_partial_run),
+        "planned_max_epochs": int(config.max_epochs),
+        "planned_total_updates": int(planned_total_updates),
+        "epochs_completed": int(epochs_completed),
+        "global_step": int(global_step),
+        "best_epoch": int(best_epoch),
+        "best_selection_score": float(best_selection_score),
+        "resumed_from": resumed_from_path,
+        "resume_compatibility": dict(resume_compatibility) if resume_compatibility is not None else None,
+        "resume_staging_verification": (
+            dict(resume_staging_verification) if resume_staging_verification is not None else None
+        ),
+        "early_stopping_state": dict(early_stopping_state),
+        "started_at_utc": started_at_utc,
+        "updated_at_utc": now_utc,
+        "completed_at_utc": now_utc if run_status in ("completed", "completed_early_stopped", "interrupted_partial") else None,
+        "session_wall_seconds": round(float(session_wall_seconds), 2),
+        "manifest_id": str(manifest_id),
+        "manifest_structure_sha256": str(manifest_sha),
+        "code_provenance": dict(code_provenance),
+        "model_metadata": dict(model_meta),
+        "config": dict(effective_config_dict),
+        "pipeline_comparison": dict(pipeline_comparison),
+    }
+
+
+def _inspect_and_reconcile_run_dir_state_v2(
+    *,
+    source_run_dir: Path,
+    live_config: Mapping[str, Any],
+    expected_manifest_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Read-only inspection and crash-consistent reconciliation plan for a prior
+    SwinUNETR run directory without mutating ``source_run_dir``.
+
+    Handles abrupt interruptions between any two epoch-boundary writes:
+      - Normal synchronized state: ``last.pt``, ``best.pt`` (if ``best_epoch >= 0``),
+        ``best_val_summary.json``, ``epoch_history.json``, and ``run_metadata.json`` match.
+      - Interrupted after ``best.pt`` at new-best epoch E, before ``last.pt`` at E:
+        detects ``best.pt["epoch"] == E == last_epoch + 1`` (or ``last.pt`` absent for E==0)
+        and promotes ``best.pt`` as the authoritative epoch-E checkpoint for BOTH
+        ``best.pt`` and ``last.pt``, preserving the selected checkpoint cleanly.
+      - Interrupted after ``last.pt`` at E where ``best_epoch == E``, before ``best.pt``:
+        detects ``last.pt["epoch"] == last.pt["extra"]["best_epoch"] == E`` and
+        reconstructs ``best.pt`` from ``last.pt`` (exact same epoch-E weights).
+      - Interrupted before ``best_val_summary.json``, ``epoch_history.json``, or
+        ``run_metadata.json`` flush (or missing ``run_metadata.json``): validates any
+        present files as consistent prefixes/configs and marks them for reconciliation
+        from the authoritative checkpoint.
+
+    Strictly REFUSES any inconsistency that would silently alter checkpoint selection
+    (e.g., ``best_epoch == B < last_epoch`` while ``best.pt`` is missing or at a
+    different epoch, or ``epoch_history.json`` diverging from checkpoint history, or
+    a gap > 1 epoch between ``best.pt`` and ``last.pt``).
+    """
+    src = Path(source_run_dir).resolve()
+    last_src = src / "checkpoints" / "last.pt"
+    best_src = src / "checkpoints" / "best.pt"
+    hist_src = src / "epoch_history.json"
+    meta_src = src / "run_metadata.json"
+    best_sum_src = src / "best_val_summary.json"
+
+    has_last_file = last_src.is_file()
+    has_best_file = best_src.is_file()
+    if not has_last_file and not has_best_file:
+        raise FileNotFoundError(
+            f"Incomplete prior run directory {src}: neither checkpoints/last.pt nor checkpoints/best.pt exists."
+        )
+
+    ck_last = torch.load(str(last_src), map_location="cpu", weights_only=False) if has_last_file else None
+    ck_best = torch.load(str(best_src), map_location="cpu", weights_only=False) if has_best_file else None
+
+    for name, ck in (("last.pt", ck_last), ("best.pt", ck_best)):
+        if ck is None:
+            continue
+        if expected_manifest_sha256 is not None and ck.get("manifest_structure_sha256") != expected_manifest_sha256:
+            raise ValueError(
+                f"Prior {name} manifest_structure_sha256={ck.get('manifest_structure_sha256')} != {expected_manifest_sha256}."
+            )
+        validate_swin_unetr_resume_compatibility_v2(ck.get("config", {}), live_config)
+
+    # Determine authoritative epoch-boundary checkpoint & best-checkpoint source
+    reconciliation_actions: List[str] = []
+    reconciled_last_from_newer_best = False
+    reconciled_best_from_matching_last = False
+
+    if ck_best is not None and (ck_last is None or int(ck_best["epoch"]) > int(ck_last["epoch"])):
+        # Interruption occurred right after saving best.pt at new-best epoch E, before saving last.pt at E
+        best_ep_file = int(ck_best["epoch"])
+        last_ep_file = -1 if ck_last is None else int(ck_last["epoch"])
+        if best_ep_file != last_ep_file + 1:
+            raise ValueError(
+                f"Unrecoverable checkpoint epoch gap in {src}: best.pt epoch={best_ep_file}, "
+                f"last.pt epoch={last_ep_file} (expected gap of at most 1 epoch)."
+            )
+        best_extra = ck_best.get("extra", {})
+        if int(best_extra.get("best_epoch", -1)) != best_ep_file:
+            raise ValueError(
+                f"Corrupted newer best.pt in {src}: best.pt epoch={best_ep_file} != extra.best_epoch={best_extra.get('best_epoch')}."
+            )
+        auth_ckpt = ck_best
+        auth_last_source_rel = "checkpoints/best.pt"
+        auth_best_source_rel: Optional[str] = "checkpoints/best.pt"
+        reconciled_last_from_newer_best = True
+        reconciliation_actions.append(
+            f"promoted_newer_best_pt_as_last_pt (epoch={best_ep_file} > prior_last_epoch={last_ep_file})"
+        )
+    else:
+        assert ck_last is not None
+        auth_ckpt = ck_last
+        auth_last_source_rel = "checkpoints/last.pt"
+        last_ep_file = int(ck_last["epoch"])
+        last_extra = ck_last.get("extra", {})
+        rec_best_ep = int(last_extra.get("best_epoch", -1))
+        if rec_best_ep < 0:
+            if ck_best is not None:
+                raise ValueError(
+                    f"Inconsistent checkpoints in {src}: last.pt records best_epoch={rec_best_ep} (no validation best yet), "
+                    f"but checkpoints/best.pt exists at epoch={ck_best.get('epoch')}."
+                )
+            auth_best_source_rel = None
+        else:
+            if ck_best is not None and int(ck_best["epoch"]) == rec_best_ep:
+                auth_best_source_rel = "checkpoints/best.pt"
+            elif rec_best_ep == last_ep_file:
+                # Crash between last.pt (epoch=E, best_epoch=E) and best.pt (epoch=E):
+                # last.pt literally holds the exact selected epoch-E weights.
+                auth_best_source_rel = "checkpoints/last.pt"
+                reconciled_best_from_matching_last = True
+                reconciliation_actions.append(
+                    f"reconstructed_best_pt_from_matching_last_pt (epoch={last_ep_file} == best_epoch)"
+                )
+            else:
+                # best_epoch < last_ep_file and best.pt is missing or at wrong epoch -> CANNOT recover without changing selection!
+                actual_best_ep = None if ck_best is None else int(ck_best["epoch"])
+                raise ValueError(
+                    f"Inconsistent best checkpoint selection in {src}: last.pt (epoch={last_ep_file}) "
+                    f"records best_epoch={rec_best_ep}, but checkpoints/best.pt has epoch={actual_best_ep!r}. "
+                    "Refusing to silently change checkpoint selection."
+                )
+
+    compat = validate_swin_unetr_resume_compatibility_v2(auth_ckpt.get("config", {}), live_config)
+    auth_extra = auth_ckpt.get("extra", {})
+    auth_epoch = int(auth_ckpt["epoch"])
+    auth_step = int(auth_ckpt["step"])
+    auth_history = list(auth_extra.get("history", []))
+    auth_best_epoch = int(auth_extra.get("best_epoch", -1))
+    auth_best_score = float(auth_extra.get("best_selection_score", -1.0))
+    auth_manifest_id = str(auth_ckpt.get("manifest_id", "unknown"))
+    auth_manifest_sha = str(auth_ckpt.get("manifest_structure_sha256", ""))
+    has_best = auth_best_epoch >= 0
+
+    if len(auth_history) != auth_epoch + 1:
+        raise ValueError(
+            f"Corrupted checkpoint history in {src}: len(history)={len(auth_history)} != epoch+1 ({auth_epoch + 1})."
+        )
+
+    # Validate epoch_history.json (must match or be an exact prefix of checkpoint history if interrupted before write)
+    reconcile_epoch_history = False
+    if hist_src.is_file():
+        disk_hist = json.loads(hist_src.read_text(encoding="utf-8")).get("history", [])
+        if disk_hist == auth_history:
+            reconcile_epoch_history = False
+        elif len(disk_hist) < len(auth_history) and auth_history[: len(disk_hist)] == disk_hist:
+            reconcile_epoch_history = True
+            reconciliation_actions.append(
+                f"reconciled_stale_epoch_history (disk_len={len(disk_hist)} -> ckpt_len={len(auth_history)})"
+            )
+        else:
+            raise ValueError(
+                f"Divergent epoch_history.json in {src}: disk length={len(disk_hist)} does not match "
+                f"or form a prefix of authoritative checkpoint history (len={len(auth_history)})."
+            )
+    else:
+        reconcile_epoch_history = True
+        reconciliation_actions.append(f"reconstructed_missing_epoch_history (len={len(auth_history)})")
+
+    # Validate run_metadata.json (persisted at startup and each epoch; reconcile if stale or missing after abrupt crash)
+    src_meta: Optional[Dict[str, Any]] = None
+    reconcile_run_metadata = False
+    if meta_src.is_file():
+        src_meta = json.loads(meta_src.read_text(encoding="utf-8"))
+        validate_swin_unetr_resume_compatibility_v2(src_meta.get("config", {}), live_config)
+        meta_msha = src_meta.get("manifest_structure_sha256")
+        if expected_manifest_sha256 is not None and meta_msha != expected_manifest_sha256:
+            raise ValueError(
+                f"Prior run_metadata.json manifest_structure_sha256={meta_msha} != {expected_manifest_sha256}."
+            )
+        meta_ep_done = int(src_meta.get("epochs_completed", -1))
+        if meta_ep_done > len(auth_history):
+            raise ValueError(
+                f"Inconsistent run_metadata.json in {src}: epochs_completed={meta_ep_done} > "
+                f"authoritative checkpoint history length ({len(auth_history)})."
+            )
+        if meta_ep_done < len(auth_history) or int(src_meta.get("best_epoch", -2)) != auth_best_epoch:
+            reconcile_run_metadata = True
+            reconciliation_actions.append(
+                f"reconciled_stale_run_metadata (disk_epochs={meta_ep_done} -> ckpt_epochs={len(auth_history)})"
+            )
+    else:
+        reconcile_run_metadata = True
+        reconciliation_actions.append(
+            f"reconstructed_missing_run_metadata (epochs_completed={len(auth_history)})"
+        )
+
+    # Validate best_val_summary.json when best_epoch >= 0
+    reconcile_best_val_summary = False
+    reconstructed_best_val_summary: Optional[Dict[str, Any]] = None
+    if has_best:
+        best_ckpt_for_summary = ck_best if auth_best_source_rel == "checkpoints/best.pt" else ck_last
+        embedded_best_summary = (
+            (best_ckpt_for_summary.get("extra") or {}).get("best_val_summary")
+            if best_ckpt_for_summary is not None
+            else None
+        )
+        if best_sum_src.is_file():
+            disk_best_sum = json.loads(best_sum_src.read_text(encoding="utf-8"))
+            if int(disk_best_sum.get("best_epoch", -999)) == auth_best_epoch:
+                reconcile_best_val_summary = False
+            elif embedded_best_summary is not None and int(embedded_best_summary.get("best_epoch", -999)) == auth_best_epoch:
+                reconcile_best_val_summary = True
+                reconstructed_best_val_summary = dict(embedded_best_summary)
+                reconciliation_actions.append(
+                    f"reconciled_stale_best_val_summary (disk_best_epoch={disk_best_sum.get('best_epoch')} -> {auth_best_epoch})"
+                )
+            else:
+                raise ValueError(
+                    f"Inconsistent best_val_summary.json in {src}: disk best_epoch={disk_best_sum.get('best_epoch')} "
+                    f"!= authoritative best_epoch={auth_best_epoch}, and no embedded summary available to reconcile."
+                )
+        else:
+            if embedded_best_summary is not None and int(embedded_best_summary.get("best_epoch", -999)) == auth_best_epoch:
+                reconcile_best_val_summary = True
+                reconstructed_best_val_summary = dict(embedded_best_summary)
+                reconciliation_actions.append(
+                    f"reconstructed_missing_best_val_summary_from_checkpoint (best_epoch={auth_best_epoch})"
+                )
+            else:
+                raise FileNotFoundError(
+                    f"Prior run records best_epoch={auth_best_epoch}, but {best_sum_src} is missing "
+                    "and checkpoint lacks embedded best_val_summary."
+                )
+
+    # Build reconciled run_metadata payload when needed
+    reconciled_meta_payload: Optional[Dict[str, Any]] = None
+    if reconcile_run_metadata:
+        base_meta = dict(src_meta) if src_meta is not None else {}
+        now_utc = datetime.now(timezone.utc).isoformat()
+        base_meta.update(
+            {
+                "baseline_version": SWIN_UNETR_V2_VERSION,
+                "run_id": live_config.get("run_id"),
+                "outer_test_locked": True,
+                "run_status": "interrupted_recovered",
+                "stop_reason": (
+                    f"recovered_after_abrupt_interruption (completed {len(auth_history)}/"
+                    f"{live_config.get('max_epochs')} epochs)"
+                ),
+                "is_partial_run": bool(len(auth_history) < int(live_config.get("max_epochs", 0))),
+                "epochs_completed": len(auth_history),
+                "global_step": auth_step,
+                "best_epoch": auth_best_epoch,
+                "best_selection_score": auth_best_score,
+                "early_stopping_state": auth_extra.get("early_stopping_state"),
+                "manifest_id": auth_manifest_id,
+                "manifest_structure_sha256": auth_manifest_sha,
+                "config": dict(auth_ckpt.get("config", {})),
+                "reconciled_at_utc": now_utc,
+                "reconciliation_actions": list(reconciliation_actions),
+            }
+        )
+        reconciled_meta_payload = base_meta
+
+    return {
+        "source_run_dir": src,
+        "resume_compatibility": compat,
+        "auth_last_source_rel": auth_last_source_rel,
+        "auth_best_source_rel": auth_best_source_rel,
+        "has_best_checkpoint": has_best,
+        "auth_epoch": auth_epoch,
+        "auth_epochs_completed": len(auth_history),
+        "auth_step": auth_step,
+        "auth_best_epoch": auth_best_epoch,
+        "auth_best_selection_score": auth_best_score,
+        "auth_history": auth_history,
+        "reconciled_last_from_newer_best": reconciled_last_from_newer_best,
+        "reconciled_best_from_matching_last": reconciled_best_from_matching_last,
+        "reconcile_epoch_history": reconcile_epoch_history,
+        "reconcile_run_metadata": reconcile_run_metadata,
+        "reconciled_meta_payload": reconciled_meta_payload,
+        "reconcile_best_val_summary": reconcile_best_val_summary,
+        "reconstructed_best_val_summary": reconstructed_best_val_summary,
+        "reconciliation_actions": reconciliation_actions,
+    }
+
+
 def stage_swin_unetr_resumed_run_dir_v2(
     *,
     source_run_dir: Path,
@@ -1052,12 +1384,12 @@ def stage_swin_unetr_resumed_run_dir_v2(
 ) -> Dict[str, Any]:
     """
     Validate and stage a prior SwinUNETR run directory (e.g., attached read-only
-    Kaggle Output Dataset) into a fresh writable ``dest_run_dir``.
+    Kaggle Output Dataset, including after an abrupt crash/termination between
+    epoch-boundary writes) into a fresh writable ``dest_run_dir``.
 
-    Note: because ``val_every_n_epochs`` may be > 1 (default 2), a session interrupted
-    after epoch 0 (before the first validation check) may have ``last.pt`` without
-    ``best.pt`` yet. If ``best_epoch >= 0`` in ``last.pt``, both ``best.pt`` and
-    ``best_val_summary.json`` are strictly required and verified.
+    Never mutates ``source_run_dir``. Reconciles stale/missing JSON metadata or
+    checkpoint-pair interrupts deterministically into ``dest_run_dir`` while
+    strictly refusing any inconsistency that would silently alter selection.
     """
     src = Path(source_run_dir).resolve()
     dst = Path(dest_run_dir).resolve()
@@ -1068,61 +1400,19 @@ def stage_swin_unetr_resumed_run_dir_v2(
             f"source_run_dir ({src}) and dest_run_dir ({dst}) must be strictly separate non-nested directories."
         )
 
-    req_base = ("checkpoints/last.pt", "epoch_history.json", "run_metadata.json")
-    missing_base = [r for r in req_base if not (src / r).is_file()]
-    if missing_base:
-        raise FileNotFoundError(f"Incomplete prior run directory {src}: missing {missing_base}.")
-
-    ck_last = torch.load(str(src / "checkpoints" / "last.pt"), map_location="cpu", weights_only=False)
-    src_meta = json.loads((src / "run_metadata.json").read_text(encoding="utf-8"))
-    src_hist = json.loads((src / "epoch_history.json").read_text(encoding="utf-8")).get("history", [])
-
-    if expected_manifest_sha256 is not None and ck_last.get("manifest_structure_sha256") != expected_manifest_sha256:
-        raise ValueError(
-            f"Prior last.pt manifest_structure_sha256={ck_last.get('manifest_structure_sha256')} != {expected_manifest_sha256}."
-        )
-    compat = validate_swin_unetr_resume_compatibility_v2(ck_last.get("config", {}), live_config)
-    validate_swin_unetr_resume_compatibility_v2(src_meta.get("config", {}), live_config)
-
-    last_extra = ck_last.get("extra", {})
-    has_best = int(last_extra.get("best_epoch", -1)) >= 0
-    files_to_copy: List[str] = list(req_base)
-    if has_best:
-        for rel in ("checkpoints/best.pt", "best_val_summary.json"):
-            if not (src / rel).is_file():
-                raise FileNotFoundError(
-                    f"Prior last.pt records best_epoch={last_extra.get('best_epoch')}, "
-                    f"but {src / rel} is missing."
-                )
-            files_to_copy.append(rel)
-        ck_best = torch.load(str(src / "checkpoints" / "best.pt"), map_location="cpu", weights_only=False)
-        validate_swin_unetr_resume_compatibility_v2(ck_best.get("config", {}), live_config)
-        if int(ck_best["epoch"]) != int(last_extra["best_epoch"]):
-            raise ValueError(
-                f"Inconsistent best_epoch: best.pt={ck_best['epoch']} != last.pt.extra={last_extra['best_epoch']}."
-            )
-        del ck_best
-
-    for opt_rel in (
-        "latest_val_summary.json",
-        "last_completed_val_summary.json",
-        "final_val_summary.json",
-        "preflight_report.json",
-    ):
-        if (src / opt_rel).is_file():
-            files_to_copy.append(opt_rel)
-
-    if len(src_hist) != int(src_meta.get("epochs_completed", -1)):
-        raise ValueError(
-            f"Inconsistent epoch_history length ({len(src_hist)}) != run_metadata.epochs_completed ({src_meta.get('epochs_completed')})."
-        )
-    del ck_last
+    plan = _inspect_and_reconcile_run_dir_state_v2(
+        source_run_dir=src,
+        live_config=live_config,
+        expected_manifest_sha256=expected_manifest_sha256,
+    )
 
     dst.mkdir(parents=True, exist_ok=True)
     copied: List[Dict[str, Any]] = []
-    for rel in files_to_copy:
-        sp = src / rel
-        dp = dst / rel
+    reconciled_written: List[str] = []
+
+    def _copy_verified(src_rel: str, dst_rel: str) -> None:
+        sp = src / src_rel
+        dp = dst / dst_rel
         src_sha = compute_file_sha256(sp)
         src_bytes = int(sp.stat().st_size)
         if dp.is_file():
@@ -1134,17 +1424,74 @@ def stage_swin_unetr_resumed_run_dir_v2(
             _atomic_copy_file_v2(sp, dp)
         dst_sha = compute_file_sha256(dp)
         if dst_sha != src_sha:
-            raise RuntimeError(f"Copied file SHA-256 mismatch for {rel}.")
-        copied.append({"rel": rel, "bytes": src_bytes, "sha256": dst_sha, "verified": True})
+            raise RuntimeError(f"Copied file SHA-256 mismatch for {src_rel} -> {dst_rel}.")
+        copied.append(
+            {
+                "source_rel": src_rel,
+                "dest_rel": dst_rel,
+                "bytes": src_bytes,
+                "sha256": dst_sha,
+                "verified": True,
+            }
+        )
+
+    # 1. Stage authoritative checkpoints (last.pt and, when present, best.pt)
+    _copy_verified(plan["auth_last_source_rel"], "checkpoints/last.pt")
+    if plan["has_best_checkpoint"] and plan["auth_best_source_rel"] is not None:
+        _copy_verified(plan["auth_best_source_rel"], "checkpoints/best.pt")
+
+    # 2. Stage or reconcile best_val_summary.json
+    if plan["has_best_checkpoint"]:
+        if plan["reconcile_best_val_summary"]:
+            assert plan["reconstructed_best_val_summary"] is not None
+            _write_json_atomic(dst / "best_val_summary.json", plan["reconstructed_best_val_summary"])
+            reconciled_written.append("best_val_summary.json")
+        else:
+            _copy_verified("best_val_summary.json", "best_val_summary.json")
+
+    # 3. Stage or reconcile epoch_history.json
+    if plan["reconcile_epoch_history"]:
+        _write_json_atomic(dst / "epoch_history.json", {"history": plan["auth_history"]})
+        reconciled_written.append("epoch_history.json")
+    else:
+        _copy_verified("epoch_history.json", "epoch_history.json")
+
+    # 4. Stage or reconcile run_metadata.json
+    if plan["reconcile_run_metadata"]:
+        assert plan["reconciled_meta_payload"] is not None
+        _write_json_atomic(dst / "run_metadata.json", plan["reconciled_meta_payload"])
+        reconciled_written.append("run_metadata.json")
+    else:
+        _copy_verified("run_metadata.json", "run_metadata.json")
+
+    # 5. Copy optional prior summaries/reports if present
+    for opt_rel in (
+        "latest_val_summary.json",
+        "last_completed_val_summary.json",
+        "final_val_summary.json",
+        "preflight_report.json",
+        "protocol_and_pipeline_comparison.json",
+    ):
+        if (src / opt_rel).is_file():
+            _copy_verified(opt_rel, opt_rel)
 
     receipt = {
         "staged_at_utc": datetime.now(timezone.utc).isoformat(),
         "source_run_dir": str(src),
         "dest_run_dir": str(dst),
         "run_id": live_config.get("run_id"),
-        "source_epochs_completed": int(src_meta["epochs_completed"]),
-        "has_best_checkpoint": has_best,
-        "resume_compatibility": compat,
+        "source_epochs_completed": int(plan["auth_epochs_completed"]),
+        "source_best_epoch": int(plan["auth_best_epoch"]),
+        "source_best_selection_score": float(plan["auth_best_selection_score"]),
+        "has_best_checkpoint": bool(plan["has_best_checkpoint"]),
+        "reconciled_last_from_newer_best": bool(plan["reconciled_last_from_newer_best"]),
+        "reconciled_best_from_matching_last": bool(plan["reconciled_best_from_matching_last"]),
+        "reconcile_epoch_history": bool(plan["reconcile_epoch_history"]),
+        "reconcile_run_metadata": bool(plan["reconcile_run_metadata"]),
+        "reconcile_best_val_summary": bool(plan["reconcile_best_val_summary"]),
+        "reconciliation_actions": list(plan["reconciliation_actions"]),
+        "reconciled_files_written": reconciled_written,
+        "resume_compatibility": plan["resume_compatibility"],
         "n_files_verified": len(copied),
         "files": copied,
     }
@@ -1847,8 +2194,26 @@ def run_swin_unetr_fold0_baseline_v2(
         effective_resume: Optional[Path] = last_ckpt_path
     elif resume_from is not None:
         effective_resume = Path(resume_from)
+    elif auto_resume_last and (last_ckpt_path.is_file() or best_ckpt_path.is_file()):
+        # In-place recovery reconciliation (handles abrupt crash between best.pt / last.pt / JSONs)
+        in_place_plan = _inspect_and_reconcile_run_dir_state_v2(
+            source_run_dir=run_dir,
+            live_config=effective_config_dict,
+            expected_manifest_sha256=manifest_sha,
+        )
+        if in_place_plan["reconciled_last_from_newer_best"]:
+            _atomic_copy_file_v2(best_ckpt_path, last_ckpt_path)
+        if in_place_plan["reconciled_best_from_matching_last"]:
+            _atomic_copy_file_v2(last_ckpt_path, best_ckpt_path)
+        if in_place_plan["reconcile_best_val_summary"] and in_place_plan["reconstructed_best_val_summary"] is not None:
+            _write_json_atomic(run_dir / "best_val_summary.json", in_place_plan["reconstructed_best_val_summary"])
+        if in_place_plan["reconcile_epoch_history"]:
+            _write_json_atomic(run_dir / "epoch_history.json", {"history": in_place_plan["auth_history"]})
+        if in_place_plan["reconcile_run_metadata"] and in_place_plan["reconciled_meta_payload"] is not None:
+            _write_json_atomic(run_dir / "run_metadata.json", in_place_plan["reconciled_meta_payload"])
+        effective_resume = last_ckpt_path
     else:
-        effective_resume = last_ckpt_path if (auto_resume_last and last_ckpt_path.is_file()) else None
+        effective_resume = None
 
     if effective_resume is not None:
         raw_ckpt_meta = torch.load(str(effective_resume), map_location="cpu", weights_only=False)
@@ -1903,10 +2268,42 @@ def run_swin_unetr_fold0_baseline_v2(
     planned_total_updates = int(config.max_epochs) * planned_steps_per_epoch
     raw_data_for_audit = None if allow_synthetic_override else Path(data_dir)
     epoch_log_lines: List[str] = []
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+    code_provenance = get_git_provenance_v2()
+    pipeline_comparison = build_swin_unetr_pipeline_comparison_spec_v2(config)
 
     best_val_summary_path = run_dir / "best_val_summary.json"
     latest_val_summary_path = run_dir / "latest_val_summary.json"
     final_val_summary_path = run_dir / "final_val_summary.json"
+
+    # Persist startup metadata & history atomically BEFORE epoch loop so abrupt crashes remain recoverable
+    if not (run_dir / "epoch_history.json").is_file():
+        _write_json_atomic(run_dir / "epoch_history.json", {"history": history})
+    startup_metadata = _build_swin_unetr_run_metadata_v2(
+        config=config,
+        effective_config_dict=effective_config_dict,
+        run_status="completed" if already_completed else "in_progress",
+        stop_reason="already_completed_prior_session" if already_completed else "training_in_progress",
+        stopped_early=bool(stopper.stopped and len(history) < int(config.max_epochs)),
+        is_partial_run=bool(len(history) < int(config.max_epochs) and not stopper.stopped),
+        planned_total_updates=planned_total_updates,
+        epochs_completed=len(history),
+        global_step=global_step,
+        best_epoch=best_epoch,
+        best_selection_score=best_selection_score,
+        resumed_from_path=resumed_from_path,
+        resume_compatibility=resume_compatibility,
+        resume_staging_verification=resume_staging_verification,
+        early_stopping_state=stopper.state_dict(),
+        session_wall_seconds=time.perf_counter() - t_run,
+        manifest_id=manifest_id,
+        manifest_sha=manifest_sha,
+        code_provenance=code_provenance,
+        model_meta=model_meta,
+        pipeline_comparison=pipeline_comparison,
+        started_at_utc=started_at_utc,
+    )
+    _write_json_atomic(run_dir / "run_metadata.json", startup_metadata)
 
     for epoch in range(start_epoch, end_epoch_exclusive):
         t_ep = time.perf_counter()
@@ -1933,6 +2330,7 @@ def run_swin_unetr_fold0_baseline_v2(
             (epoch + 1) == int(config.max_epochs)
         )
         val_summary: Optional[Dict[str, Any]] = None
+        new_best_val_summary: Optional[Dict[str, Any]] = None
         is_new_best = False
         es_step_info: Optional[Dict[str, Any]] = None
 
@@ -1957,16 +2355,12 @@ def run_swin_unetr_fold0_baseline_v2(
                 best_selection_score = sel_score
                 best_epoch = epoch
                 is_new_best = True
-                _write_json_atomic(best_val_summary_path, {"best_epoch": best_epoch, **val_summary})
+                new_best_val_summary = {"best_epoch": best_epoch, **val_summary}
 
             if stopper.enabled:
                 es_step_info = stopper.update(sel_score, epoch)
 
-            _write_json_atomic(latest_val_summary_path, {"latest_epoch": epoch, **val_summary})
-            if (epoch + 1) == int(config.max_epochs):
-                _write_json_atomic(final_val_summary_path, {"final_epoch": epoch, **val_summary})
-
-        ckpt_save_status = "last+best" if is_new_best else "last"
+        ckpt_save_status = "best+last" if is_new_best else "last"
         ep_elapsed_s = round(time.perf_counter() - t_ep, 2)
         cum_elapsed_s = round(time.perf_counter() - t_run, 2)
 
@@ -1991,12 +2385,12 @@ def run_swin_unetr_fold0_baseline_v2(
         }
         history.append(epoch_record)
 
-        # Advance sampler to next_epoch BEFORE saving last.pt so resume starts cleanly at epoch+1
+        # Advance sampler to next_epoch BEFORE saving checkpoints so resume starts cleanly at epoch+1
         next_epoch = epoch + 1
         train_sampler.set_epoch(next_epoch)
         next_plan_sha = hash_sampling_plan_v2(train_sampler.plan_epoch(next_epoch))
 
-        ckpt_extra = {
+        ckpt_extra: Dict[str, Any] = {
             "completed_epoch": epoch,
             "next_epoch": next_epoch,
             "next_epoch_sampling_plan_sha256": next_plan_sha,
@@ -2008,23 +2402,16 @@ def run_swin_unetr_fold0_baseline_v2(
             "early_stopping_state": stopper.state_dict(),
             "history": history,
         }
+        if new_best_val_summary is not None:
+            ckpt_extra["best_val_summary"] = new_best_val_summary
 
-        # Atomic per-epoch last.pt save (EVERY completed epoch)
-        save_checkpoint_v2(
-            last_ckpt_path,
-            model=model,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            scaler=scaler,
-            sampler=train_sampler,
-            step=global_step,
-            epoch=epoch,
-            seed=config.seed,
-            manifest_id=manifest_id,
-            manifest_structure_sha256=manifest_sha,
-            config=effective_config_dict,
-            extra=ckpt_extra,
-        )
+        # Crash-consistent epoch-boundary commit order:
+        #   1. If new best: save best.pt FIRST (with full epoch state + embedded best_val_summary)
+        #      and best_val_summary.json BEFORE last.pt ever records the new best_epoch.
+        #   2. Write latest/final val summaries (if validated).
+        #   3. Save last.pt atomically (every completed epoch).
+        #   4. Write epoch_history.json atomically.
+        #   5. Write run_metadata.json atomically (so recovery works after any abrupt crash).
         if is_new_best:
             save_checkpoint_v2(
                 best_ckpt_path,
@@ -2041,8 +2428,57 @@ def run_swin_unetr_fold0_baseline_v2(
                 config=effective_config_dict,
                 extra=ckpt_extra,
             )
+            assert new_best_val_summary is not None
+            _write_json_atomic(best_val_summary_path, new_best_val_summary)
+
+        if should_val and val_summary is not None:
+            _write_json_atomic(latest_val_summary_path, {"latest_epoch": epoch, **val_summary})
+            if (epoch + 1) == int(config.max_epochs):
+                _write_json_atomic(final_val_summary_path, {"final_epoch": epoch, **val_summary})
+
+        save_checkpoint_v2(
+            last_ckpt_path,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
+            sampler=train_sampler,
+            step=global_step,
+            epoch=epoch,
+            seed=config.seed,
+            manifest_id=manifest_id,
+            manifest_structure_sha256=manifest_sha,
+            config=effective_config_dict,
+            extra=ckpt_extra,
+        )
 
         _write_json_atomic(run_dir / "epoch_history.json", {"history": history})
+
+        ep_meta = _build_swin_unetr_run_metadata_v2(
+            config=config,
+            effective_config_dict=effective_config_dict,
+            run_status="in_progress",
+            stop_reason="training_in_progress",
+            stopped_early=bool(stopper.stopped and len(history) < int(config.max_epochs)),
+            is_partial_run=bool(len(history) < int(config.max_epochs) and not stopper.stopped),
+            planned_total_updates=planned_total_updates,
+            epochs_completed=len(history),
+            global_step=global_step,
+            best_epoch=best_epoch,
+            best_selection_score=best_selection_score,
+            resumed_from_path=resumed_from_path,
+            resume_compatibility=resume_compatibility,
+            resume_staging_verification=resume_staging_verification,
+            early_stopping_state=stopper.state_dict(),
+            session_wall_seconds=time.perf_counter() - t_run,
+            manifest_id=manifest_id,
+            manifest_sha=manifest_sha,
+            code_provenance=code_provenance,
+            model_meta=model_meta,
+            pipeline_comparison=pipeline_comparison,
+            started_at_utc=started_at_utc,
+        )
+        _write_json_atomic(run_dir / "run_metadata.json", ep_meta)
 
         val_str = f"{val_summary['selection_score']:.4f}" if val_summary is not None else "skipped"
         log_line = (
@@ -2075,35 +2511,30 @@ def run_swin_unetr_fold0_baseline_v2(
             else f"interrupted_partial (completed {epochs_completed_count}/{int(config.max_epochs)} epochs)"
         )
 
-    run_metadata: Dict[str, Any] = {
-        "baseline_version": SWIN_UNETR_V2_VERSION,
-        "run_id": config.run_id,
-        "pilot_label": config.pilot_label,
-        "is_development_baseline": True,
-        "outer_test_locked": True,
-        "run_status": run_status,
-        "stop_reason": stop_reason,
-        "stopped_early": stopped_early,
-        "is_partial_run": is_partial_run,
-        "planned_max_epochs": int(config.max_epochs),
-        "planned_total_updates": planned_total_updates,
-        "epochs_completed": epochs_completed_count,
-        "global_step": global_step,
-        "best_epoch": best_epoch,
-        "best_selection_score": best_selection_score,
-        "resumed_from": resumed_from_path,
-        "resume_compatibility": resume_compatibility,
-        "resume_staging_verification": resume_staging_verification,
-        "early_stopping_state": stopper.state_dict(),
-        "completed_at_utc": datetime.now(timezone.utc).isoformat(),
-        "session_wall_seconds": round(time.perf_counter() - t_run, 2),
-        "manifest_id": manifest_id,
-        "manifest_structure_sha256": manifest_sha,
-        "code_provenance": get_git_provenance_v2(),
-        "model_metadata": model_meta,
-        "config": effective_config_dict,
-        "pipeline_comparison": build_swin_unetr_pipeline_comparison_spec_v2(config),
-    }
+    run_metadata = _build_swin_unetr_run_metadata_v2(
+        config=config,
+        effective_config_dict=effective_config_dict,
+        run_status=run_status,
+        stop_reason=stop_reason,
+        stopped_early=stopped_early,
+        is_partial_run=is_partial_run,
+        planned_total_updates=planned_total_updates,
+        epochs_completed=epochs_completed_count,
+        global_step=global_step,
+        best_epoch=best_epoch,
+        best_selection_score=best_selection_score,
+        resumed_from_path=resumed_from_path,
+        resume_compatibility=resume_compatibility,
+        resume_staging_verification=resume_staging_verification,
+        early_stopping_state=stopper.state_dict(),
+        session_wall_seconds=time.perf_counter() - t_run,
+        manifest_id=manifest_id,
+        manifest_sha=manifest_sha,
+        code_provenance=code_provenance,
+        model_meta=model_meta,
+        pipeline_comparison=pipeline_comparison,
+        started_at_utc=started_at_utc,
+    )
     _write_json_atomic(run_dir / "run_metadata.json", run_metadata)
 
     del model, optimizer, scheduler, scaler

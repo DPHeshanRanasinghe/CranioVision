@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import torch
 
+from src.cranovision.analysis.dataset_audit import compute_file_sha256
 from src.cranovision.data.loaders_v2 import AugmentationConfigV2, PatchSamplingConfigV2
 from src.cranovision.data.preprocessing_v2 import MODALITY_ORDER_V2, PreprocessConfigV2
 from src.cranovision.training import pilot_train_v2, swin_unetr_fold0_v2
@@ -30,6 +31,7 @@ from src.cranovision.training.swin_unetr_fold0_v2 import (
     evaluate_swin_unetr_native_val_v2,
     run_swin_unetr_fold0_baseline_v2,
     run_swin_unetr_t4_preflight_v2,
+    stage_swin_unetr_resumed_run_dir_v2,
     validate_swin_unetr_resume_compatibility_v2,
     verify_swin_unetr_output_isolation_v2,
 )
@@ -87,7 +89,13 @@ def _write_synthetic_brats_case(
     }
 
 
-def _make_tiny_cpu_config(*, run_training: bool = True, max_epochs: int = 2, seed: int = SWIN_UNETR_DEFAULT_SEED) -> SwinUNETRFold0ConfigV2:
+def _make_tiny_cpu_config(
+    *,
+    run_training: bool = True,
+    max_epochs: int = 2,
+    val_every_n_epochs: int = 1,
+    seed: int = SWIN_UNETR_DEFAULT_SEED,
+) -> SwinUNETRFold0ConfigV2:
     tiny_patch = (64, 64, 64)
     return SwinUNETRFold0ConfigV2(
         run_id="swin_unetr_unit_test_tiny",
@@ -101,7 +109,7 @@ def _make_tiny_cpu_config(*, run_training: bool = True, max_epochs: int = 2, see
         grad_accum_steps=1,
         max_epochs=max_epochs,
         samples_per_epoch=2,
-        val_every_n_epochs=1,
+        val_every_n_epochs=val_every_n_epochs,
         early_stopping_enabled=True,
         early_stopping_patience=5,
         early_stopping_min_delta=0.002,
@@ -407,3 +415,278 @@ def test_kaggle_notebook_hygiene_and_actual_helper_signatures() -> None:
     assert expected_called.issubset(set(verified_calls)), (
         f"Missing expected helper calls in notebook: {expected_called - set(verified_calls)}"
     )
+
+
+def _snapshot_tree_hashes(root: Path) -> Dict[str, str]:
+    return {
+        str(p.relative_to(root)): compute_file_sha256(p)
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _build_two_train_two_val_cases(data_dir: Path) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    train_dicts = [
+        _write_synthetic_brats_case(
+            data_dir, "BraTS-GLI-91001-100", patient_id="BraTS-GLI-91001", partition="train", include_et_and_netc=True, seed=11
+        ),
+        _write_synthetic_brats_case(
+            data_dir, "BraTS-GLI-91002-100", patient_id="BraTS-GLI-91002", partition="train", include_et_and_netc=True, seed=12
+        ),
+    ]
+    val_dicts = [
+        _write_synthetic_brats_case(
+            data_dir, "BraTS-GLI-91003-100", patient_id="BraTS-GLI-91003", partition="val", include_et_and_netc=True, seed=13
+        ),
+        _write_synthetic_brats_case(
+            data_dir, "BraTS-GLI-91004-100", patient_id="BraTS-GLI-91004", partition="val", include_et_and_netc=False, seed=14
+        ),
+    ]
+    return train_dicts, val_dicts
+
+
+def test_abrupt_interruption_before_first_validation_recovers_to_fresh_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Abrupt crash right AFTER epoch-0 last.pt is saved (before first validation at
+    val_every_n_epochs=2, before epoch_history.json / epoch run_metadata.json flush,
+    and before normal finalization) must recover cleanly into a fresh directory.
+    """
+    data_dir = tmp_path / "brats_crash_preval"
+    train_dicts, val_dicts = _build_two_train_two_val_cases(data_dir)
+    cfg = _make_tiny_cpu_config(run_training=True, max_epochs=2, val_every_n_epochs=2)
+    crashed_dir = tmp_path / "run_crashed_preval"
+    recovered_dir = tmp_path / "run_recovered_preval"
+    cache_dir = tmp_path / "cache_preval"
+
+    orig_write_json = swin_unetr_fold0_v2._write_json_atomic
+    hist_writes = {"count": 0}
+
+    def _crash_on_epoch0_history(path: Path, payload: Any) -> Path:
+        if Path(path).name == "epoch_history.json":
+            hist_writes["count"] += 1
+            # 1st write is startup empty history; 2nd write is right after epoch-0 last.pt
+            if hist_writes["count"] == 2:
+                raise RuntimeError("Simulated abrupt termination after epoch-0 last.pt")
+        return orig_write_json(path, payload)
+
+    monkeypatch.setattr(swin_unetr_fold0_v2, "_write_json_atomic", _crash_on_epoch0_history)
+    with pytest.raises(RuntimeError, match="Simulated abrupt termination"):
+        run_swin_unetr_fold0_baseline_v2(
+            config=cfg,
+            data_dir=data_dir,
+            run_dir=crashed_dir,
+            cache_dir=cache_dir,
+            device=torch.device("cpu"),
+            verbose_epoch_log=False,
+            strict_monai_pin=True,
+            train_case_dicts_override=train_dicts,
+            val_case_dicts_override=val_dicts,
+            allow_synthetic_override=True,
+        )
+    monkeypatch.undo()
+
+    # Verify crashed state: startup run_metadata exists (epochs_completed=0), last.pt at ep 0, no best.pt yet
+    assert (crashed_dir / "run_metadata.json").is_file()
+    meta_crashed = json.loads((crashed_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    assert meta_crashed["run_status"] == "in_progress"
+    assert meta_crashed["epochs_completed"] == 0
+    assert (crashed_dir / "checkpoints" / "last.pt").is_file()
+    assert not (crashed_dir / "checkpoints" / "best.pt").exists()
+
+    pre_hashes = _snapshot_tree_hashes(crashed_dir)
+
+    # Recover into a fresh directory and complete epoch 1 (first validation + best.pt creation)
+    res = run_swin_unetr_fold0_baseline_v2(
+        config=cfg,
+        data_dir=data_dir,
+        run_dir=recovered_dir,
+        cache_dir=cache_dir,
+        device=torch.device("cpu"),
+        resume_from_run_dir=crashed_dir,
+        verbose_epoch_log=False,
+        strict_monai_pin=True,
+        train_case_dicts_override=train_dicts,
+        val_case_dicts_override=val_dicts,
+        allow_synthetic_override=True,
+    )
+    assert _snapshot_tree_hashes(crashed_dir) == pre_hashes, "Source dir must remain untouched"
+    assert res["run_status"] == "completed"
+    assert res["epochs_completed"] == 2
+    assert res["best_epoch"] == 1
+    assert (recovered_dir / "checkpoints" / "best.pt").is_file()
+
+    receipt = json.loads((recovered_dir / "resume_staging_verification.json").read_text(encoding="utf-8"))
+    assert receipt["has_best_checkpoint"] is False
+    assert receipt["source_epochs_completed"] == 1
+    assert receipt["reconcile_epoch_history"] is True
+    assert receipt["reconcile_run_metadata"] is True
+
+
+def test_abrupt_interruption_new_best_between_best_pt_and_last_pt_recovers_consistently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verify new-best commit order (best.pt saved BEFORE last.pt records the new
+    best epoch) AND verify that an abrupt crash right after best.pt at epoch 1
+    (before best_val_summary.json / last.pt) recovers into a fresh directory
+    without losing or silently changing the selected epoch-1 best checkpoint.
+    """
+    data_dir = tmp_path / "brats_crash_newbest"
+    train_dicts, val_dicts = _build_two_train_two_val_cases(data_dir)
+    cfg = _make_tiny_cpu_config(run_training=True, max_epochs=3, val_every_n_epochs=2)
+    crashed_dir = tmp_path / "run_crashed_newbest"
+    recovered_dir = tmp_path / "run_recovered_newbest"
+    cache_dir = tmp_path / "cache_newbest"
+
+    orig_save_ckpt = swin_unetr_fold0_v2.save_checkpoint_v2
+    save_order: List[tuple[int, str]] = []
+
+    def _crash_between_best_and_last(path: Path, **kwargs: Any) -> Path:
+        ep = int(kwargs["epoch"])
+        name = Path(path).name
+        save_order.append((ep, name))
+        if ep == 1 and name == "last.pt":
+            raise RuntimeError("Simulated abrupt crash between best.pt and last.pt on new-best epoch")
+        return orig_save_ckpt(path, **kwargs)
+
+    monkeypatch.setattr(swin_unetr_fold0_v2, "save_checkpoint_v2", _crash_between_best_and_last)
+    with pytest.raises(RuntimeError, match="between best.pt and last.pt"):
+        run_swin_unetr_fold0_baseline_v2(
+            config=cfg,
+            data_dir=data_dir,
+            run_dir=crashed_dir,
+            cache_dir=cache_dir,
+            device=torch.device("cpu"),
+            verbose_epoch_log=False,
+            strict_monai_pin=True,
+            train_case_dicts_override=train_dicts,
+            val_case_dicts_override=val_dicts,
+            allow_synthetic_override=True,
+        )
+    monkeypatch.undo()
+
+    # Verify save order: epoch 0 saved last.pt; epoch 1 saved best.pt BEFORE attempting last.pt!
+    assert save_order == [(0, "last.pt"), (1, "best.pt"), (1, "last.pt")]
+
+    ck_best_disk = torch.load(str(crashed_dir / "checkpoints" / "best.pt"), map_location="cpu", weights_only=False)
+    ck_last_disk = torch.load(str(crashed_dir / "checkpoints" / "last.pt"), map_location="cpu", weights_only=False)
+    assert int(ck_best_disk["epoch"]) == 1
+    assert int(ck_best_disk["extra"]["best_epoch"]) == 1
+    assert int(ck_last_disk["epoch"]) == 0
+    assert int(ck_last_disk["extra"]["best_epoch"]) == -1
+
+    pre_hashes = _snapshot_tree_hashes(crashed_dir)
+
+    # Recover into fresh directory and complete final epoch 2
+    res = run_swin_unetr_fold0_baseline_v2(
+        config=cfg,
+        data_dir=data_dir,
+        run_dir=recovered_dir,
+        cache_dir=cache_dir,
+        device=torch.device("cpu"),
+        resume_from_run_dir=crashed_dir,
+        verbose_epoch_log=False,
+        strict_monai_pin=True,
+        train_case_dicts_override=train_dicts,
+        val_case_dicts_override=val_dicts,
+        allow_synthetic_override=True,
+    )
+    assert _snapshot_tree_hashes(crashed_dir) == pre_hashes, "Source dir must remain untouched"
+    assert res["run_status"] == "completed"
+    assert res["epochs_completed"] == 3
+
+    receipt = json.loads((recovered_dir / "resume_staging_verification.json").read_text(encoding="utf-8"))
+    assert receipt["reconciled_last_from_newer_best"] is True
+    assert receipt["source_epochs_completed"] == 2
+    assert receipt["source_best_epoch"] == 1
+    assert receipt["has_best_checkpoint"] is True
+
+    # Selected best checkpoint & best_val_summary.json remain strictly consistent
+    final_best_ckpt = torch.load(str(recovered_dir / "checkpoints" / "best.pt"), map_location="cpu", weights_only=False)
+    final_best_sum = json.loads((recovered_dir / "best_val_summary.json").read_text(encoding="utf-8"))
+    assert int(final_best_ckpt["epoch"]) == int(res["best_epoch"]) == int(final_best_sum["best_epoch"])
+
+
+def test_abrupt_interruption_new_best_after_last_pt_and_selection_mismatch_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    1. Crash right after saving best.pt + last.pt on a new-best epoch (before
+       epoch_history.json & run_metadata.json updates and before normal finalization),
+       and even if run_metadata.json is missing, still recovers cleanly into a fresh dir.
+    2. Unrecoverable best_epoch mismatch (last.pt at epoch 1 claims best_epoch=0
+       while best.pt is missing or at epoch 1) MUST be rejected without silently
+       changing selection.
+    """
+    data_dir = tmp_path / "brats_crash_after_last"
+    train_dicts, val_dicts = _build_two_train_two_val_cases(data_dir)
+    cfg = _make_tiny_cpu_config(run_training=True, max_epochs=2, val_every_n_epochs=1)
+    crashed_dir = tmp_path / "run_crashed_after_last"
+    recovered_dir = tmp_path / "run_recovered_after_last"
+    cache_dir = tmp_path / "cache_after_last"
+
+    orig_write_json = swin_unetr_fold0_v2._write_json_atomic
+    hist_writes = {"count": 0}
+
+    def _crash_after_epoch0_checkpoints(path: Path, payload: Any) -> Path:
+        if Path(path).name == "epoch_history.json":
+            hist_writes["count"] += 1
+            if hist_writes["count"] == 2:
+                raise RuntimeError("Simulated crash right after new-best best.pt + last.pt")
+        return orig_write_json(path, payload)
+
+    monkeypatch.setattr(swin_unetr_fold0_v2, "_write_json_atomic", _crash_after_epoch0_checkpoints)
+    with pytest.raises(RuntimeError, match="new-best best.pt \\+ last.pt"):
+        run_swin_unetr_fold0_baseline_v2(
+            config=cfg,
+            data_dir=data_dir,
+            run_dir=crashed_dir,
+            cache_dir=cache_dir,
+            device=torch.device("cpu"),
+            verbose_epoch_log=False,
+            strict_monai_pin=True,
+            train_case_dicts_override=train_dicts,
+            val_case_dicts_override=val_dicts,
+            allow_synthetic_override=True,
+        )
+    monkeypatch.undo()
+
+    # Remove run_metadata.json to also exercise missing-metadata recovery
+    (crashed_dir / "run_metadata.json").unlink()
+    pre_hashes = _snapshot_tree_hashes(crashed_dir)
+
+    res = run_swin_unetr_fold0_baseline_v2(
+        config=cfg,
+        data_dir=data_dir,
+        run_dir=recovered_dir,
+        cache_dir=cache_dir,
+        device=torch.device("cpu"),
+        resume_from_run_dir=crashed_dir,
+        verbose_epoch_log=False,
+        strict_monai_pin=True,
+        train_case_dicts_override=train_dicts,
+        val_case_dicts_override=val_dicts,
+        allow_synthetic_override=True,
+    )
+    assert _snapshot_tree_hashes(crashed_dir) == pre_hashes
+    assert res["run_status"] == "completed"
+    assert res["epochs_completed"] == 2
+
+    # Strict guard: fabricate an unrecoverable selection mismatch (last.pt at ep 1 says best_epoch=0, best.pt missing)
+    corrupt_dir = tmp_path / "run_corrupt_selection"
+    (corrupt_dir / "checkpoints").mkdir(parents=True)
+    ck_last = torch.load(str(recovered_dir / "checkpoints" / "last.pt"), map_location="cpu", weights_only=False)
+    ck_last["epoch"] = 1
+    ck_last["extra"]["best_epoch"] = 0
+    torch.save(ck_last, str(corrupt_dir / "checkpoints" / "last.pt"))
+
+    with pytest.raises(ValueError, match="Refusing to silently change checkpoint selection"):
+        stage_swin_unetr_resumed_run_dir_v2(
+            source_run_dir=corrupt_dir,
+            dest_run_dir=tmp_path / "dest_should_fail",
+            live_config=cfg.to_dict(),
+            expected_manifest_sha256="0" * 64,
+        )
+
