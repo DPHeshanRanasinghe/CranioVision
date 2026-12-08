@@ -32,24 +32,44 @@ CranioVision is a research prototype for multimodal 3D post-treatment glioma MRI
 
 ### Primary metric and results
 
-The primary metric is **patient-averaged Macro-4 All-State Dice**, covering ET (enhancing tissue), TC (tumor core), WT (whole tumor), and RC (resection cavity). All values below are development results on Fold 0 inner validation, not final outer-test results or a completed multi-fold benchmark.
+The primary metric is **patient-averaged Macro-4 All-State Dice**: average Dice across the four regions for each scan, average scans within each base-ID group, then give each group equal weight. Regions are ET = {3}, TC = {1, 3}, WT = {1, 2, 3}, and RC = {4}; NETC and SNFH are also reported separately. Both-empty reference/prediction regions receive Dice 1; an empty reference with a nonempty prediction receives Dice 0. Thus, even a small false-positive region can affect this score.
 
-| Pipeline / experiment | Inner-validation Macro-4 All-State Dice |
-| :--- | ---: |
-| Attention U-Net — selected M3E experiment | 0.6065 |
-| SwinUNETR — trained from scratch, ordinary inference | 0.6581 |
-| nnU-Net v2 — reduced-budget 50-epoch pilot | **0.7461** |
-| nnU-Net v2 — second run, explicit seed 2026 | 0.7433 |
-| SwinUNETR — eight-view mirror TTA | 0.6451 |
+All values below are **development results on the same 41-scan / eight-group Fold 0 inner-validation holdout**. This holdout has informed experiment selection; these are not independent final outer-test results or a completed multi-fold benchmark.
 
-The best observed development result is 0.7461 for the reduced-budget nnU-Net v2 pilot. Eight-view mirror TTA did not improve the primary metric for SwinUNETR, so ordinary inference remains its reference.
+| Pipeline / experiment | Evaluated checkpoint / training budget | Inner-validation Macro-4 All-State Dice |
+| :--- | :--- | ---: |
+| Attention U-Net — selected M3E experiment, NETC-weighted CE | Best epoch 17 / 2,006 updates; stopped after 27 epochs | 0.6065 |
+| SwinUNETR — trained from scratch, ordinary inference | Best epoch 28 / 3,304 updates; stopped after 38 epochs | 0.6581 |
+| nnU-Net v2 — reduced-budget 50-epoch pilot | Epoch 50 / 12,500 updates; best and final weights identical | **0.7461** |
+| nnU-Net v2 — second run, explicit seed 2026 | Epoch 50 / 12,500 updates; best and final weights identical | 0.7433 |
+| SwinUNETR — eight-view mirror TTA | Same frozen epoch-28 checkpoint; no retraining | 0.6451 |
+
+Epochs are displayed starting at 1. Epochs and update counts are not equivalent across pipelines: the Attention U-Net and SwinUNETR experiments use 118 updates per epoch with batch size 1; nnU-Net uses 250 with batch size 2. The nnU-Net runs are reduced-budget pilots, not the standard 1,000-epoch recipe.
+
+The best observed development result is 0.7461 for the reduced-budget nnU-Net v2 pilot. The second nnU-Net run provides a limited stability check, not multi-fold validation or a controlled seed-only comparison with the original unseeded run.
+
+Eight-view mirror TTA did not improve SwinUNETR's primary metric (0.6581 → 0.6451), so ordinary inference remains its reference. Present-reference Macro-4 Dice was nearly unchanged (0.7565 → 0.7563), while penalized HD95 worsened (56.32 → 60.82 mm). These are different metrics: Dice measures overlap, not classification accuracy, and defined-only HD95 excludes empty-prediction/empty-reference errors that the penalized measure includes.
+
+### Evidence and reproducibility
+
+The corrected five-class research pipeline and detailed reviews are on [`develop`](https://github.com/DPHeshanRanasinghe/CranioVision/tree/develop). The legacy application on `main` has not been established as a deployment of these research checkpoints.
+
+The following links pin the reviewed documentation to research commit `fc8827eb029365395b8b30bc54dc617a6d3ada84`:
+
+- [Attention U-Net M3E results](https://github.com/DPHeshanRanasinghe/CranioVision/blob/fc8827eb029365395b8b30bc54dc617a6d3ada84/research/audit/MILESTONE_3E_RESULTS_REVIEW.md)
+- [nnU-Net v2 Fold 0 results](https://github.com/DPHeshanRanasinghe/CranioVision/blob/fc8827eb029365395b8b30bc54dc617a6d3ada84/research/training/NNUNET_V2_FOLD0_PILOT_RESULTS_REVIEW.md)
+- [nnU-Net seed-2026 stability review](https://github.com/DPHeshanRanasinghe/CranioVision/blob/fc8827eb029365395b8b30bc54dc617a6d3ada84/research/training/NNUNET_V2_FOLD0_SEED2026_STABILITY_REVIEW.md)
+- [SwinUNETR baseline review](https://github.com/DPHeshanRanasinghe/CranioVision/blob/fc8827eb029365395b8b30bc54dc617a6d3ada84/research/training/SWIN_UNETR_FOLD0_RESULTS_REVIEW.md)
+- [SwinUNETR mirror-TTA review](https://github.com/DPHeshanRanasinghe/CranioVision/blob/fc8827eb029365395b8b30bc54dc617a6d3ada84/research/training/SWIN_UNETR_FOLD0_MIRROR_TTA_RESULTS_REVIEW.md)
+
+MRI data, trained checkpoints, predictions, and executed private review artifacts are not distributed in this repository. Historical claims such as **0.7929 Dice on 30 test cases**, legacy ensemble scores, and legacy label mappings are superseded and must not be cited as results of this corrected evaluation.
 
 ### Limitations
 
 - The architectures were evaluated as different pipelines, with different training budgets and checkpoint-selection methods. This is not a controlled architecture-only comparison.
 - The 41 outer-test scans across eight groups remain locked. Outer-test evaluation and the multi-fold benchmark are pending.
 - The corrected research pipeline has not yet evaluated an ensemble. Legacy ensemble results do not form part of this evaluation.
-- All 200 case IDs match official BraTS training metadata, but MRI/mask content equivalence to the corrected official archive remains unverified.
+- All 200 case IDs match unique training rows in the official BraTS supplementary metadata. The data were obtained through a Kaggle mirror; MRI/mask content equivalence to the corrected official archive remains unverified. Base-ID grouping is a conservative leakage safeguard; complete patient-identity mappings have not been independently established.
 - This is an ongoing research prototype, not a clinically validated system or a claim of state-of-the-art performance.
 
 ## Project Status
@@ -278,8 +298,8 @@ The layout above describes the earlier prototype, including legacy ensemble and 
 
 | Domain | Tool |
 |---|---|
-| Deep learning | PyTorch 2.5 |
-| Medical imaging primitives | MONAI 1.5.2 |
+| Deep learning | PyTorch; environment versions recorded separately for each experiment |
+| Medical imaging primitives | MONAI; SwinUNETR experiments pin 1.5.2 |
 | Volume IO | nibabel, SimpleITK |
 | Atlas registration | ANTs (antspyx) |
 | Visualization | matplotlib, Plotly (Mesh3d), scikit-image, Three.js |
