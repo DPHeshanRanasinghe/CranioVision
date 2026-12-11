@@ -55,7 +55,7 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import nibabel as nib
 import numpy as np
@@ -666,6 +666,10 @@ def run_swin_unetr_t4_preflight_v2(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     n_val_scans_probe: int = 0,
     strict_monai_pin: bool = False,
+    model_init_hook: Optional[Callable[[nn.Module, Dict[str, Any]], Dict[str, Any]]] = None,
+    extra_storage_bytes: int = 0,
+    val_case_dicts_override: Optional[Sequence[Mapping[str, Any]]] = None,
+    allow_synthetic_override: bool = False,
 ) -> Dict[str, Any]:
     """
     Run a bounded capacity and timing preflight using the **actual** configured
@@ -696,6 +700,9 @@ def run_swin_unetr_t4_preflight_v2(
     model, model_meta = build_swin_unetr_v2(
         arch_cfg, seed=config.seed, strict_monai_pin=strict_monai_pin
     )
+    init_hook_report: Optional[Dict[str, Any]] = None
+    if model_init_hook is not None:
+        init_hook_report = dict(model_init_hook(model, model_meta))
     model = model.to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config.lr, weight_decay=config.weight_decay
@@ -798,10 +805,13 @@ def run_swin_unetr_t4_preflight_v2(
             data_dir=Path(data_dir),
             include_label=True,
             num_workers=0,
+            pin_memory=False,
             preprocess_config=config.preprocess_config,
             cache_mode=config.cache_mode if cache_dir is not None else "none",
             cache_dir=cache_dir,
             seed=config.seed,
+            case_dicts_override=val_case_dicts_override,
+            allow_synthetic_override=allow_synthetic_override,
         )
         sw_cfg = SlidingWindowConfigV2(
             roi_size=config.sw_roi_size,
@@ -891,7 +901,8 @@ def run_swin_unetr_t4_preflight_v2(
     )
     # 1 checkpoint = fp32 weights (4B) + AdamW m,v fp32 (8B) ~ 12B/param
     est_single_ckpt_mb = round((param_count * 12.0) / (1024**2), 1)
-    est_two_ckpts_plus_cache_gb = round(((2.0 * est_single_ckpt_mb) + (159 * 85.0)) / 1024.0, 2)
+    extra_storage_mb = round(float(extra_storage_bytes) / (1024**2), 2)
+    est_two_ckpts_plus_cache_gb = round(((2.0 * est_single_ckpt_mb) + (159 * 85.0) + extra_storage_mb) / 1024.0, 2)
 
     return {
         "preflight_version": SWIN_UNETR_V2_VERSION,
@@ -900,6 +911,7 @@ def run_swin_unetr_t4_preflight_v2(
         "gpu_name": gpu_name,
         "gpu_total_mb": gpu_total_mb,
         "model_metadata": model_meta,
+        "model_init_hook_report": init_hook_report,
         "memory_saving_settings": {
             "use_checkpoint": bool(config.use_checkpoint),
             "use_amp_requested": bool(config.use_amp),
@@ -1014,6 +1026,12 @@ def validate_swin_unetr_resume_compatibility_v2(
         incompatibilities.append(
             f"dataloader.sampler_policy: checkpoint={ckpt_dl.get('sampler_policy')!r} != live={live_dl.get('sampler_policy')!r}"
         )
+
+    if "initialization" in ckpt_config or "initialization" in live_config:
+        if ckpt_config.get("initialization") != live_config.get("initialization"):
+            incompatibilities.append(
+                f"initialization: checkpoint={ckpt_config.get('initialization')!r} != live={live_config.get('initialization')!r}"
+            )
 
     if incompatibilities:
         detail = "\n".join(f"  - {item}" for item in incompatibilities)
@@ -2063,6 +2081,8 @@ def run_swin_unetr_fold0_baseline_v2(
     max_epochs_this_session: Optional[int] = None,
     verbose_epoch_log: bool = True,
     strict_monai_pin: bool = False,
+    model_init_hook: Optional[Callable[[nn.Module, Dict[str, Any]], Dict[str, Any]]] = None,
+    initialization_config_override: Optional[Mapping[str, Any]] = None,
     # Test-only overrides (synthetic unit tests must opt in explicitly)
     train_case_dicts_override: Optional[Sequence[Mapping[str, Any]]] = None,
     val_case_dicts_override: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -2071,16 +2091,22 @@ def run_swin_unetr_fold0_baseline_v2(
     """
     Execute the corrected 5-class SwinUNETR Fold 0 development baseline with:
       - strict ``config.run_training=False`` opt-in gate,
-      - fresh-weight explicit-seed initialization,
+      - fresh-weight explicit-seed initialization (or an explicitly audited
+        encoder-initialization hook when invoked by a controlled transfer
+        experiment),
       - atomic per-epoch ``last.pt`` saving (EVERY completed epoch) + ``best.pt``
         selection on patient-averaged ``primary_macro_4.dice_all``,
       - strict validated epoch-boundary resume (in-place or from prior run dir).
     """
+    effective_config_dict = config.to_dict()
+    if initialization_config_override is not None:
+        effective_config_dict["initialization"] = dict(initialization_config_override)
+
     if not config.run_training:
         return {
             "training_executed": False,
             "reason": "SwinUNETRFold0ConfigV2.run_training is False (explicit opt-in required).",
-            "config": config.to_dict(),
+            "config": effective_config_dict,
         }
 
     t_run = time.perf_counter()
@@ -2144,10 +2170,12 @@ def run_swin_unetr_fold0_baseline_v2(
     )
 
     arch_cfg = config.resolved_arch_config()
-    effective_config_dict = config.to_dict()
     model, model_meta = build_swin_unetr_v2(
         arch_cfg, seed=config.seed, strict_monai_pin=strict_monai_pin
     )
+    if model_init_hook is not None:
+        init_hook_report = dict(model_init_hook(model, model_meta))
+        model_meta["model_init_hook_report"] = init_hook_report
     model = model.to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=config.lr, weight_decay=config.weight_decay
