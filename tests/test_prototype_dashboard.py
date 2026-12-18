@@ -80,3 +80,19 @@ def test_dashboard_comparison_upload_reports_and_locked_case(tmp_path, monkeypat
             {"model": "nnunet", "foreground_agreement": 124 / 125},
             {"model": "swin_unetr", "foreground_agreement": 1},
         ]
+
+        single = client.post("/upload", data={"model": "attention_unet"}, files=volumes("Single")).json()
+        run_id = single["id"]
+        extra = client.post(f"/runs/{run_id}/models/nnunet")
+        assert extra.status_code == 202
+        next_job = extra.json()
+        assert next_job["id"] != run_id
+        assert client.post(f"/runs/{run_id}/models/nnunet").json() == next_job
+        assert client.get(f"/runs/{run_id}").json()["jobs"] == [single["jobs"][0], next_job]
+        assert used_inputs[-1] == used_inputs[-2]
+        first_result = client.get(f"/jobs/{run_id}").json()["result"]
+        second_result = client.get(f"/jobs/{next_job['id']}").json()["result"]
+        assert first_result["reference_dice"]["ET"] != second_result["reference_dice"]["ET"]
+        assert client.get(f"/jobs/{run_id}/prediction").content != client.get(
+            f"/jobs/{next_job['id']}/prediction"
+        ).content

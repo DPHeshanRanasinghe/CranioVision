@@ -212,8 +212,9 @@ export function PlotlyBrainViewer({
       cancelled = true;
       clearTimeout(timer);
       if (el?.removeListener) el.removeListener('plotly_relayout', onRelayout);
+      if (gdRef.current === el) gdRef.current = null;
     };
-  }, []);
+  }, [loadedJob]);
 
   // Brain shells keyed by space — avoids refetching a ~1MB mesh every time
   // the user switches model tabs or toggles back to a space already seen.
@@ -514,7 +515,7 @@ export function PlotlyBrainViewer({
   useEffect(() => {
     const el = gdRef.current;
     const P = plotlyRef.current;
-    if (!el || !P?.relayout || !cameraRef.current) return;
+    if (!el?.isConnected || !P?.relayout || !cameraRef.current) return;
     P.relayout(el, { 'scene.camera': cameraRef.current });
   }, [brainMesh, classMeshes, heatmapMesh, viewSpace, modelName, viewMode]);
 
@@ -533,6 +534,7 @@ export function PlotlyBrainViewer({
       className="relative w-full h-full bg-slate-800 rounded-lg overflow-hidden"
     >
       <Plot
+        key={correctedCaseKey ? loadedJob ?? 'loading' : undefined}
         data={traces}
         layout={layout}
         config={config}

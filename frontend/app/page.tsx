@@ -60,11 +60,11 @@ async function folderFiles(entry: FileSystemEntry): Promise<File[]> {
 export default function HomePage() {
   const [models, setModels] = useState<Model[]>([]);
   const [demoCases, setDemoCases] = useState<string[]>([]);
-  const [model, setModel] = useState<CorrectedModel | ''>('');
-  const [compare, setCompare] = useState(false);
+  const [compare, setCompare] = useState(true);
   const [batch, setBatch] = useState<Batch | null>(null);
   const [jobs, setJobs] = useState<Record<string, Job>>({});
-  const [selected, setSelected] = useState('');
+  const [selected, setSelected] = useState<CorrectedModel | ''>('');
+  const [adding, setAdding] = useState<CorrectedModel[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [uploadState, setUploadState] = useState<UploadState>('idle');
   const [fileCount, setFileCount] = useState(0);
@@ -76,9 +76,17 @@ export default function HomePage() {
       if (!active) return;
       setModels(inventory);
       setDemoCases(cases);
-      setModel(inventory.find(item => item.available && item.id === 'nnunet')?.id ??
-        inventory.find(item => item.available)?.id ?? '');
     }).catch((failure: Error) => { if (active) setError(failure.message); });
+    const run = new URLSearchParams(window.location.search).get('run');
+    if (run && /^[a-f0-9]{32}$/.test(run)) {
+      setUploadState('starting');
+      api<Batch>('/runs/' + run).then(queued => { if (active) setBatch(queued); })
+        .catch((failure: Error) => {
+          if (!active) return;
+          setError(failure.message);
+          setUploadState('failed');
+        });
+    }
     return () => { active = false; };
   }, []);
 
@@ -93,7 +101,7 @@ export default function HomePage() {
         if (!active) return;
         setJobs(Object.fromEntries(entries));
         const succeeded = entries.find(([, job]) => job.status === 'completed');
-        if (succeeded) setSelected(current => current || succeeded[0]);
+        if (succeeded) setSelected(current => current || succeeded[1].model);
         if (entries.some(([, job]) => job.status === 'queued' || job.status === 'running')) {
           setUploadState('running');
           timer = setTimeout(() => void poll(request), 2000);
@@ -114,10 +122,11 @@ export default function HomePage() {
   }, [batch]);
 
   const available = models.filter(item => item.available);
-  const busy = ['reading', 'uploading', 'starting', 'running'].includes(uploadState);
-  const current = jobs[selected];
-  const currentModel = models.find(item => item.id === current?.model);
   const jobsList = batch?.jobs ?? [];
+  const busy = adding.length > 0 || ['reading', 'uploading', 'starting', 'running'].includes(uploadState);
+  const currentId = jobsList.find(item => item.model === selected)?.id;
+  const current = currentId ? jobs[currentId] : undefined;
+  const currentModel = models.find(item => item.id === selected);
   const settled = jobsList.filter(({ id }) => ['completed', 'failed'].includes(jobs[id]?.status)).length;
   const running = jobsList.find(({ id }) => jobs[id]?.status === 'running');
   const progress: JobProgressEvent | null = jobsList.length && Object.keys(jobs).length ? {
@@ -129,14 +138,18 @@ export default function HomePage() {
   } : null;
 
   async function start(caseId?: string, files?: File[]) {
-    if (!model) return;
+    if (!available.length) return;
     setError(null);
     setBatch(null);
     setJobs({});
     setSelected('');
+    const url = new URL(window.location.href);
+    url.searchParams.delete('run');
+    window.history.replaceState(null, '', url);
     const form = new FormData();
-    form.set('model', model);
-    if (compare) available.filter(item => item.id !== model).forEach(item => form.append('additional_models', item.id));
+    const first = compare ? available[0] : available.find(item => item.id === 'nnunet') ?? available[0];
+    form.set('model', first.id);
+    if (compare) available.filter(item => item.id !== first.id).forEach(item => form.append('additional_models', item.id));
     try {
       let queued: Batch;
       if (files) {
@@ -155,9 +168,35 @@ export default function HomePage() {
       }
       setUploadState('starting');
       setBatch(queued);
+      url.searchParams.set('run', queued.id);
+      window.history.replaceState(null, '', url);
     } catch (failure) {
       setError((failure as Error).message);
       setUploadState('failed');
+    }
+  }
+
+  async function choose(model: CorrectedModel) {
+    if (!batch) return;
+    setSelected(model);
+    const entry = batch.jobs.find(item => item.model === model);
+    if (adding.includes(model) || (entry && jobs[entry.id]?.status !== 'failed')) return;
+    setError(null);
+    setAdding(previous => [...previous, model]);
+    try {
+      const next = await api<Batch['jobs'][number]>(`/runs/${batch.id}/models/${model}`, { method: 'POST' });
+      setJobs(previous => {
+        const updated = { ...previous };
+        delete updated[next.id];
+        return updated;
+      });
+      setBatch(previous => previous?.id === batch.id ? {
+        ...previous, jobs: [...previous.jobs.filter(item => item.model !== model), next],
+      } : previous);
+    } catch (failure) {
+      setError((failure as Error).message);
+    } finally {
+      setAdding(previous => previous.filter(item => item !== model));
     }
   }
 
@@ -221,21 +260,16 @@ export default function HomePage() {
               event.target.value = '';
               if (files.length) void start(undefined, files);
             }} onDemoSelect={caseId => void start(caseId)} demoCases={demoCases}
-              disabled={busy || !model} uploadState={uploadState} fileCount={fileCount} bytes={bytes} />
+              disabled={busy || !available.length} uploadState={uploadState} fileCount={fileCount} bytes={bytes} />
             <div className={CARD + ' mt-4 px-5 py-4 flex flex-wrap items-center gap-x-5 gap-y-3'}>
-              <label className="text-sm font-medium flex flex-wrap items-center gap-2">Model
-                <select className={CONTROL} value={model} disabled={busy} onChange={event => setModel(event.target.value as CorrectedModel)}>
-                  <option value="" disabled>Choose a checkpoint</option>
-                  {models.map(item => <option key={item.id} value={item.id} disabled={!item.available}>
-                    {item.name}{!item.available ? ' · unavailable' : ''}
-                  </option>)}
-                </select>
-              </label>
               <label className="text-sm flex items-center gap-2">
                 <input className="accent-brand-600" type="checkbox" checked={compare}
                   disabled={busy || available.length < 2} onChange={event => setCompare(event.target.checked)} />
                 Compare all available models
               </label>
+              {!compare && available.length > 0 && <span className="text-xs text-text-tertiary">
+                Starts with {available.find(item => item.id === 'nnunet')?.name ?? available[0].name}.
+              </span>}
               {!available.length && models.length > 0 && <p className="text-xs text-text-tertiary">Configure a frozen checkpoint to enable analysis.</p>}
             </div>
           </div>
@@ -245,16 +279,21 @@ export default function HomePage() {
           </div>
         </div>
 
-        {jobsList.length > 0 && <PredictionPicker batch={jobsList} jobs={jobs} models={models}
-          selected={selected} onSelect={setSelected} />}
-        {current?.result && currentModel && batch && <>
+        {jobsList.length > 0 && <PredictionPicker batch={jobsList} jobs={jobs} models={models} adding={adding}
+          selected={selected} onSelect={choose} />}
+        {currentModel && !current?.result && batch && <div className={CARD + ' p-5'} role="status">
+          <strong>{currentModel.name}</strong>
+          <p className="mt-1 text-sm text-text-tertiary">{current?.error ??
+            (current?.status === 'running' ? 'Segmenting this case…' : 'Waiting for the prediction.')}</p>
+        </div>}
+        {current?.result && currentModel && batch && currentId && <>
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="lg:col-span-2">
-              <ViewerPanel jobId={selected} caseKey={batch.id} model={currentModel.id} result={current.result} />
+              <ViewerPanel jobId={currentId} caseKey={batch.id} model={currentModel} result={current.result} />
             </div>
             <MetricsPanel result={current.result} model={currentModel} caseId={current.case_id} />
           </div>
-          <ResearchActions jobId={selected} completed={jobsList.filter(({ id }) => jobs[id]?.status === 'completed').length}
+          <ResearchActions key={currentId} jobId={currentId} completed={jobsList.filter(({ id }) => jobs[id]?.status === 'completed').length}
             models={models} />
         </>}
       </div>
@@ -270,34 +309,66 @@ export default function HomePage() {
   );
 }
 
-function PredictionPicker({ batch, jobs, models, selected, onSelect }: {
-  batch: Batch['jobs']; jobs: Record<string, Job>; models: Model[]; selected: string; onSelect: (id: string) => void;
+function PredictionPicker({ batch, jobs, models, selected, adding, onSelect }: {
+  batch: Batch['jobs']; jobs: Record<string, Job>; models: Model[]; selected: string;
+  adding: CorrectedModel[]; onSelect: (model: CorrectedModel) => void;
 }) {
+  const results = models.map(model => ({
+    model, job: jobs[batch.find(entry => entry.model === model.id)?.id ?? ''],
+    submitted: batch.some(entry => entry.model === model.id) || adding.includes(model.id),
+  }));
+  const completed = results.filter(item => item.job?.result);
   return <section className={CARD + ' p-5'} aria-label="Choose prediction">
     <h2 className="text-base font-semibold tracking-tight mb-3">Choose Prediction</h2>
     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-      {batch.map(({ id, model }) => {
-        const job = jobs[id];
-        return <button key={id} type="button" disabled={job?.status !== 'completed'} aria-pressed={id === selected}
-          onClick={() => onSelect(id)} title={job?.error}
-          className={`rounded-card p-3 border text-left transition-colors ${id === selected ?
+      {results.map(({ model, job, submitted }) => {
+        return <button key={model.id} type="button" disabled={!model.available && job?.status !== 'completed'}
+          aria-pressed={model.id === selected} onClick={() => onSelect(model.id)} title={job?.error}
+          className={`rounded-card p-4 border text-left transition-colors ${model.id === selected ?
             'border-brand-500 bg-brand-50 ring-2 ring-brand-100' :
-            'border-border-subtle hover:border-brand-300'} disabled:opacity-65 disabled:cursor-default`}>
-          <span className="block text-sm font-semibold">{models.find(item => item.id === model)?.name ?? model}</span>
+            'border-border-subtle hover:border-brand-300 hover:bg-surface-card-hover'} disabled:opacity-60 disabled:cursor-default`}>
+          <span className="block text-sm font-semibold">{model.name}</span>
           <span className="block mt-1 text-xs text-text-tertiary">
             {job?.result?.macro4_dice !== undefined ? `Case Dice ${job.result.macro4_dice.toFixed(3)}`
-              : job?.status === 'completed' ? 'Ready' : job?.status === 'failed' ? 'Failed' :
-                job?.status === 'running' ? 'Running' : 'Queued'}
+              : job?.status === 'completed' ? 'Ready' : job?.status === 'failed' ? 'Failed · click to retry' :
+                job?.status === 'running' ? 'Running' : submitted ? 'Queued' :
+                  model.available ? 'Run on this case' : 'Unavailable'}
           </span>
           {job?.error && <span className="block mt-1 text-xs text-red-700">{job.error}</span>}
         </button>;
       })}
     </div>
+    {completed.length > 1 && <div className="mt-4 overflow-x-auto">
+      <table className="w-full text-left text-xs whitespace-nowrap">
+        <caption className="text-left text-sm font-semibold mb-2">Same-case segmentation comparison</caption>
+        <thead><tr className="border-b border-border-subtle">
+          <th scope="col" className="p-2">Metric</th>
+          {completed.map(({ model }) => <th key={model.id} scope="col"
+            className={`p-2 ${model.id === selected ? 'bg-brand-50 text-brand-700' : ''}`}>{model.name}</th>)}
+        </tr></thead>
+        <tbody>
+          {completed.some(item => item.job?.result?.macro4_dice !== undefined) && <tr className="border-b border-border-subtle">
+            <th scope="row" className="p-2 font-medium">Macro-4 reference Dice</th>
+            {completed.map(({ model, job }) => <td key={model.id}
+              className={`p-2 font-mono ${model.id === selected ? 'bg-brand-50' : ''}`}>
+              {job?.result?.macro4_dice?.toFixed(3) ?? '—'}
+            </td>)}
+          </tr>}
+          {completed[0].job?.result?.classes.map(({ code }) => <tr key={code} className="border-b border-border-subtle">
+            <th scope="row" className="p-2 font-medium">{code} (mL)</th>
+            {completed.map(({ model, job }) => <td key={model.id}
+              className={`p-2 font-mono ${model.id === selected ? 'bg-brand-50' : ''}`}>
+              {job?.result?.classes.find(label => label.code === code)?.volume_ml.toFixed(2) ?? '—'}
+            </td>)}
+          </tr>)}
+        </tbody>
+      </table>
+    </div>}
   </section>;
 }
 
 function ViewerPanel({ jobId, caseKey, model, result }: {
-  jobId: string; caseKey: string; model: CorrectedModel; result: Result;
+  jobId: string; caseKey: string; model: Model; result: Result;
 }) {
   const [view, setView] = useState<'3d' | 'slice'>('3d');
   const [show, setShow] = useState(true);
@@ -312,7 +383,10 @@ function ViewerPanel({ jobId, caseKey, model, result }: {
         <div className="w-8 h-8 rounded-lg bg-brand-50 grid place-items-center">
           <Brain className="w-4 h-4 text-brand-600" />
         </div>
-        <h2 className="text-base font-semibold tracking-tight">3D Anatomical Viewer</h2>
+        <div>
+          <h2 className="text-base font-semibold tracking-tight">3D Anatomical Viewer</h2>
+          <p className="text-xs text-text-tertiary">{model.name} prediction</p>
+        </div>
       </div>
       <div className="flex flex-wrap items-center gap-1.5">
         <button type="button" className={CONTROL + (view === '3d' ? ' ring-2 ring-brand-100' : '')}
@@ -330,7 +404,7 @@ function ViewerPanel({ jobId, caseKey, model, result }: {
       </div>
     </div>
     <div className="h-[440px] sm:h-[500px] relative bg-slate-800">
-      {view === '3d' ? <Brain3DViewer jobId={jobId} correctedCaseKey={caseKey} modelName={model}
+      {view === '3d' ? <Brain3DViewer jobId={jobId} correctedCaseKey={caseKey} modelName={model.id}
         showSegmentation={show} showHeatmap={false} segmentationOpacity={opacity} heatmapOpacity={0}
         viewMode={viewMode} viewSpace="native" /> :
         // eslint-disable-next-line @next/next/no-img-element

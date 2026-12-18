@@ -128,7 +128,8 @@ def submit(job_id: str, models: list[str], case_id: str, paths: dict[str, Path],
         (OUTPUT / identifier).mkdir(parents=True, exist_ok=True)
         with lock:
             jobs[identifier] = {
-                "status": "queued", "model": model, "case_id": case_id, "paths": paths, "batch_id": job_id,
+                "status": "queued", "model": model, "case_id": case_id, "paths": paths,
+                "batch_id": job_id, "reference": reference,
             }
         batch.append({"id": identifier, "model": model})
         worker.submit(execute, identifier, model, case_id, paths, reference)
@@ -201,7 +202,46 @@ def get_job(job_id: str, *, completed: bool = False) -> dict:
 @router.get("/jobs/{job_id}")
 def job_status(job_id: str):
     job = get_job(job_id)
-    return {key: value for key, value in job.items() if key != "paths"}
+    return {key: value for key, value in job.items() if key not in {"paths", "reference"}}
+
+
+@router.get("/runs/{run_id}")
+def run_status(run_id: str):
+    with lock:
+        initial = jobs.get(run_id)
+        if initial is None or initial["batch_id"] != run_id:
+            raise HTTPException(404, "This run is unavailable. Start a new case if the local server restarted.")
+        return {
+            "id": run_id,
+            "jobs": [
+                {"id": key, "model": job["model"]}
+                for key, job in jobs.items() if job["batch_id"] == run_id
+            ],
+        }
+
+
+@router.post("/runs/{run_id}/models/{model}", status_code=202)
+def add_model(run_id: str, model: str):
+    check_model(model)
+    with lock:
+        initial = jobs.get(run_id)
+        if initial is None or initial["batch_id"] != run_id:
+            raise HTTPException(404, "This run is unavailable. Start a new case if the local server restarted.")
+        existing = next(
+            ((key, job) for key, job in jobs.items() if job["batch_id"] == run_id and job["model"] == model),
+            None,
+        )
+        if existing and existing[1]["status"] != "failed":
+            return {"id": existing[0], "model": model}
+        identifier = existing[0] if existing else uuid4().hex
+        (OUTPUT / identifier).mkdir(parents=True, exist_ok=True)
+        case_id, paths, reference = initial["case_id"], initial["paths"], initial.get("reference")
+        jobs[identifier] = {
+            "status": "queued", "model": model, "case_id": case_id, "paths": paths,
+            "batch_id": run_id, "reference": reference,
+        }
+    worker.submit(execute, identifier, model, case_id, paths, reference)
+    return {"id": identifier, "model": model}
 
 
 @router.get("/jobs/{job_id}/prediction")
