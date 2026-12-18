@@ -39,6 +39,7 @@ const Plot = dynamic(
 
 interface ViewerProps {
   jobId: string;
+  correctedCaseKey?: string;
   modelName: ModelName;
   showSegmentation: boolean;
   showHeatmap: boolean;
@@ -84,6 +85,7 @@ interface MeshManifest {
   // file orientation.
   axis_labels?: { x_pos: 'L' | 'R'; x_neg: 'L' | 'R' };
   source?: string;
+  colors?: Record<string, string>;
 }
 
 interface MeshJson {
@@ -126,6 +128,7 @@ async function fetchManifest(url: string): Promise<MeshManifest | null> {
 
 export function PlotlyBrainViewer({
   jobId,
+  correctedCaseKey,
   modelName,
   showSegmentation,
   showHeatmap,
@@ -140,6 +143,7 @@ export function PlotlyBrainViewer({
   const [classMeshes, setClassMeshes] = useState<Record<string, MeshJson>>({});
   const [heatmapMesh, setHeatmapMesh] = useState<MeshJson | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadedJob, setLoadedJob] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -220,7 +224,7 @@ export function PlotlyBrainViewer({
   useEffect(() => {
     cameraRef.current = null;
     brainCacheRef.current = {};
-  }, [jobId]);
+  }, [correctedCaseKey ?? jobId]);
 
   // Brain shell + manifest + per-class meshes are fetched together and
   // committed in ONE state update. Clearing first (the previous approach)
@@ -233,6 +237,48 @@ export function PlotlyBrainViewer({
     let cancelled = false;
 
     (async () => {
+      if (correctedCaseKey) {
+        try {
+          const res = await fetch(`/api/jobs/${jobId}/surfaces`);
+          if (!res.ok) throw new Error('The 3D surfaces could not be loaded.');
+          const items: {
+            name: string; color: string; bounds: number[][];
+            vertices: [number[], number[], number[]]; faces: [number[], number[], number[]];
+          }[] = await res.json();
+          if (cancelled) return;
+          const meshes: Record<string, MeshJson> = {};
+          const colors: Record<string, string> = {};
+          let brain: MeshJson | null = null;
+          let brainBounds: number[][] | null = null;
+          for (const item of items) {
+            const [x, y, z] = item.vertices;
+            const [i, j, k] = item.faces;
+            const mesh = { x, y, z, i, j, k };
+            if (item.name === 'Brain outline') {
+              brain = mesh;
+              brainBounds = item.bounds;
+            } else {
+              meshes[item.name] = mesh;
+              colors[item.name] = item.color;
+            }
+          }
+          setBrainMesh(brain);
+          setClassMeshes(meshes);
+          setManifest({ model: modelName, available_classes: Object.keys(meshes), colors,
+            brain_bounds: brainBounds, axis_labels: { x_pos: 'R', x_neg: 'L' } });
+          setError(items.length ? null : 'No renderable surfaces for this scan.');
+        } catch (error) {
+          if (!cancelled) {
+            setBrainMesh(null);
+            setManifest(null);
+            setClassMeshes({});
+            setError((error as Error).message);
+          }
+        } finally {
+          if (!cancelled) setLoadedJob(jobId);
+        }
+        return;
+      }
       const [brain, mf] = await Promise.all([
         brainCacheRef.current[viewSpace] !== undefined
           ? Promise.resolve(brainCacheRef.current[viewSpace])
@@ -278,7 +324,7 @@ export function PlotlyBrainViewer({
     return () => {
       cancelled = true;
     };
-  }, [jobId, modelName, viewSpace]);
+  }, [jobId, modelName, viewSpace, correctedCaseKey]);
 
   // Heatmap fetched once per job/space: XAI uses Attention U-Net as the
   // shared explainer for all predictions (validated in Phase 3 Week 2 — see
@@ -334,7 +380,7 @@ export function PlotlyBrainViewer({
           type: 'mesh3d',
           x: m.x, y: m.y, z: m.z,
           i: m.i, j: m.j, k: m.k,
-          color: CLASS_COLORS[cls] ?? '#cccccc',
+          color: manifest?.colors?.[cls] ?? CLASS_COLORS[cls] ?? '#cccccc',
           opacity: segmentationOpacity,
           flatshading: false,
           lighting: { ambient: 0.7, diffuse: 0.6, specular: 0.15, roughness: 0.5 },
@@ -377,7 +423,7 @@ export function PlotlyBrainViewer({
   }, [
     brainMesh, classMeshes, heatmapMesh,
     showSegmentation, showHeatmap, xaiAvailable,
-    segmentationOpacity, heatmapOpacity,
+    segmentationOpacity, heatmapOpacity, manifest,
   ]);
 
   // Camera target = brain centre (from manifest bounds), so the user opens
@@ -501,7 +547,7 @@ export function PlotlyBrainViewer({
           <div key={cls} className="flex items-center gap-2">
             <span
               className="inline-block w-3 h-3 rounded-sm"
-              style={{ backgroundColor: CLASS_COLORS[cls] ?? '#cccccc' }}
+              style={{ backgroundColor: manifest?.colors?.[cls] ?? CLASS_COLORS[cls] ?? '#cccccc' }}
             />
             <span className="capitalize">{cls}</span>
           </div>
@@ -517,6 +563,11 @@ export function PlotlyBrainViewer({
       <div className="absolute bottom-3 left-3 text-[10px] text-slate-300/80 pointer-events-none">
         Drag to rotate · Scroll to zoom · Right-click to pan
       </div>
+      {correctedCaseKey && loadedJob !== jobId && (
+        <div role="status" className="absolute inset-0 grid place-items-center bg-slate-800 text-sm text-slate-200">
+          Loading native-space surfaces…
+        </div>
+      )}
     </div>
   );
 }

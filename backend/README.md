@@ -6,6 +6,6 @@ The default FastAPI entry point serves the corrected five-label prototype. Confi
 .venv/Scripts/python -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-[OpenAPI](http://127.0.0.1:8000/docs) lists the model inventory, demo cases, four-volume upload, job status, native slice and surface views, and prediction download routes. Demos use the checked Fold 0 inner-validation manifest. Inference reads the four image channels and writes a native-grid label mask. Jobs run serially and job handles are scoped to the running process. Uploaded files and outputs are stored locally under the ignored job directory.
+[OpenAPI](http://127.0.0.1:8000/docs) lists the model inventory, demo cases, uploads, job status, native viewers, foreground agreement and downloads. Demos use the checked Fold 0 inner-validation manifest. A case can queue several checkpoints with one upload. Jobs run serially and write native-grid masks. Reference masks, when supplied, are read only for scoring after prediction. Job handles are scoped to the running process. Uploaded files and outputs are stored locally under the ignored job directory.
 
 The earlier atlas, ensemble, PDF and explanation routes remain in the source history and legacy modules. The current entry point uses [the corrected router](api/prototype.py).

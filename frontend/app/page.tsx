@@ -1,211 +1,741 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState } from 'react';
+import {
+  Activity, AlertCircle, Brain, CheckCircle2, ChevronDown, Download,
+  Eye, FileText, Info, Loader2, Play, ScanLine, Upload,
+} from 'lucide-react';
 import dynamic from 'next/dynamic';
-import { Activity, Brain, Download, Layers3, ScanLine, Upload } from 'lucide-react';
-import './prototype.css';
+import { uploadFormWithProgress } from '@/lib/api';
+import type { JobProgressEvent, ModelName } from '@/lib/types';
 
-const Surfaces = dynamic(() => import('./surfaces'), { ssr: false });
-type Model = { id: string; name: string; checkpoint: string; available: boolean };
+const Brain3DViewer = dynamic(
+  () => import('@/components/PlotlyBrainViewer').then(module => module.PlotlyBrainViewer),
+  { ssr: false },
+);
+
+const STAGE_ORDER = ['queued', 'running', 'done'];
+type CorrectedModel = Exclude<ModelName, 'ensemble'>;
+type Model = { id: CorrectedModel; name: string; checkpoint: string; available: boolean };
 type Label = { value: number; code: string; name: string; color: string; volume_ml: number };
+type Result = {
+  shape: number[]; orientation: string[]; classes: Label[]; device: string;
+  reference_dice?: Record<string, number>; macro4_dice?: number; reference_error?: string;
+};
 type Job = {
   status: 'queued' | 'running' | 'completed' | 'failed';
-  case_id: string;
-  model: string;
-  error?: string;
-  result?: { shape: number[]; orientation: string[]; classes: Label[]; device: string; checkpoint_sha256: string };
+  case_id: string; model: CorrectedModel; error?: string; result?: Result;
 };
+type Batch = { id: string; jobs: { id: string; model: CorrectedModel }[] };
+type UploadState = 'idle' | 'reading' | 'uploading' | 'starting' | 'running' | 'done' | 'failed';
+type Agreement = { model: CorrectedModel; foreground_agreement: number | null };
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch('/api' + path, { ...init, cache: 'no-store' });
+const CARD = 'bg-surface-card rounded-card border border-border-subtle shadow-sm';
+const CONTROL = 'border border-border-default rounded-lg px-2.5 py-1.5 text-sm bg-surface-card text-text-secondary';
+const MODALITIES = /-(?:t1n|t1c|t2w|t2f|seg)\.nii(?:\.gz)?$/i;
+
+async function api<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch('/api' + path, { ...options, cache: 'no-store' });
+  const body = await response.json().catch(() => null);
   if (!response.ok) {
-    const error = await response.json().catch(() => null);
-    throw new Error(typeof error?.detail === 'string' ? error.detail : 'Request failed (' + response.status + ').');
+    throw new Error(typeof body?.detail === 'string' ? body.detail : 'Request failed (' + response.status + ').');
   }
-  return response.json() as Promise<T>;
+  return body as T;
 }
 
-export default function Home() {
+async function folderFiles(entry: FileSystemEntry): Promise<File[]> {
+  if (entry.isFile) {
+    const file = await new Promise<File>((resolve, reject) => (entry as FileSystemFileEntry).file(resolve, reject));
+    return [file];
+  }
+  const reader = (entry as FileSystemDirectoryEntry).createReader();
+  const files: File[] = [];
+  for (;;) {
+    const entries = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject));
+    if (!entries.length) return files;
+    files.push(...(await Promise.all(entries.map(folderFiles))).flat());
+  }
+}
+
+export default function HomePage() {
   const [models, setModels] = useState<Model[]>([]);
-  const [cases, setCases] = useState<string[]>([]);
-  const [model, setModel] = useState('');
-  const [caseId, setCaseId] = useState('');
-  const [mode, setMode] = useState<'demo' | 'upload'>('demo');
-  const [files, setFiles] = useState<File[]>([]);
-  const [jobId, setJobId] = useState('');
-  const [job, setJob] = useState<Job | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [axis, setAxis] = useState(2);
-  const [index, setIndex] = useState(0);
-  const [overlay, setOverlay] = useState(true);
-  const [view, setView] = useState<'slice' | 'surface'>('slice');
+  const [demoCases, setDemoCases] = useState<string[]>([]);
+  const [model, setModel] = useState<CorrectedModel | ''>('');
+  const [compare, setCompare] = useState(false);
+  const [batch, setBatch] = useState<Batch | null>(null);
+  const [jobs, setJobs] = useState<Record<string, Job>>({});
+  const [selected, setSelected] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [uploadState, setUploadState] = useState<UploadState>('idle');
+  const [fileCount, setFileCount] = useState(0);
+  const [bytes, setBytes] = useState({ loaded: 0, total: 0 });
 
   useEffect(() => {
     let active = true;
-    Promise.all([api<Model[]>('/models'), api<string[]>('/demo-cases')]).then(([models, cases]) => {
+    Promise.all([api<Model[]>('/models'), api<string[]>('/demo-cases')]).then(([inventory, cases]) => {
       if (!active) return;
-      setModels(models);
-      setCases(cases);
-      setModel(models.find(item => item.id === 'nnunet' && item.available)?.id ??
-        models.find(item => item.available)?.id ?? '');
-      setCaseId(cases[0] ?? '');
-      if (!cases.length) setMode('upload');
-    }).catch((error: Error) => { if (active) setError(error.message); });
+      setModels(inventory);
+      setDemoCases(cases);
+      setModel(inventory.find(item => item.available && item.id === 'nnunet')?.id ??
+        inventory.find(item => item.available)?.id ?? '');
+    }).catch((failure: Error) => { if (active) setError(failure.message); });
     return () => { active = false; };
   }, []);
 
   useEffect(() => {
-    if (!jobId) return;
+    if (!batch) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
+    async function poll(request: Batch) {
       try {
-        const next = await api<Job>('/jobs/' + jobId);
+        const entries = await Promise.all(request.jobs.map(async ({ id }) =>
+          [id, await api<Job>('/jobs/' + id)] as const));
         if (!active) return;
-        setJob(next);
-        if (next.status === 'completed' && next.result) {
-          setIndex(Math.floor(next.result.shape[2] / 2));
-          setBusy(false);
-        } else if (next.status === 'failed') {
-          setError(next.error ?? 'Inference failed.');
-          setBusy(false);
+        setJobs(Object.fromEntries(entries));
+        const succeeded = entries.find(([, job]) => job.status === 'completed');
+        if (succeeded) setSelected(current => current || succeeded[0]);
+        if (entries.some(([, job]) => job.status === 'queued' || job.status === 'running')) {
+          setUploadState('running');
+          timer = setTimeout(() => void poll(request), 2000);
+        } else if (succeeded) {
+          setUploadState('done');
         } else {
-          timer = setTimeout(poll, 2000);
+          setError(entries[0]?.[1].error || 'Inference failed.');
+          setUploadState('failed');
         }
-      } catch (error) {
-        if (active) {
-          setError((error as Error).message);
-          setBusy(false);
-        }
+      } catch (failure) {
+        if (!active) return;
+        setError((failure as Error).message);
+        setUploadState('failed');
       }
     }
-    void poll();
+    void poll(batch);
     return () => { active = false; clearTimeout(timer); };
-  }, [jobId]);
+  }, [batch]);
 
-  async function run(event: FormEvent) {
-    event.preventDefault();
-    setError('');
-    setJob(null);
-    setJobId('');
-    setAxis(2);
-    setOverlay(true);
-    setView('slice');
-    setBusy(true);
+  const available = models.filter(item => item.available);
+  const busy = ['reading', 'uploading', 'starting', 'running'].includes(uploadState);
+  const current = jobs[selected];
+  const currentModel = models.find(item => item.id === current?.model);
+  const jobsList = batch?.jobs ?? [];
+  const settled = jobsList.filter(({ id }) => ['completed', 'failed'].includes(jobs[id]?.status)).length;
+  const running = jobsList.find(({ id }) => jobs[id]?.status === 'running');
+  const progress: JobProgressEvent | null = jobsList.length && Object.keys(jobs).length ? {
+    stage: settled === jobsList.length ? 'done' : running ? 'running' : 'queued',
+    percent: Math.round(settled * 100 / jobsList.length),
+    message: running ? `Running ${models.find(item => item.id === running.model)?.name ?? running.model}`
+      : settled === jobsList.length ? `${settled} of ${jobsList.length} runs finished` : 'Waiting for inference worker',
+    timestamp: 0,
+  } : null;
+
+  async function start(caseId?: string, files?: File[]) {
+    if (!model) return;
+    setError(null);
+    setBatch(null);
+    setJobs({});
+    setSelected('');
     const form = new FormData();
     form.set('model', model);
-    files.forEach(file => { if (mode === 'upload') form.append('files', file); });
+    if (compare) available.filter(item => item.id !== model).forEach(item => form.append('additional_models', item.id));
     try {
-      const path = mode === 'demo' ? '/demo-cases/' + encodeURIComponent(caseId) : '/upload';
-      const { id } = await api<{ id: string }>(path, { method: 'POST', body: form });
-      setJobId(id);
-    } catch (error) {
-      setError((error as Error).message);
-      setBusy(false);
+      let queued: Batch;
+      if (files) {
+        const volumes = files.filter(file => MODALITIES.test(file.name));
+        if (volumes.length < 4 || volumes.length > 5) {
+          throw new Error('Choose T1n, T1c, T2w and T2-FLAIR volumes from one case. A reference mask is optional.');
+        }
+        setFileCount(volumes.length);
+        setBytes({ loaded: 0, total: 0 });
+        setUploadState('uploading');
+        volumes.forEach(file => form.append('files', file));
+        queued = await uploadFormWithProgress<Batch>(form, (loaded, total) => setBytes({ loaded, total }));
+      } else {
+        setUploadState('starting');
+        queued = await api<Batch>('/demo-cases/' + encodeURIComponent(caseId ?? ''), { method: 'POST', body: form });
+      }
+      setUploadState('starting');
+      setBatch(queued);
+    } catch (failure) {
+      setError((failure as Error).message);
+      setUploadState('failed');
     }
   }
 
-  const result = job?.result;
-  const selected = models.find(item => item.id === job?.model);
-  const jobUrl = '/api/jobs/' + jobId;
+  async function drop(event: React.DragEvent) {
+    event.preventDefault();
+    const fallback = Array.from(event.dataTransfer.files);
+    const entries = Array.from(event.dataTransfer.items).map(item => item.webkitGetAsEntry())
+      .filter((item): item is FileSystemEntry => item !== null);
+    if (!entries.length) {
+      void start(undefined, fallback);
+      return;
+    }
+    setUploadState('reading');
+    setError(null);
+    try {
+      void start(undefined, (await Promise.all(entries.map(folderFiles))).flat());
+    } catch (failure) {
+      setError((failure as Error).message);
+      setUploadState('failed');
+    }
+  }
+
   return (
-    <main className="cv">
-      <header className="cv-header">
-        <div className="cv-brand"><Brain aria-hidden="true" size={23} /> CranioVision</div>
-        <span>Research prototype</span>
+    <main className="min-h-screen bg-surface-page">
+      <header className="border-b border-border-subtle bg-surface-card/80 backdrop-blur-md sticky top-0 z-10">
+        <div className="max-w-7xl mx-auto px-6 py-3.5 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div
+              className="w-9 h-9 rounded-lg flex items-center justify-center shadow-sm"
+              style={{
+                background:
+                  'linear-gradient(135deg, #1D4ED8 0%, #003366 100%)',
+              }}
+            >
+              <Brain className="w-5 h-5 text-white" strokeWidth={2.2} />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-text-primary tracking-tight leading-tight">
+                CranioVision
+              </h1>
+              <p className="text-xs text-text-tertiary leading-tight">
+                Post-treatment glioma MRI segmentation
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] font-medium text-text-tertiary px-2 py-1 rounded-full bg-surface-muted border border-border-subtle">
+              <span className="w-1.5 h-1.5 rounded-full bg-risk-minimal animate-pulse" />
+              Research use only
+            </span>
+            <div className="text-xs font-mono text-text-tertiary tabular-nums">v2.1.0</div>
+          </div>
+        </div>
       </header>
-      <div className="cv-content">
-        <section className="cv-heading">
-          <h1>Post-treatment glioma segmentation</h1>
-          <p>Run a frozen 3D model on four co-registered MRI volumes and inspect the prediction in native space.</p>
-        </section>
-        <div className="cv-grid">
-          <form className="cv-card cv-settings" onSubmit={run}>
-            <h2>Inference setup</h2>
-            <label htmlFor="model">Model</label>
-            <select id="model" value={model} onChange={event => setModel(event.target.value)} disabled={busy}>
-              <option value="" disabled>Select a checkpoint</option>
-              {models.map(item => <option key={item.id} value={item.id} disabled={!item.available}>
-                {item.name}{item.available ? '' : ' · unavailable'}
-              </option>)}
+
+      <div className="max-w-7xl mx-auto px-6 py-6 space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div>
+            <UploadCard onDrop={drop} onFileSelect={event => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = '';
+              if (files.length) void start(undefined, files);
+            }} onDemoSelect={caseId => void start(caseId)} demoCases={demoCases}
+              disabled={busy || !model} uploadState={uploadState} fileCount={fileCount} bytes={bytes} />
+            <div className={CARD + ' mt-4 px-5 py-4 flex flex-wrap items-center gap-x-5 gap-y-3'}>
+              <label className="text-sm font-medium flex flex-wrap items-center gap-2">Model
+                <select className={CONTROL} value={model} disabled={busy} onChange={event => setModel(event.target.value as CorrectedModel)}>
+                  <option value="" disabled>Choose a checkpoint</option>
+                  {models.map(item => <option key={item.id} value={item.id} disabled={!item.available}>
+                    {item.name}{!item.available ? ' · unavailable' : ''}
+                  </option>)}
+                </select>
+              </label>
+              <label className="text-sm flex items-center gap-2">
+                <input className="accent-brand-600" type="checkbox" checked={compare}
+                  disabled={busy || available.length < 2} onChange={event => setCompare(event.target.checked)} />
+                Compare all available models
+              </label>
+              {!available.length && models.length > 0 && <p className="text-xs text-text-tertiary">Configure a frozen checkpoint to enable analysis.</p>}
+            </div>
+          </div>
+          <div className="space-y-4">
+            <ProgressCard progress={progress} caseId={current?.case_id ?? Object.values(jobs)[0]?.case_id ?? null}
+              isDone={uploadState === 'done'} error={error} uploadState={uploadState} />
+          </div>
+        </div>
+
+        {jobsList.length > 0 && <PredictionPicker batch={jobsList} jobs={jobs} models={models}
+          selected={selected} onSelect={setSelected} />}
+        {current?.result && currentModel && batch && <>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="lg:col-span-2">
+              <ViewerPanel jobId={selected} caseKey={batch.id} model={currentModel.id} result={current.result} />
+            </div>
+            <MetricsPanel result={current.result} model={currentModel} caseId={current.case_id} />
+          </div>
+          <ResearchActions jobId={selected} completed={jobsList.filter(({ id }) => jobs[id]?.status === 'completed').length}
+            models={models} />
+        </>}
+      </div>
+      <footer className="border-t border-border-subtle mt-16 py-8">
+        <div className="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-text-tertiary">
+          <div>
+            CranioVision · <span className="font-medium text-text-secondary">Research use only</span> — not for clinical diagnosis
+          </div>
+          <div className="font-mono">University of Moratuwa · 2026</div>
+        </div>
+      </footer>
+    </main>
+  );
+}
+
+function PredictionPicker({ batch, jobs, models, selected, onSelect }: {
+  batch: Batch['jobs']; jobs: Record<string, Job>; models: Model[]; selected: string; onSelect: (id: string) => void;
+}) {
+  return <section className={CARD + ' p-5'} aria-label="Choose prediction">
+    <h2 className="text-base font-semibold tracking-tight mb-3">Choose Prediction</h2>
+    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+      {batch.map(({ id, model }) => {
+        const job = jobs[id];
+        return <button key={id} type="button" disabled={job?.status !== 'completed'} aria-pressed={id === selected}
+          onClick={() => onSelect(id)} title={job?.error}
+          className={`rounded-card p-3 border text-left transition-colors ${id === selected ?
+            'border-brand-500 bg-brand-50 ring-2 ring-brand-100' :
+            'border-border-subtle hover:border-brand-300'} disabled:opacity-65 disabled:cursor-default`}>
+          <span className="block text-sm font-semibold">{models.find(item => item.id === model)?.name ?? model}</span>
+          <span className="block mt-1 text-xs text-text-tertiary">
+            {job?.result?.macro4_dice !== undefined ? `Case Dice ${job.result.macro4_dice.toFixed(3)}`
+              : job?.status === 'completed' ? 'Ready' : job?.status === 'failed' ? 'Failed' :
+                job?.status === 'running' ? 'Running' : 'Queued'}
+          </span>
+          {job?.error && <span className="block mt-1 text-xs text-red-700">{job.error}</span>}
+        </button>;
+      })}
+    </div>
+  </section>;
+}
+
+function ViewerPanel({ jobId, caseKey, model, result }: {
+  jobId: string; caseKey: string; model: CorrectedModel; result: Result;
+}) {
+  const [view, setView] = useState<'3d' | 'slice'>('3d');
+  const [show, setShow] = useState(true);
+  const [opacity, setOpacity] = useState(0.65);
+  const [axis, setAxis] = useState(2);
+  const [slice, setSlice] = useState<number | null>(null);
+  const [viewMode, setViewMode] = useState<'radiological' | 'anatomical'>('radiological');
+  const index = Math.min(slice ?? Math.floor(result.shape[axis] / 2), result.shape[axis] - 1);
+  return <section className={CARD + ' overflow-hidden'} aria-label="Native MRI viewer">
+    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-b border-border-subtle">
+      <div className="flex items-center gap-2.5">
+        <div className="w-8 h-8 rounded-lg bg-brand-50 grid place-items-center">
+          <Brain className="w-4 h-4 text-brand-600" />
+        </div>
+        <h2 className="text-base font-semibold tracking-tight">3D Anatomical Viewer</h2>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button type="button" className={CONTROL + (view === '3d' ? ' ring-2 ring-brand-100' : '')}
+          aria-pressed={view === '3d'} onClick={() => setView('3d')}>Patient 3D</button>
+        <button type="button" className={CONTROL + ' inline-flex items-center gap-1.5'} aria-pressed={view === 'slice'}
+          onClick={() => setView('slice')}><ScanLine className="w-3.5 h-3.5" /> MRI slices</button>
+        {view === '3d' && <button type="button" className={CONTROL + ' inline-flex items-center gap-1.5 capitalize'}
+          onClick={() => setViewMode(viewMode === 'radiological' ? 'anatomical' : 'radiological')}>
+          <Eye className="w-3.5 h-3.5" /> {viewMode}
+        </button>}
+        <label className={CONTROL + ' inline-flex items-center gap-1.5'}>
+          <input type="checkbox" className="accent-brand-600" checked={show} onChange={event => setShow(event.target.checked)} />
+          Segmentation
+        </label>
+      </div>
+    </div>
+    <div className="h-[440px] sm:h-[500px] relative bg-slate-800">
+      {view === '3d' ? <Brain3DViewer jobId={jobId} correctedCaseKey={caseKey} modelName={model}
+        showSegmentation={show} showHeatmap={false} segmentationOpacity={opacity} heatmapOpacity={0}
+        viewMode={viewMode} viewSpace="native" /> :
+        // eslint-disable-next-line @next/next/no-img-element
+        <img className="w-full h-full object-contain" src={`/api/jobs/${jobId}/slice?axis=${axis}&index=${index}&overlay=${show}&opacity=${opacity}`}
+          alt="Native T1c MRI slice with optional segmentation overlay" />}
+    </div>
+    <div className="px-5 py-2.5 border-b border-border-subtle bg-surface-card-hover flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center gap-3 text-xs text-text-secondary">
+        {result.classes.map(label => <span key={label.code} title={label.name} className="flex items-center gap-1.5">
+          <i className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: label.color }} />{label.code}
+        </span>)}
+      </div>
+      <span className="text-xs text-text-tertiary">Native MRI space</span>
+    </div>
+    <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
+      <label className="flex items-center gap-2 text-xs font-medium">Segmentation opacity
+        <input type="range" min={0} max={1} step={0.05} value={opacity} disabled={!show}
+          className="accent-brand-600 w-24" onChange={event => setOpacity(Number(event.target.value))} />
+      </label>
+      {view === 'slice' && <>
+        <label className="flex items-center gap-2 text-xs font-medium">Voxel axis
+          <select className={CONTROL} value={axis} onChange={event => { setAxis(Number(event.target.value)); setSlice(null); }}>
+            {result.orientation.map((direction, dimension) => <option key={dimension} value={dimension}>{dimension + 1} · {direction}</option>)}
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-xs font-medium">Slice {index + 1} / {result.shape[axis]}
+          <input type="range" min={0} max={result.shape[axis] - 1} value={index}
+            className="accent-brand-600 w-24" onChange={event => setSlice(Number(event.target.value))} />
+        </label>
+      </>}
+    </div>
+  </section>;
+}
+
+function MetricsPanel({ result, model, caseId }: { result: Result; model: Model; caseId: string }) {
+  return <section className={CARD + ' p-5 space-y-4'} aria-label="Segmentation metrics">
+    <div className="flex items-center gap-2.5">
+      <div className="w-8 h-8 rounded-lg bg-brand-50 grid place-items-center">
+        <Activity className="w-4 h-4 text-brand-600" />
+      </div>
+      <h2 className="font-semibold text-base tracking-tight">Segmentation Metrics</h2>
+    </div>
+    <div className="text-sm"><strong>{model.name}</strong>
+      <p className="mt-1 text-xs text-text-tertiary break-words">{caseId} · {model.checkpoint} · {result.device.toUpperCase()}</p>
+    </div>
+    <dl className="divide-y divide-border-subtle">
+      {result.classes.map(label => <div key={label.code} className="flex items-start justify-between gap-2 py-2.5">
+        <dt className="text-xs"><span className="font-semibold">{label.code}</span>
+          <span className="block mt-0.5 text-text-tertiary">{label.name}</span>
+        </dt>
+        <dd className="text-sm font-mono tabular-nums whitespace-nowrap">{label.volume_ml.toFixed(2)} mL</dd>
+      </div>)}
+    </dl>
+    {result.reference_dice ? <div className="border-t border-border-subtle pt-3">
+      <h3 className="text-sm font-semibold">Reference Dice for this scan</h3>
+      <p className="text-xs text-text-secondary mt-1">Macro-4 All-State · {result.macro4_dice?.toFixed(3)}</p>
+      <dl className="grid grid-cols-3 gap-2 mt-2">
+        {Object.entries(result.reference_dice).map(([region, value]) => <div key={region} className="bg-surface-muted rounded-lg px-2 py-1">
+          <dt className="text-xs text-text-tertiary">{region}</dt><dd className="text-sm font-mono">{value.toFixed(3)}</dd>
+        </div>)}
+      </dl>
+    </div> : <p className="text-xs text-text-tertiary">{result.reference_error || 'Reference Dice is available when a reference mask is supplied.'}</p>}
+  </section>;
+}
+
+function ResearchActions({ jobId, completed, models }: { jobId: string; completed: number; models: Model[] }) {
+  const [rows, setRows] = useState<Agreement[]>([]);
+  useEffect(() => {
+    let active = true;
+    if (completed < 2) {
+      setRows([]);
+      return;
+    }
+    api<Agreement[]>('/jobs/' + jobId + '/agreement').then(result => {
+      if (active) setRows(result);
+    }).catch(() => { if (active) setRows([]); });
+    return () => { active = false; };
+  }, [jobId, completed]);
+  return <section className="rounded-card p-5 sm:p-6 text-white flex flex-wrap justify-between gap-5"
+    style={{ background: 'linear-gradient(130deg, #1D4ED8 0%, #003366 100%)' }}>
+    <div>
+      <h2 className="font-semibold text-base">Research Outputs</h2>
+      {rows.length > 0 ? <dl className="mt-2 space-y-1">
+        {rows.map(row => <div key={row.model} className="flex flex-wrap gap-2 text-sm">
+          <dt>{models.find(item => item.id === row.model)?.name ?? row.model} · foreground label agreement</dt>
+          <dd className="font-mono">{row.foreground_agreement === null ? 'Both masks empty' : `${(100 * row.foreground_agreement).toFixed(1)}%`}</dd>
+        </div>)}
+      </dl> : <p className="mt-2 text-sm text-white/90">Run multiple checkpoints to compare their foreground labels.</p>}
+      <p className="mt-3 text-xs text-white/90 flex items-center gap-1.5">
+        <Info className="w-3.5 h-3.5 shrink-0" /> Atlas risk maps and Grad-CAM are unavailable for these checkpoints.
+      </p>
+    </div>
+    <div className="flex flex-wrap items-center gap-2">
+      <a className="bg-white text-brand-navy rounded-lg px-3 py-2 flex items-center gap-1.5 text-sm font-semibold"
+        href={`/api/jobs/${jobId}/prediction`}><Download className="w-4 h-4" /> Download NIfTI</a>
+      <a className="bg-white text-brand-navy rounded-lg px-3 py-2 flex items-center gap-1.5 text-sm font-semibold"
+        href={`/api/jobs/${jobId}/report`}><FileText className="w-4 h-4" /> Download Research PDF</a>
+    </div>
+  </section>;
+}
+
+function UploadCard({
+  onDrop, onFileSelect, onDemoSelect, demoCases, disabled,
+  uploadState, fileCount, bytes,
+}: {
+  onDrop: (e: React.DragEvent) => void;
+  onFileSelect: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onDemoSelect: (caseName: string) => void;
+  demoCases: string[];
+  disabled: boolean;
+  uploadState:
+    | 'idle' | 'reading' | 'uploading' | 'uploaded'
+    | 'starting' | 'running' | 'done' | 'failed';
+  fileCount: number;
+  bytes: { loaded: number; total: number };
+}) {
+  const [isDragging, setIsDragging] = useState(false);
+  const [demoChoice, setDemoChoice] = useState<string>('');
+  const showOverlay =
+    uploadState === 'reading' ||
+    uploadState === 'uploading' ||
+    uploadState === 'uploaded';
+  const totalMB = (bytes.total / (1024 * 1024)).toFixed(1);
+  const loadedMB = (bytes.loaded / (1024 * 1024)).toFixed(1);
+  const pct = bytes.total > 0
+    ? Math.min(100, Math.round((bytes.loaded / bytes.total) * 100))
+    : 0;
+
+  return (
+    <div className="bg-surface-card rounded-card border border-border-subtle shadow-sm hover:shadow-md transition-shadow p-6">
+      <div className="flex items-center gap-2 mb-4">
+        <div className="w-8 h-8 rounded-lg bg-brand-50 flex items-center justify-center">
+          <Upload className="w-4 h-4 text-brand-600" />
+        </div>
+        <h2 className="text-base font-semibold text-text-primary tracking-tight">
+          Upload MRI Case
+        </h2>
+      </div>
+
+      <label
+        onDragOver={(e) => { e.preventDefault(); if (!disabled) setIsDragging(true); }}
+        onDragLeave={() => setIsDragging(false)}
+        onDrop={(e) => { setIsDragging(false); if (!disabled) onDrop(e); }}
+        className={`
+          group relative block border-2 border-dashed rounded-card px-6 py-10
+          text-center cursor-pointer transition-all duration-200
+          ${isDragging
+            ? 'border-brand-500 bg-brand-50 scale-[1.01]'
+            : 'border-brand-200 bg-surface-card-hover hover:border-brand-500 hover:bg-brand-50'}
+          ${disabled ? 'opacity-60 pointer-events-none' : ''}
+        `}
+      >
+        <input
+          type="file" aria-label="Upload MRI volumes"
+          multiple
+          accept=".nii,.gz"
+          onChange={onFileSelect}
+          className="sr-only"
+          disabled={disabled}
+        />
+        <Upload
+          className={`w-12 h-12 mx-auto mb-4 text-brand-500 transition-transform duration-200
+            ${isDragging ? 'scale-110' : 'group-hover:scale-105'}
+          `}
+          strokeWidth={1.5}
+        />
+        <p className="text-sm font-semibold text-text-primary">
+          Drop a BraTS case folder here
+        </p>
+        <p className="text-xs text-text-tertiary mt-1">
+          4 modalities + optional GT mask · .nii or .nii.gz
+        </p>
+        <p className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-brand-600 group-hover:text-brand-700">
+          or click to browse files
+        </p>
+
+        {/* Live overlay — covers the dropzone during reading / uploading
+            / uploaded so the user always sees something change after drop.
+            Cross-fades via the parent transition class on the label. */}
+        {showOverlay && (
+          <div className="absolute inset-0 flex items-center justify-center bg-surface-card/95 backdrop-blur-sm rounded-card transition-opacity duration-300">
+            <div className="w-full px-6">
+              {uploadState === 'reading' && (
+                <div className="flex flex-col items-center gap-3">
+                  <Loader2 className="w-7 h-7 animate-spin text-brand-600" />
+                  <p className="text-sm font-semibold text-text-primary">
+                    Reading {fileCount > 0 ? `${fileCount} files…` : 'files…'}
+                  </p>
+                  <p className="text-xs text-text-tertiary">
+                    Scanning the dropped folder
+                  </p>
+                </div>
+              )}
+              {uploadState === 'uploading' && (
+                <div className="flex flex-col items-center gap-3">
+                  <Loader2 className="w-7 h-7 animate-spin text-brand-600" />
+                  <p className="text-sm font-semibold text-text-primary">
+                    Uploading {fileCount} file{fileCount === 1 ? '' : 's'}…
+                  </p>
+                  <p className="text-xs font-mono text-text-tertiary tabular-nums">
+                    {bytes.total > 0
+                      ? `${loadedMB} / ${totalMB} MB · ${pct}%`
+                      : 'Sending…'}
+                  </p>
+                  <div className="w-full max-w-xs h-1.5 bg-surface-muted rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-brand-500 to-brand-700 rounded-full transition-all duration-200 ease-out"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+              {uploadState === 'uploaded' && (
+                <div className="flex flex-col items-center gap-2">
+                  <div className="w-10 h-10 rounded-full bg-emerald-50 flex items-center justify-center">
+                    <CheckCircle2 className="w-6 h-6 text-risk-minimal" />
+                  </div>
+                  <p className="text-sm font-semibold text-text-primary">
+                    Uploaded {fileCount} file{fileCount === 1 ? '' : 's'}
+                    {bytes.total > 0 ? ` · ${totalMB} MB` : ''}
+                  </p>
+                  <p className="text-xs text-text-tertiary">
+                    Handing off to the analysis pipeline…
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </label>
+
+      <div className="mt-5 pt-5 border-t border-border-subtle">
+        <p className="text-xs font-medium text-text-tertiary uppercase tracking-wider mb-2">
+          Or run a Fold 0 inner-validation demo
+        </p>
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1">
+            <select
+              aria-label="Demo case" value={demoChoice}
+              onChange={(e) => setDemoChoice(e.target.value)}
+              className="appearance-none w-full text-sm bg-surface-card border border-border-default rounded-lg pl-3 pr-9 py-2 text-text-primary
+                focus:outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100 transition-colors"
+              disabled={disabled || demoCases.length === 0}
+            >
+              <option value="" disabled>
+                {demoCases.length === 0 ? 'No demo cases found' : 'Select a case…'}
+              </option>
+              {demoCases.map((c) => (
+                <option key={c} value={c}>{c}</option>
+              ))}
             </select>
-            <p className="cv-hint">{models.find(item => item.id === model)?.checkpoint ??
-              'Configure the frozen artifacts to enable inference.'}</p>
-            <div className="cv-toggle" aria-label="Input source">
-              <button type="button" disabled={busy || !cases.length} aria-pressed={mode === 'demo'} onClick={() => setMode('demo')}>Demo case</button>
-              <button type="button" disabled={busy} aria-pressed={mode === 'upload'} onClick={() => setMode('upload')}><Upload size={15} /> Upload MRI</button>
-            </div>
-            {mode === 'demo' ? <>
-              <label htmlFor="case">Fold 0 inner-validation case</label>
-              <select id="case" value={caseId} onChange={event => setCaseId(event.target.value)} disabled={busy}>
-                {cases.map(item => <option key={item}>{item}</option>)}
-              </select>
-            </> : <>
-              <label htmlFor="files">Four NIfTI volumes</label>
-              <input id="files" type="file" accept=".nii,.nii.gz" multiple disabled={busy}
-                onChange={event => setFiles(Array.from(event.target.files ?? []))} />
-              <p className="cv-hint">Use the same case prefix with -t1n, -t1c, -t2w and -t2f suffixes. {files.length}/4 selected.</p>
-            </>}
-            <button className="cv-run" disabled={busy || !model || (mode === 'demo' ? !caseId : files.length !== 4)}>
-              <Activity size={17} /> {busy ? 'Inference in progress' : 'Run segmentation'}
-            </button>
-            <p className="cv-footnote">Research use only. This prototype has no clinical validation.</p>
-          </form>
-          <section className="cv-card cv-workspace" aria-labelledby="prediction-title">
-            <div className="cv-panel-header">
-              <div><h2 id="prediction-title">Native-space prediction</h2>
-                {result && <p>{job.case_id} · {selected?.name} · {result.device.toUpperCase()}</p>}
-              </div>
-              {result && <a className="cv-download" href={jobUrl + '/prediction'}><Download size={16} /> NIfTI</a>}
-            </div>
-            {error && <p className="cv-error" role="alert">{error}</p>}
-            {result ? <>
-              <div className="cv-toggle" aria-label="Prediction view">
-                <button type="button" aria-pressed={view === 'slice'} onClick={() => setView('slice')}><ScanLine size={16} /> Slices</button>
-                <button type="button" aria-pressed={view === 'surface'} onClick={() => setView('surface')}><Layers3 size={16} /> 3D surfaces</button>
-              </div>
-              {view === 'slice' ? <>
-                <div className="cv-image">
-                  {/* The image crosses a local API proxy and changes with the slice controls. */}
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={jobUrl + '/slice?axis=' + axis + '&index=' + index + '&overlay=' + overlay}
-                    alt="Native T1c MRI slice with optional segmentation overlay" />
-                </div>
-                <div className="cv-controls">
-                  <label>Voxel axis
-                    <select value={axis} onChange={event => {
-                      const next = Number(event.target.value);
-                      setAxis(next);
-                      setIndex(Math.floor(result.shape[next] / 2));
-                    }}>
-                      {result.orientation.map((direction, dimension) =>
-                        <option key={dimension} value={dimension}>{dimension + 1} · toward {direction}</option>)}
-                    </select>
-                  </label>
-                  <label className="cv-slice">Slice {index + 1} / {result.shape[axis]}
-                    <input type="range" min={0} max={result.shape[axis] - 1} value={index}
-                      onChange={event => setIndex(Number(event.target.value))} />
-                  </label>
-                  <label className="cv-check"><input type="checkbox" checked={overlay}
-                    onChange={event => setOverlay(event.target.checked)} /> Overlay</label>
-                </div>
-              </> : <Surfaces url={jobUrl + '/surfaces'} />}
-              <div className="cv-labels" aria-label="Predicted label volumes">
-                {result.classes.map(label => <div key={label.code} title={label.name}>
-                  <span><i style={{ background: label.color }} /> {label.code}</span>
-                  <strong>{label.volume_ml.toFixed(2)} mL</strong>
-                </div>)}
-              </div>
-              <p className="cv-hint">Predicted volumes · {selected?.checkpoint}</p>
-            </> : <div className="cv-empty" role="status">
-              <ScanLine size={35} strokeWidth={1.2} />
-              <p>{busy ? (job?.status === 'queued' ? 'Waiting for the inference worker' : 'Processing the MRI volumes') : 'No prediction loaded'}</p>
-              <span>{busy ? 'Full-volume inference can take several minutes.' : 'Choose a model and run segmentation to inspect the mask.'}</span>
-            </div>}
-          </section>
+            <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-4 h-4 text-text-tertiary pointer-events-none" />
+          </div>
+          <button
+            type="button"
+            onClick={() => demoChoice && onDemoSelect(demoChoice)}
+            disabled={disabled || !demoChoice}
+            className="inline-flex items-center gap-1.5 text-sm font-medium px-3 py-2 rounded-lg
+              bg-brand-600 text-white hover:bg-brand-700 transition-colors
+              disabled:bg-surface-muted disabled:text-text-muted disabled:cursor-not-allowed"
+          >
+            <Play className="w-3.5 h-3.5" fill="currentColor" />
+            Run
+          </button>
         </div>
       </div>
-    </main>
+    </div>
+  );
+}
+
+function ProgressCard({
+  progress, caseId, isDone, error, uploadState,
+}: {
+  progress: JobProgressEvent | null;
+  caseId: string | null;
+  isDone: boolean;
+  error: string | null;
+  uploadState:
+    | 'idle' | 'reading' | 'uploading' | 'uploaded'
+    | 'starting' | 'running' | 'done' | 'failed';
+}) {
+  // 'starting' = backend has the job but no progress event yet. We show
+  // an indeterminate shimmer bar so the user keeps seeing motion.
+  const showStarting =
+    !error && !progress && (uploadState === 'starting' || uploadState === 'uploaded');
+  // Idle = no upload in flight, no result yet, no error.
+  const showIdle =
+    !error && !progress && !showStarting &&
+    uploadState !== 'reading' && uploadState !== 'uploading';
+  // While the user is still uploading (no job yet), keep the card quiet —
+  // the UploadCard owns the visuals during that phase.
+  const showUploadingPlaceholder =
+    !error && !progress && (uploadState === 'reading' || uploadState === 'uploading');
+
+  return (
+    <div className="bg-surface-card rounded-card border border-border-subtle shadow-sm hover:shadow-md transition-shadow p-6">
+      <div className="flex items-center gap-2 mb-4">
+        <div className="w-8 h-8 rounded-lg bg-brand-50 flex items-center justify-center">
+          <Activity className="w-4 h-4 text-brand-600" />
+        </div>
+        <h2 className="text-base font-semibold text-text-primary tracking-tight">
+          Analysis Progress
+        </h2>
+        {isDone && !error && (
+          <span className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-risk-minimal bg-emerald-50 px-2 py-0.5 rounded-full">
+            <CheckCircle2 className="w-3 h-3" />
+            Complete
+          </span>
+        )}
+      </div>
+
+      {showIdle && (
+        <div className="text-center py-10">
+          <div className="w-10 h-10 mx-auto rounded-full bg-surface-muted flex items-center justify-center mb-3">
+            <Loader2 className="w-4 h-4 text-text-muted" />
+          </div>
+          <p className="text-sm text-text-tertiary">Awaiting upload</p>
+        </div>
+      )}
+
+      {showUploadingPlaceholder && (
+        <div className="text-center py-10">
+          <div className="w-10 h-10 mx-auto rounded-full bg-brand-50 flex items-center justify-center mb-3">
+            <Loader2 className="w-4 h-4 text-brand-600 animate-spin" />
+          </div>
+          <p className="text-sm text-text-tertiary">
+            Receiving files…
+          </p>
+        </div>
+      )}
+
+      {showStarting && (
+        <div className="text-center py-8">
+          <div className="w-10 h-10 mx-auto rounded-full bg-brand-50 flex items-center justify-center mb-3">
+            <Loader2 className="w-4 h-4 text-brand-600 animate-spin" />
+          </div>
+          <p className="text-sm font-semibold text-text-primary">
+            Analysis starting…
+          </p>
+          <p className="text-xs text-text-tertiary mt-1">
+            Loading the selected checkpoint
+          </p>
+          <div className="mt-5 w-full h-2 bg-surface-muted rounded-full overflow-hidden relative">
+            {/* Indeterminate shimmer */}
+            <div
+              className="absolute inset-y-0 w-1/3 bg-gradient-to-r from-brand-500 to-brand-700 rounded-full"
+              style={{ animation: 'cv-indeterminate 1.4s ease-in-out infinite' }}
+            />
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="bg-red-50 border border-red-200 rounded-lg p-3 flex items-start gap-2">
+          <AlertCircle className="w-4 h-4 text-risk-high flex-shrink-0 mt-0.5" />
+          <div className="text-xs text-red-800 leading-relaxed">{error}</div>
+        </div>
+      )}
+
+      {progress && !error && (
+        <>
+          <div className="flex items-center justify-between mb-2">
+            <div className="flex flex-col min-w-0">
+              {caseId && (
+                <span className="text-xs font-medium text-text-tertiary truncate">
+                  {caseId}
+                </span>
+              )}
+              <span className="text-sm text-text-primary truncate">
+                {progress.message}
+              </span>
+            </div>
+            <span className="text-sm font-mono font-semibold text-brand-700 tabular-nums ml-3">
+              {progress.percent}%
+            </span>
+          </div>
+          <div className="w-full h-2 bg-surface-muted rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-brand-500 to-brand-700 rounded-full transition-all duration-300 ease-out"
+              style={{ width: `${progress.percent}%` }}
+            />
+          </div>
+
+          <div className="mt-5 grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-2 text-xs">
+            {STAGE_ORDER.map((stage) => {
+              const reached = STAGE_ORDER.indexOf(progress.stage) >= STAGE_ORDER.indexOf(stage);
+              const active = progress.stage === stage;
+              return (
+                <div key={stage} className="flex items-center gap-1.5">
+                  {reached && (!active || stage === 'done') ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-risk-minimal flex-shrink-0" />
+                  ) : active ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-brand-600 flex-shrink-0" />
+                  ) : (
+                    <div className="w-3.5 h-3.5 border-2 border-border-default rounded-full flex-shrink-0" />
+                  )}
+                  <span className={`capitalize ${active ? 'text-brand-700 font-medium' : reached ? 'text-text-secondary' : 'text-text-muted'}`}>
+                    {stage}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+    </div>
   );
 }

@@ -66,9 +66,16 @@ export function uploadCaseWithProgress(
   files: File[],
   onProgress?: (loaded: number, total: number) => void,
 ): Promise<CreateJobResponse> {
+  const form = new FormData();
+  for (const file of files) form.append('files', file);
+  return uploadFormWithProgress<CreateJobResponse>(form, onProgress);
+}
+
+export function uploadFormWithProgress<T>(
+  form: FormData,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<T> {
   return new Promise((resolve, reject) => {
-    const fd = new FormData();
-    for (const f of files) fd.append('files', f);
     const xhr = new XMLHttpRequest();
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total);
@@ -76,7 +83,7 @@ export function uploadCaseWithProgress(
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
-          resolve(JSON.parse(xhr.responseText) as CreateJobResponse);
+          resolve(JSON.parse(xhr.responseText) as T);
         } catch {
           reject(new Error('Failed to parse upload response'));
         }
@@ -94,7 +101,7 @@ export function uploadCaseWithProgress(
     xhr.onerror = () => reject(new Error('Network error during upload'));
     xhr.onabort = () => reject(new Error('Upload aborted'));
     xhr.open('POST', `${API_BASE}/upload`);
-    xhr.send(fd);
+    xhr.send(form);
   });
 }
 

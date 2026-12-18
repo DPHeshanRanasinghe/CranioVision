@@ -34,7 +34,7 @@ app = FastAPI(
     description=(
         "Local research prototype for five-label post-treatment glioma MRI segmentation."
     ),
-    version="2.0.0",
+    version="2.1.0",
 )
 
 # CORS — allow the Next.js frontend running on localhost:3000 (dev)
@@ -66,6 +66,6 @@ def health():
     return {
         "service": "cranovision-api",
         "status": "ok",
-        "version": "2.0.0",
+        "version": app.version,
         "docs_url": "/docs",
     }

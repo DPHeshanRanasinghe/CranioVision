@@ -77,11 +77,11 @@ MRI data, trained checkpoints, predictions, and executed private review artifact
 
 ## Project Status
 
-The local prototype runs three frozen development checkpoints with the corrected label schema. The research record remains under [research/](research/). The live application provides four-modality upload, Fold 0 inner-validation demos, native-space slices and 3D surfaces, predicted label volumes, and downloadable NIfTI masks.
+The original CranioVision dashboard now runs three frozen development checkpoints with the corrected label schema. It supports case-folder uploads, Fold 0 inner-validation demos, individual runs or comparison by switching predictions for the same case, native MRI slices, the interactive 3D viewer, and downloadable NIfTI masks and research PDFs. The research record remains under [research/](research/).
 
 ## Demo
 
-The [archived GIF](assets/demo-preview.gif) and [archived video](assets/demo.mp4) show the earlier ensemble and visualization interface. The current interface uses individual corrected checkpoints and native-space output. The earlier ensemble, atlas risk overlays, Grad-CAM and clinical PDF views are historical prototype features.
+The [archived GIF](assets/demo-preview.gif) and [archived video](assets/demo.mp4) show the earlier dashboard flow. They include the historical ensemble, atlas risk overlays, Grad-CAM and clinical PDF. The restored dashboard uses the corrected checkpoints, native-space output and a research PDF.
 
 ## Run locally
 
@@ -126,7 +126,9 @@ Start the frontend in another terminal.
 npm --prefix frontend run dev
 ```
 
-Open the [local prototype](http://localhost:3000). Select a model and an available demo case, or upload four co-registered `.nii` or `.nii.gz` files with the same case prefix and suffixes `-t1n`, `-t1c`, `-t2w` and `-t2f`. Use skull-stripped, co-registered inputs comparable to the development cohort. The interface shows the predicted mask and volumes. For known BraTS case names, the upload route rejects locked Fold 0 groups. A file name alone cannot establish the identity of an arbitrary upload.
+Open the [local dashboard](http://localhost:3000). Choose a model or enable **Compare all available models**. Select a demo case or drop a case folder containing four co-registered `.nii` or `.nii.gz` files with a shared prefix and the suffixes `-t1n`, `-t1c`, `-t2w` and `-t2f`. Use skull-stripped inputs comparable to the development cohort. An optional `-seg` file supplies a reference mask for single-case Dice scoring. The same input is used for all checkpoints in a comparison. Inference uses the MRI channels and reference scoring happens afterward. The upload route rejects recognized locked Fold 0 groups. A file name alone cannot establish the identity of an arbitrary upload.
+
+Click a completed model card to update the viewer, predicted compartment volumes, single-case reference scores, and download links. The foreground agreement statistic reports the share of voxels with identical class labels within the union of foreground predicted by two models. The research PDF records the selected checkpoint, predicted volumes and reference scores when available.
 
 The server binds to loopback in these commands. It has no user accounts. Uploaded inputs and predictions remain on disk under ignored `outputs/prototype_jobs/` or the directory set by `CRANIOVISION_JOB_DIR`. Job links last for the current backend process. Tiny predicted structures can be omitted from the 3D surface rendering and stay visible in the slice overlay, volumes and NIfTI output.
 
