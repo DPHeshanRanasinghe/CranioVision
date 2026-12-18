@@ -2,9 +2,9 @@ import type { Metadata } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'CranioVision — Clinical Brain Tumor Analysis',
+  title: 'CranioVision — Post-treatment MRI Segmentation',
   description:
-    'AI-assisted brain tumor segmentation, anatomical analysis, and clinical risk assessment.',
+    'Research prototype for multimodal post-treatment glioma MRI segmentation and visualization.',
 };
 
 export default function RootLayout({

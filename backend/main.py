@@ -3,7 +3,7 @@ CranioVision — FastAPI backend.
 
 Run locally:
     cd backend
-    uvicorn main:app --reload --host 0.0.0.0 --port 8000
+    uvicorn main:app --host 127.0.0.1 --port 8000
 
 API docs auto-generated at http://localhost:8000/docs
 """
@@ -27,16 +27,14 @@ if str(PROJECT_ROOT) not in sys.path:
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from api.routes import router
+from api.prototype import router
 
 app = FastAPI(
     title="CranioVision API",
     description=(
-        "Backend for the CranioVision clinical brain-tumor analysis platform. "
-        "Endpoints: upload a BraTS case folder, track progress, fetch results, "
-        "request lazy XAI, download the clinical PDF report."
+        "Local research prototype for five-label post-treatment glioma MRI segmentation."
     ),
-    version="1.0.0",
+    version="2.0.0",
 )
 
 # CORS — allow the Next.js frontend running on localhost:3000 (dev)
@@ -53,12 +51,6 @@ if prod_origin:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    # Any localhost port, not just 3000. Next.js silently falls back to 3001
-    # (or higher) when the port is taken, and /explain and /report deliberately
-    # bypass the dev proxy to hit this server directly — so a shifted port made
-    # their CORS preflight 400 while every proxied endpoint kept working. That
-    # failure looks like "the report button is broken", which is expensive to
-    # debug mid-demo.
     allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=True,
     allow_methods=["*"],
@@ -74,6 +66,6 @@ def health():
     return {
         "service": "cranovision-api",
         "status": "ok",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "docs_url": "/docs",
     }

@@ -9,7 +9,7 @@
 [![MONAI](https://img.shields.io/badge/MONAI-00A98F)](https://monai.io/)
 [![Status](https://img.shields.io/badge/Status-Ongoing%20Research-475569)](#project-status)
 
-[Current evaluation](#current-evaluation) · [Limitations](#limitations) · [Demo](#demo) · [Legacy setup](#legacy-prototype-setup)
+[Current evaluation](#current-evaluation) · [Limitations](#limitations) · [Demo](#demo) · [Run locally](#run-locally)
 
 </div>
 
@@ -43,6 +43,7 @@ All values below are **development results on the same 41-scan / eight-group Fol
 | nnU-Net v2 — reduced-budget 50-epoch pilot | Epoch 50 / 12,500 updates; best and final weights identical | **0.7461** |
 | nnU-Net v2 — second run, explicit seed 2026 | Epoch 50 / 12,500 updates; best and final weights identical | 0.7433 |
 | SwinUNETR — eight-view mirror TTA | Same frozen epoch-28 checkpoint; no retraining | 0.6451 |
+| SwinUNETR — CT self-supervised encoder initialization | Best epoch 32 / 3,776 updates; stopped after 42 epochs | 0.6455 |
 
 Epochs are displayed starting at 1. Epochs and update counts are not equivalent across pipelines: the Attention U-Net and SwinUNETR experiments use 118 updates per epoch with batch size 1; nnU-Net uses 250 with batch size 2. The nnU-Net runs are reduced-budget pilots, not the standard 1,000-epoch recipe.
 
@@ -52,7 +53,7 @@ Eight-view mirror TTA did not improve SwinUNETR's primary metric (0.6581 → 0.6
 
 ### Evidence and reproducibility
 
-The corrected five-class research pipeline and detailed reviews are on [`develop`](https://github.com/DPHeshanRanasinghe/CranioVision/tree/develop). The legacy application on `main` has not been established as a deployment of these research checkpoints.
+The corrected five-class research pipeline and its reviews are in [research/](research/). The local prototype uses the M3E Attention U-Net, original nnU-Net v2 pilot, and scratch SwinUNETR checkpoints listed above.
 
 The following links pin the reviewed documentation to research commit `fc8827eb029365395b8b30bc54dc617a6d3ada84`:
 
@@ -61,6 +62,8 @@ The following links pin the reviewed documentation to research commit `fc8827eb0
 - [nnU-Net seed-2026 stability review](https://github.com/DPHeshanRanasinghe/CranioVision/blob/fc8827eb029365395b8b30bc54dc617a6d3ada84/research/training/NNUNET_V2_FOLD0_SEED2026_STABILITY_REVIEW.md)
 - [SwinUNETR baseline review](https://github.com/DPHeshanRanasinghe/CranioVision/blob/fc8827eb029365395b8b30bc54dc617a6d3ada84/research/training/SWIN_UNETR_FOLD0_RESULTS_REVIEW.md)
 - [SwinUNETR mirror-TTA review](https://github.com/DPHeshanRanasinghe/CranioVision/blob/fc8827eb029365395b8b30bc54dc617a6d3ada84/research/training/SWIN_UNETR_FOLD0_MIRROR_TTA_RESULTS_REVIEW.md)
+
+[The CT encoder-transfer review](research/training/SWIN_UNETR_FOLD0_CT_SSL_INIT_RESULTS_REVIEW.md) documents the regional trade-offs behind keeping the scratch SwinUNETR as the reference.
 
 MRI data, trained checkpoints, predictions, and executed private review artifacts are not distributed in this repository. Historical claims such as **0.7929 Dice on 30 test cases**, legacy ensemble scores, and legacy label mappings are superseded and must not be cited as results of this corrected evaluation.
 
@@ -74,225 +77,58 @@ MRI data, trained checkpoints, predictions, and executed private review artifact
 
 ## Project Status
 
-The current focus is improving the research pipeline, evaluation methodology and segmentation experiments before locked outer-test evaluation. Visualization features from the earlier prototype are retained for exploration; their compatibility with the corrected pipeline and clinical utility have not been established here.
+The local prototype runs three frozen development checkpoints with the corrected label schema. The research record remains under [research/](research/). The live application provides four-modality upload, Fold 0 inner-validation demos, native-space slices and 3D surfaces, predicted label volumes, and downloadable NIfTI masks.
 
 ## Demo
 
-[![CranioVision demo preview](assets/demo-preview.gif)](assets/demo.mp4)
+The [archived GIF](assets/demo-preview.gif) and [archived video](assets/demo.mp4) show the earlier ensemble and visualization interface. The current interface uses individual corrected checkpoints and native-space output. The earlier ensemble, atlas risk overlays, Grad-CAM and clinical PDF views are historical prototype features.
 
-https://github.com/user-attachments/assets/5bd59055-36f9-4f7d-a35e-44a9899f52cf
+## Run locally
 
-The retained demo illustrates the earlier visualization prototype, including a legacy ensemble interface. It is not evidence for the corrected research evaluation.
+Use Python 3.11 or 3.12 and Node.js 20 or later. These commands use PowerShell from the repository root.
 
----
-
-<details>
-<summary>Legacy prototype setup and repository layout (historical implementation)</summary>
-
-The following setup describes the earlier software prototype, not the corrected evaluation pipeline. In particular, references to legacy DynUNet checkpoints, ensemble inference, demonstrations, or reports must not be interpreted as corrected nnU-Net v2 evaluation or clinical validation. Commands and assets have not been revalidated against the corrected pipeline.
-
-## Legacy prototype setup
-
-> Both `main` and `develop` carry the complete runnable tree, including
-> `src/` (ML pipeline), `backend/` (FastAPI), `frontend/` (Next.js), and `tests/`.
-> Use `main` for the shared baseline and `develop` for ongoing development.
-> The former `dev` branch has been merged into `develop` and retired.
-
-```bash
-git clone https://github.com/DPHeshanRanasinghe/CranioVision.git
-cd CranioVision
-```
-
-### What is *not* in the repository
-
-Three things the system needs cannot be committed. Get them before you start —
-each one fails only at the point of use, not at startup, so a missing asset
-looks like a broken feature rather than a missing file.
-
-| Asset | Path | How to get it | Size |
-|---|---|---|---|
-| Model checkpoints | `models/` | Not public — request from the maintainers, or train your own (see `src/cranovision/training/`) | ~455 MB |
-| BraTS 2024 cases | `data/raw/BraTS2024_small_dataset/<CASE_ID>/` | [BraTS 2024 on Synapse](https://www.synapse.org/brats2024) — registration and a data-use agreement are required | ~250 MB/case |
-| Atlas templates | `atlas_data/` | `python -m src.cranovision.atlas.download` | ~4 MB |
-
-`models/` must contain exactly these three files, named exactly:
-
-```
-models/attention_unet_best.pth
-models/swin_unetr_best.pth
-models/nnunet_best.pth
-```
-
-Each BraTS case folder must contain the four modalities, and optionally the
-ground-truth segmentation — supply `-seg` and the UI additionally reports Dice
-against it:
-
-```
-data/raw/BraTS2024_small_dataset/BraTS-GLI-02062-100/
-├── BraTS-GLI-02062-100-t1n.nii     required
-├── BraTS-GLI-02062-100-t1c.nii     required
-├── BraTS-GLI-02062-100-t2w.nii     required
-├── BraTS-GLI-02062-100-t2f.nii     required
-└── BraTS-GLI-02062-100-seg.nii     optional — enables "Dice vs GT"
-```
-
-Anything you drop in there is picked up automatically: `GET /demo-cases` scans
-the folder, so the dropdown in the UI needs no configuration.
-
-### Prerequisites
-
-- **Python 3.11**
-- **Node 18+**
-- **Docker Desktop** — only for the result cache; the system runs without it,
-  just slowly
-- A CUDA GPU is optional. Everything runs on CPU; a full analysis is ~9 minutes
-  on CPU versus ~2 minutes on a 4 GB GPU.
-
-### First-time setup — from the repo root
-
-```bash
+```powershell
 python -m venv .venv
-.venv/Scripts/pip install -r requirements.txt
-.venv/Scripts/pip install -r backend/requirements.txt
-.venv/Scripts/python -m src.cranovision.atlas.download
-cd frontend && npm ci && cd ..
+.venv/Scripts/python -m pip install -r requirements.txt -r backend/requirements.txt "monai==1.5.2" "nnunetv2==2.6.4" "numpy<2.4"
+npm --prefix frontend ci
 ```
 
-On Linux/macOS the venv binaries live in `.venv/bin/` rather than
-`.venv/Scripts/`.
+For an NVIDIA GPU, install the PyTorch build appropriate for your machine. Select CPU or CUDA explicitly. Full-volume CPU inference can take several minutes and uses multiple GB of RAM. SwinUNETR needs more GPU memory than the earlier Attention U-Net. The application processes one inference job at a time.
 
-Two dependencies are easy to miss and produce confusing failures if absent:
-`antspyx` (atlas registration — without it you get predictions but no
-anatomical labelling and no tumour meshes) and `reportlab` (PDF reports —
-without it `POST /jobs/{id}/report` fails). Both are in `requirements.txt`;
-`redis` is in `backend/requirements.txt`.
+### Configure the frozen artifacts
 
-Check the install found your data and device:
+Provide trusted local copies of the matching recovered artifacts. The API checks SHA-256 before deserializing any checkpoint.
 
-```bash
-.venv/Scripts/python -m src.cranovision.config
+| Environment variable | Artifact |
+| --- | --- |
+| `CRANIOVISION_ATTENTION_CHECKPOINT` | M3E `m3e_fold0_instancenorm_cew5_50ep/checkpoints/best.pt` |
+| `CRANIOVISION_NNUNET_FOLDER` | Original nnU-Net results directory `nnUNetTrainer_50epochs_SaveEveryEpoch__nnUNetPlans__3d_fullres`, containing `plans.json`, `dataset.json`, and `fold_0/checkpoint_best.pth` |
+| `CRANIOVISION_SWIN_CHECKPOINT` | Scratch `swin_unetr_fold0_baseline/checkpoints/best.pt`, displayed epoch 28 |
+| `CRANIOVISION_DATA_DIR` | Optional BraTS subset root, with one directory per case |
+| `CRANIOVISION_DEVICE` | `cpu` by default. Set `cuda:0` for a suitable GPU. |
+
+The [checkpoint registry](backend/services/corrected_inference.py) lists the expected hashes. Missing artifacts appear as unavailable in the model selector. The nnU-Net adapter installs the original custom trainer into the active Python environment, which must be writable.
+
+Start the backend in the terminal where the artifact paths are set.
+
+```powershell
+$env:CRANIOVISION_ATTENTION_CHECKPOINT = "D:\artifacts\m3e\best.pt"
+$env:CRANIOVISION_NNUNET_FOLDER = "D:\artifacts\nnunet-original"
+$env:CRANIOVISION_SWIN_CHECKPOINT = "D:\artifacts\swin-scratch\best.pt"
+$env:CRANIOVISION_DATA_DIR = "D:\data\BraTS2024_small_dataset"
+$env:CRANIOVISION_DEVICE = "cpu"
+.venv/Scripts/python -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
-### Start it up — three terminals
+Start the frontend in another terminal.
 
-```bash
-cd backend && docker compose up -d
-docker compose ps
+```powershell
+npm --prefix frontend run dev
 ```
 
-```bash
-cd backend
-uvicorn main:app --reload --reload-dir . --reload-dir ../src --port 8000
-```
+Open the [local prototype](http://localhost:3000). Select a model and an available demo case, or upload four co-registered `.nii` or `.nii.gz` files with the same case prefix and suffixes `-t1n`, `-t1c`, `-t2w` and `-t2f`. Use skull-stripped, co-registered inputs comparable to the development cohort. The interface shows the predicted mask and volumes. For known BraTS case names, the upload route rejects locked Fold 0 groups. A file name alone cannot establish the identity of an arbitrary upload.
 
-```bash
-cd frontend && npm run dev
-```
-
-Start Redis first so the backend connects to it on boot, and wait for
-`docker compose ps` to report **healthy** before starting the backend.
-
-Open <http://localhost:3000>. Confirm the backend found everything:
-
-```bash
-curl http://localhost:8000/cache/status
-curl http://localhost:8000/demo-cases
-```
-
-The first should report `"reachable": true`, the second should list your case
-folders.
-
-`--reload-dir ../src` is not optional if you intend to edit the pipeline:
-uvicorn watches only its own directory by default, so changes under `src/`
-silently have no effect.
-
-### Warm the cache before a demo
-
-A cold analysis is ~9 minutes on CPU; a cached replay is ~3 seconds. Warm every
-demo case once, ahead of time:
-
-```bash
-cd backend
-python scripts/warm_demo_cache.py
-```
-
-`--cases <CASE_ID>` warms one case; `--force` re-warms from scratch.
-
-Warm through this script rather than by clicking in the UI: it runs analysis →
-Grad-CAM → report in that order, so a case comes out fully warm. A case warmed
-without Grad-CAM pays ~150 s the first time someone clicks XAI or Report.
-
-### Cache management
-
-| Goal | Command |
-|---|---|
-| What is cached | `curl http://localhost:8000/cache/status` |
-| Drop all cached cases | `curl -X POST http://localhost:8000/cache/flush` |
-| Same, from the container | `docker exec craniovision-cache redis-cli FLUSHALL` |
-| Stop the cache, **keep** data | `cd backend && docker compose down` |
-| Stop and **destroy** data | `cd backend && docker compose down -v` |
-| Run without the cache | `DEMO_CACHE=0 uvicorn main:app --port 8000` |
-
-The cache lives on a named Docker volume, so `docker compose down` — or a
-Docker restart — **keeps** your warmed cases. Use `down -v` when you actually
-want them gone. Cache keys are a SHA-256 of the input scan bytes, so a renamed
-case still hits, and a folder reused with different scans misses rather than
-serving the previous patient's result.
-
-**Flush after changing report or pipeline code** — otherwise you will be served
-the PDF generated by the old code.
-
-### Running the tests
-
-```bash
-.venv/Scripts/python -m pytest tests/ -v
-```
-
-The inference tests need the checkpoints present.
-
-### Troubleshooting
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| `RuntimeError: No model checkpoints found` | `models/` empty | Place the three `.pth` files there, named exactly as above |
-| `/demo-cases` returns an empty list | No case folders, or modality files misnamed | Each case folder needs all four `-t1n/-t1c/-t2w/-t2f` volumes |
-| `ModuleNotFoundError: ants` / `reportlab` / `redis` | Deps not installed, or only the root requirements were | Re-run both `pip install -r` lines |
-| Predictions appear but no anatomy and no 3D tumour | `antspyx` missing, or `atlas_data/` empty | Install `antspyx`; run the atlas download module |
-| Report button fails, `OPTIONS ... 400` in the log | Frontend on a port the backend does not allow | Any `localhost` port is accepted now; check nothing else occupies 3000 so you know which port you are on |
-| Every run takes ~9 min | Redis unreachable, or case not warmed | Check `/cache/status`; look for `[demo-cache]` lines in the backend log |
-| `cache/status` shows `count: 0` after warming | Backend was started before Redis | Restart the backend |
-| Job disappears mid-run | `--reload` restarted the server on a file save | Do not edit backend source while a job is running |
-| Code changes to `src/cranovision/` have no effect | `--reload` only watches its own directory by default | Start with `--reload-dir . --reload-dir ../src`, or restart the backend |
-| Changes still have no effect after restarting | An **orphaned uvicorn worker** is still holding port 8000 and answering requests | List the PIDs listening on 8000; if more than one, kill each and confirm the port is free before starting one server |
-
----
-
-## Legacy prototype repository layout
-
-```
-CranioVision/
-├── src/cranovision/     ML pipeline
-│   ├── config.py        Single source of truth: paths, labels, device
-│   ├── data/            BraTS scanning/splitting + MONAI transforms
-│   ├── models/          Attention U-Net, SwinUNETR, DynUNet factories
-│   ├── training/        Train loop and metrics
-│   ├── inference/       Prediction, ensemble, Grad-CAM, MC-dropout
-│   ├── atlas/           ANTs to MNI152, Harvard-Oxford, eloquent cortex
-│   ├── reporting/       Clinical PDF generation
-│   ├── analysis/        Research measurement scripts (not in the product path)
-│   └── pipeline.py      The orchestrator everything else hangs off
-├── backend/             FastAPI server + Redis demo cache  -> backend/README.md
-├── frontend/            Next.js dashboard                  -> frontend/README.md
-├── research/            Validation study, evidence review, decision log
-├── tests/               Pytest suite
-├── data/  models/  atlas_data/  outputs/    (untracked — see above)
-```
-
-The layout above describes the earlier prototype, including legacy ensemble and visualization code; it is not a specification of the corrected evaluation pipeline.
-
----
-
-</details>
+The server binds to loopback in these commands. It has no user accounts. Uploaded inputs and predictions remain on disk under ignored `outputs/prototype_jobs/` or the directory set by `CRANIOVISION_JOB_DIR`. Job links last for the current backend process. Tiny predicted structures can be omitted from the 3D surface rendering and stay visible in the slice overlay, volumes and NIfTI output.
 
 ## Tools Used
 
@@ -301,11 +137,9 @@ The layout above describes the earlier prototype, including legacy ensemble and 
 | Deep learning | PyTorch; environment versions recorded separately for each experiment |
 | Medical imaging primitives | MONAI; SwinUNETR experiments pin 1.5.2 |
 | Volume IO | nibabel, SimpleITK |
-| Atlas registration | ANTs (antspyx) |
-| Visualization | matplotlib, Plotly (Mesh3d), scikit-image, Three.js |
+| Visualization | matplotlib, Plotly (Mesh3d), scikit-image |
 | Frontend | Next.js 14, React 18, TypeScript, Tailwind CSS |
-| Backend | FastAPI, Pydantic, Server-Sent Events |
-| Reporting | reportlab |
+| Backend | FastAPI, Pydantic, Pillow |
 | Testing | pytest |
 | Version control | Git + GitHub (multi-branch workflow) |
 | Compute | Local GTX 1650 (dev), Kaggle T4 (training) |
@@ -340,4 +174,3 @@ Sri Lanka
 This repository is shared for **academic research and portfolio review purposes**. It is not licensed for clinical deployment, commercial use, or direct redistribution. Clinical deployment requires additional validation, regulatory approval, and a formal licensing arrangement with the author.
 
 For research collaboration or licensing inquiries, please contact the author through institutional channels.
-
