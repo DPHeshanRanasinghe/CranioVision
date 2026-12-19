@@ -359,14 +359,37 @@ def report(job_id: str):
     })
 
 
+def completed_predictions(run_id: str):
+    with lock:
+        return [
+            (key, item["model"]) for key, item in jobs.items()
+            if item["batch_id"] == run_id and item["status"] == "completed"
+        ]
+
+
+@router.get("/runs/{run_id}/agreement")
+def run_agreement(run_id: str):
+    peers = completed_predictions(run_id)
+    if len(peers) < 2:
+        raise HTTPException(409, "At least two predictions must finish.")
+    base = np.asarray(nib.load(OUTPUT / peers[0][0] / "prediction.nii.gz").dataobj)
+    foreground = base > 0
+    unanimous = np.ones(base.shape, dtype=bool)
+    for job_id, _ in peers[1:]:
+        labels = np.asarray(nib.load(OUTPUT / job_id / "prediction.nii.gz").dataobj)
+        foreground |= labels > 0
+        unanimous &= labels == base
+    return {
+        "model_count": len(peers),
+        "whole_volume_agreement": float(unanimous.mean()),
+        "foreground_agreement": float(unanimous[foreground].mean()) if foreground.any() else None,
+    }
+
+
 @router.get("/jobs/{job_id}/agreement")
 def agreement(job_id: str):
     job = get_job(job_id, completed=True)
-    with lock:
-        peers = [
-            (key, item["model"]) for key, item in jobs.items()
-            if item["batch_id"] == job["batch_id"] and item["status"] == "completed"
-        ]
+    peers = completed_predictions(job["batch_id"])
     prediction = np.asarray(nib.load(OUTPUT / job_id / "prediction.nii.gz").dataobj)
     rows = []
     for key, model in peers:
@@ -382,7 +405,8 @@ def agreement(job_id: str):
 
 
 @router.get("/jobs/{job_id}/slice")
-def slice_png(job_id: str, axis: int, index: int, overlay: bool = True, opacity: float = 0.65):
+def slice_png(job_id: str, axis: int, index: int, overlay: bool = True, opacity: float = 0.65,
+              disagreement: bool = False):
     job = get_job(job_id, completed=True)
     if axis not in (0, 1, 2) or not 0 <= index < job["result"]["shape"][axis]:
         raise HTTPException(422, "Slice index is outside the source grid.")
@@ -398,7 +422,19 @@ def slice_png(job_id: str, axis: int, index: int, overlay: bool = True, opacity:
     gray = np.clip((plane - low) / max(high - low, 1e-6), 0, 1) * 255
     gray[plane == 0] = 0
     pixels = np.repeat(gray[..., None], 3, axis=2)
-    if overlay:
+    if disagreement:
+        peers = completed_predictions(job["batch_id"])
+        if len(peers) < 2:
+            raise HTTPException(409, "At least two predictions must finish.")
+        labels = np.asarray(nib.load(OUTPUT / job_id / "prediction.nii.gz").dataobj[selection])
+        difference = np.zeros(labels.shape, dtype=bool)
+        for peer, _ in peers:
+            if peer != job_id:
+                other = np.asarray(nib.load(OUTPUT / peer / "prediction.nii.gz").dataobj[selection])
+                difference |= labels != other
+        region = np.rot90(difference)
+        pixels[region] = pixels[region] * (1 - opacity) + np.array([244, 114, 182]) * opacity
+    elif overlay:
         mask = nib.load(OUTPUT / job_id / "prediction.nii.gz")
         labels = np.rot90(np.asarray(mask.dataobj[selection]))
         for entry in job["result"]["classes"]:

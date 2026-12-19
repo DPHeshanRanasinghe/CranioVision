@@ -83,6 +83,15 @@ def test_dashboard_comparison_upload_reports_and_locked_case(tmp_path, monkeypat
             {"model": "nnunet", "foreground_agreement": 124 / 125},
             {"model": "swin_unetr", "foreground_agreement": 1},
         ]
+        aggregate = client.get(f"/runs/{chosen}/agreement").json()
+        assert aggregate["model_count"] == 3
+        assert aggregate["foreground_agreement"] == 124 / 125
+        assert aggregate["whole_volume_agreement"] == 1 - 1 / mri.size
+        differences = client.get(f"/jobs/{chosen}/slice", params={"axis": 2, "index": 3, "disagreement": True})
+        assert differences.headers["content-type"] == "image/png"
+        assert differences.content != client.get(
+            f"/jobs/{chosen}/slice", params={"axis": 2, "index": 3, "overlay": False},
+        ).content
 
         single = client.post("/upload", data={"model": "attention_unet"}, files=volumes("Single")).json()
         run_id = single["id"]

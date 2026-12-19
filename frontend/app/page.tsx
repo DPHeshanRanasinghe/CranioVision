@@ -32,6 +32,7 @@ type Job = {
 type Batch = { id: string; jobs: { id: string; model: CorrectedModel }[] };
 type UploadState = 'idle' | 'reading' | 'uploading' | 'starting' | 'running' | 'done' | 'failed';
 type Agreement = { model: CorrectedModel; foreground_agreement: number | null };
+type RunAgreement = { model_count: number; whole_volume_agreement: number; foreground_agreement: number | null };
 
 const CARD = 'bg-surface-card rounded-card border border-border-subtle shadow-sm';
 const CONTROL = 'border border-border-default rounded-lg px-2.5 py-1.5 text-sm bg-surface-card text-text-secondary';
@@ -129,6 +130,7 @@ export default function HomePage() {
 
   const available = models.filter(item => item.available);
   const jobsList = batch?.jobs ?? [];
+  const completed = jobsList.filter(({ id }) => jobs[id]?.status === 'completed').length;
   const busy = adding.length > 0 || ['reading', 'uploading', 'starting', 'running'].includes(uploadState);
   const currentId = jobsList.find(item => item.model === selected)?.id;
   const current = currentId ? jobs[currentId] : undefined;
@@ -295,12 +297,12 @@ export default function HomePage() {
         {current?.result && currentModel && batch && currentId && <>
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="lg:col-span-2">
-              <ViewerPanel jobId={currentId} caseKey={batch.id} model={currentModel} result={current.result} />
+              <ViewerPanel jobId={currentId} caseKey={batch.id} model={currentModel} result={current.result} completed={completed} />
             </div>
             <MetricsPanel result={current.result} model={currentModel} caseId={current.case_id} guide={guide} />
           </div>
           <ReferencePanel result={current.result} guide={guide} />
-          <ResearchActions key={currentId} jobId={currentId} completed={jobsList.filter(({ id }) => jobs[id]?.status === 'completed').length}
+          <ResearchActions key={currentId} jobId={currentId} runId={batch.id} completed={completed}
             models={models} />
         </>}
         {guide && <MeasurementGuide guide={guide} />}
@@ -375,10 +377,10 @@ function PredictionPicker({ batch, jobs, models, selected, adding, onSelect }: {
   </section>;
 }
 
-function ViewerPanel({ jobId, caseKey, model, result }: {
-  jobId: string; caseKey: string; model: Model; result: Result;
+function ViewerPanel({ jobId, caseKey, model, result, completed }: {
+  jobId: string; caseKey: string; model: Model; result: Result; completed: number;
 }) {
-  const [view, setView] = useState<'3d' | 'slice'>('3d');
+  const [view, setView] = useState<'3d' | 'slice' | 'difference'>('3d');
   const [show, setShow] = useState(true);
   const [opacity, setOpacity] = useState(0.65);
   const [axis, setAxis] = useState(2);
@@ -401,14 +403,17 @@ function ViewerPanel({ jobId, caseKey, model, result }: {
           aria-pressed={view === '3d'} onClick={() => setView('3d')}>Patient 3D</button>
         <button type="button" className={CONTROL + ' inline-flex items-center gap-1.5'} aria-pressed={view === 'slice'}
           onClick={() => setView('slice')}><ScanLine className="w-3.5 h-3.5" /> MRI slices</button>
+        {completed >= 2 && <button type="button"
+          className={CONTROL + (view === 'difference' ? ' bg-pink-50 border-pink-300 text-pink-800' : '')}
+          aria-pressed={view === 'difference'} onClick={() => setView('difference')}>Model differences</button>}
         {view === '3d' && <button type="button" className={CONTROL + ' inline-flex items-center gap-1.5 capitalize'}
           onClick={() => setViewMode(viewMode === 'radiological' ? 'anatomical' : 'radiological')}>
           <Eye className="w-3.5 h-3.5" /> {viewMode}
         </button>}
-        <label className={CONTROL + ' inline-flex items-center gap-1.5'}>
+        {view !== 'difference' && <label className={CONTROL + ' inline-flex items-center gap-1.5'}>
           <input type="checkbox" className="accent-brand-600" checked={show} onChange={event => setShow(event.target.checked)} />
           Segmentation
-        </label>
+        </label>}
       </div>
     </div>
     <div className="h-[440px] sm:h-[500px] relative bg-slate-800">
@@ -416,23 +421,25 @@ function ViewerPanel({ jobId, caseKey, model, result }: {
         showSegmentation={show} showHeatmap={false} segmentationOpacity={opacity} heatmapOpacity={0}
         viewMode={viewMode} viewSpace="native" /> :
         // eslint-disable-next-line @next/next/no-img-element
-        <img className="w-full h-full object-contain" src={`/api/jobs/${jobId}/slice?axis=${axis}&index=${index}&overlay=${show}&opacity=${opacity}`}
-          alt="Native T1c MRI slice with optional segmentation overlay" />}
+        <img className="w-full h-full object-contain" src={`/api/jobs/${jobId}/slice?axis=${axis}&index=${index}&overlay=${show}&opacity=${opacity}&disagreement=${view === 'difference'}&models=${completed}`}
+          alt={view === 'difference' ? 'Native MRI slice highlighting disagreement between models' : 'Native T1c MRI slice with optional segmentation overlay'} />}
     </div>
     <div className="px-5 py-2.5 border-b border-border-subtle bg-surface-card-hover flex flex-wrap items-center justify-between gap-3">
       <div className="flex flex-wrap items-center gap-3 text-xs text-text-secondary">
-        {result.classes.map(label => <span key={label.code} className="flex items-center gap-1.5">
+        {view === 'difference' ? <span className="flex items-center gap-2 text-pink-900">
+          <i className="w-3 h-3 rounded-sm bg-pink-400" /> Pink shows where the {completed} completed models assign different labels.
+        </span> : result.classes.map(label => <span key={label.code} className="flex items-center gap-1.5">
           <i className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: label.color }} />{label.name} ({label.code})
         </span>)}
       </div>
       <span className="text-xs text-text-tertiary">Native MRI space</span>
     </div>
     <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3">
-      <label className="flex items-center gap-2 text-xs font-medium">Segmentation opacity
-        <input type="range" min={0} max={1} step={0.05} value={opacity} disabled={!show}
+      <label className="flex items-center gap-2 text-xs font-medium">{view === 'difference' ? 'Highlight opacity' : 'Segmentation opacity'}
+        <input type="range" min={0} max={1} step={0.05} value={opacity} disabled={view !== 'difference' && !show}
           className="accent-brand-600 w-24" onChange={event => setOpacity(Number(event.target.value))} />
       </label>
-      {view === 'slice' && <>
+      {view !== '3d' && <>
         <label className="flex items-center gap-2 text-xs font-medium">Voxel axis
           <select className={CONTROL} value={axis} onChange={event => { setAxis(Number(event.target.value)); setSlice(null); }}>
             {result.orientation.map((direction, dimension) => <option key={dimension} value={dimension}>{dimension + 1} · {direction}</option>)}
@@ -470,7 +477,9 @@ function MetricsPanel({ result, model, caseId, guide }: { result: Result; model:
     <p className="text-xs text-text-tertiary">Combined regions exclude the resection cavity. 1 mL equals 1 cm³.</p>
     <dl className="divide-y divide-border-subtle">
       {result.classes.map(label => <div key={label.code} className="flex items-start justify-between gap-2 py-2.5">
-        <dt className="text-xs"><span className="font-semibold">{label.name} ({label.code})</span>
+        <dt className="text-xs"><span className="font-semibold flex items-start gap-2">
+          <i className="w-2.5 h-2.5 mt-0.5 shrink-0 rounded-full" style={{ backgroundColor: label.color }} />
+          {label.name} ({label.code})</span>
           {guide?.regions[label.code] && <span className="block mt-1 text-text-tertiary">{guide.regions[label.code][1]}</span>}
         </dt>
         <dd className="text-sm font-mono tabular-nums whitespace-nowrap">{label.volume_ml.toFixed(2)} mL</dd>
@@ -522,29 +531,42 @@ function MeasurementGuide({ guide }: { guide: Guide }) {
   </section>;
 }
 
-function ResearchActions({ jobId, completed, models }: { jobId: string; completed: number; models: Model[] }) {
+function ResearchActions({ jobId, runId, completed, models }: { jobId: string; runId: string; completed: number; models: Model[] }) {
   const [rows, setRows] = useState<Agreement[]>([]);
+  const [summary, setSummary] = useState<RunAgreement>();
+  const [agreementError, setAgreementError] = useState(false);
   useEffect(() => {
     let active = true;
     if (completed < 2) {
       setRows([]);
       return;
     }
-    api<Agreement[]>('/jobs/' + jobId + '/agreement').then(result => {
-      if (active) setRows(result);
-    }).catch(() => { if (active) setRows([]); });
+    Promise.all([api<Agreement[]>('/jobs/' + jobId + '/agreement'),
+      api<RunAgreement>('/runs/' + runId + '/agreement')]).then(([pairs, agreement]) => {
+      if (active) { setRows(pairs); setSummary(agreement); }
+    }).catch(() => { if (active) { setRows([]); setSummary(undefined); setAgreementError(true); } });
     return () => { active = false; };
-  }, [jobId, completed]);
-  return <section className="rounded-card p-5 sm:p-6 text-white flex flex-wrap justify-between gap-5"
-    style={{ background: 'linear-gradient(130deg, #1D4ED8 0%, #003366 100%)' }}>
+  }, [jobId, runId, completed]);
+  return <section className="rounded-card p-5 sm:p-7 text-white grid gap-6 lg:grid-cols-[minmax(180px,1fr)_minmax(0,1.6fr)_auto]"
+    style={{ background: 'linear-gradient(135deg, #003366 0%, #1E3A8A 60%, #1D4ED8 100%)' }}>
     <div>
-      <h2 className="font-semibold text-base">Research Outputs</h2>
+      <h2 className="font-semibold text-base">Model Agreement</h2>
+      {summary && <dl className="mt-3 space-y-3">
+        <div><dt className="text-sm text-blue-100">Predicted regions</dt>
+          <dd className="text-3xl font-bold tabular-nums">{summary.foreground_agreement === null ? 'All masks empty' : `${(summary.foreground_agreement * 100).toFixed(1)}%`}</dd></div>
+        <div className="border-t border-white/20 pt-2"><dt className="text-sm text-blue-100">Whole scan (includes background)</dt>
+          <dd className="text-xl font-semibold tabular-nums">{(summary.whole_volume_agreement * 100).toFixed(2)}%</dd></div>
+      </dl>}
+    </div>
+    <div>
+      {summary && <p className="text-sm text-blue-50">Share of voxels assigned the same label by all {summary.model_count} completed models. Use <strong>Model differences</strong> in the viewer to locate disagreements on the MRI.</p>}
       {rows.length > 0 ? <dl className="mt-2 space-y-1">
         {rows.map(row => <div key={row.model} className="flex flex-wrap gap-2 text-sm">
           <dt>{models.find(item => item.id === row.model)?.name ?? row.model} · foreground label agreement</dt>
           <dd className="font-mono">{row.foreground_agreement === null ? 'Both masks empty' : `${(100 * row.foreground_agreement).toFixed(1)}%`}</dd>
         </div>)}
-      </dl> : <p className="mt-2 text-sm text-white/90">Run multiple checkpoints to compare their foreground labels.</p>}
+      </dl> : <p className="mt-2 text-sm text-white/90">{completed < 2 ? 'Run multiple models to compare their predictions.' :
+        agreementError ? 'Model agreement is unavailable.' : 'Loading model agreement…'}</p>}
       <p className="mt-3 text-xs text-white/90 flex items-center gap-1.5">
         <Info className="w-3.5 h-3.5 shrink-0" /> Atlas risk maps and Grad-CAM are unavailable for these checkpoints.
       </p>
