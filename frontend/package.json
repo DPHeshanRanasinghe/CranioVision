@@ -3,7 +3,10 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
+    "prepare-pdf-worker": "node scripts/prepare-pdf-worker.cjs",
+    "predev": "npm run prepare-pdf-worker",
     "dev": "next dev",
+    "prebuild": "npm run prepare-pdf-worker",
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
@@ -18,6 +21,7 @@
     "clsx": "^2.1.1",
     "lucide-react": "^0.468.0",
     "next": "^14.2.18",
+    "pdfjs-dist": "4.10.38",
     "plotly.js-dist-min": "^3.5.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

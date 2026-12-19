@@ -58,6 +58,10 @@ interface ViewerProps {
   // patient. 'native' = the patient's own brain shape/size and real tumor
   // mass-effect. Backed by entirely separate mesh sets — see lib/api.ts.
   viewSpace?: MeshSpace;
+  /** Optional clinical display names for segmentation codes (e.g., { ET: 'Enhancing tissue (ET)' }). */
+  classLabels?: Record<string, string>;
+  /** Optional per-compartment visibility map (true = hidden) so radiologists can isolate regions in 3D. */
+  hiddenClasses?: Record<string, boolean>;
 }
 
 // Color tokens for L / R labels — match Tailwind red-500 / blue-500 used in
@@ -73,8 +77,8 @@ const CLASS_COLORS: Record<string, string> = {
 };
 
 const BRAIN_SHELL_COLOR   = '#E5E7EB';
-const BRAIN_SHELL_OPACITY = 0.10;
-const SCENE_BG            = '#1f2937';
+const BRAIN_SHELL_OPACITY = 0.11;
+const SCENE_BG            = '#0d1420';
 
 interface MeshManifest {
   model: string;
@@ -137,6 +141,8 @@ export function PlotlyBrainViewer({
   xaiAvailable = false,
   viewMode = 'radiological',
   viewSpace = 'atlas',
+  classLabels,
+  hiddenClasses,
 }: ViewerProps) {
   const [manifest, setManifest] = useState<MeshManifest | null>(null);
   const [brainMesh, setBrainMesh] = useState<MeshJson | null>(null);
@@ -376,7 +382,9 @@ export function PlotlyBrainViewer({
     // tweened to 0.3 by the parent), and the magma heatmap rides on top.
     if (showSegmentation) {
       for (const cls of Object.keys(classMeshes)) {
+        if (hiddenClasses?.[cls]) continue;
         const m = classMeshes[cls];
+        const displayName = classLabels?.[cls] ?? cls;
         out.push({
           type: 'mesh3d',
           x: m.x, y: m.y, z: m.z,
@@ -384,10 +392,11 @@ export function PlotlyBrainViewer({
           color: manifest?.colors?.[cls] ?? CLASS_COLORS[cls] ?? '#cccccc',
           opacity: segmentationOpacity,
           flatshading: false,
-          lighting: { ambient: 0.7, diffuse: 0.6, specular: 0.15, roughness: 0.5 },
+          lighting: { ambient: 0.72, diffuse: 0.62, specular: 0.15, roughness: 0.48 },
           lightposition: { x: 200, y: 250, z: 300 },
           showscale: false,
-          name: cls,
+          name: displayName,
+          hovertemplate: `<b>${displayName}</b><extra></extra>`,
         });
       }
     }
@@ -425,6 +434,7 @@ export function PlotlyBrainViewer({
     brainMesh, classMeshes, heatmapMesh,
     showSegmentation, showHeatmap, xaiAvailable,
     segmentationOpacity, heatmapOpacity, manifest,
+    classLabels, hiddenClasses,
   ]);
 
   // Camera target = brain centre (from manifest bounds), so the user opens
@@ -531,7 +541,10 @@ export function PlotlyBrainViewer({
   return (
     <div
       ref={containerRef}
-      className="relative w-full h-full bg-slate-800 rounded-lg overflow-hidden"
+      className="relative w-full h-full overflow-hidden"
+      style={{
+        background: 'radial-gradient(ellipse at center, #141d2e 0%, #090e17 100%)',
+      }}
     >
       <Plot
         key={correctedCaseKey ? loadedJob ?? 'loading' : undefined}
@@ -542,32 +555,45 @@ export function PlotlyBrainViewer({
         useResizeHandler
       />
 
-      {/* Class legend — top-left */}
-      <div className="absolute top-3 left-3 bg-slate-900/55 backdrop-blur-sm border border-white/10 rounded-md px-3 py-2 text-[11px] text-slate-100 space-y-1 pointer-events-none">
-        <div className="font-semibold text-white">Legend</div>
-        {manifest?.available_classes.map((cls) => (
-          <div key={cls} className="flex items-center gap-2">
-            <span
-              className="inline-block w-3 h-3 rounded-sm"
-              style={{ backgroundColor: manifest?.colors?.[cls] ?? CLASS_COLORS[cls] ?? '#cccccc' }}
-            />
-            <span className="capitalize">{cls}</span>
-          </div>
-        ))}
+      {/* In-canvas 3D surface HUD legend — top-left */}
+      <div className="absolute top-3 left-3 bg-slate-950/75 backdrop-blur-md border border-white/15 rounded-lg px-3 py-2 text-[11px] text-slate-100 space-y-1 pointer-events-none shadow-lg">
+        <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+          3D Compartments
+        </div>
+        {manifest?.available_classes.map((cls) => {
+          const isHidden = Boolean(hiddenClasses?.[cls]);
+          return (
+            <div key={cls} className={`flex items-center gap-2 ${isHidden ? 'opacity-40 line-through' : ''}`}>
+              <span
+                className="inline-block w-2.5 h-2.5 rounded-sm ring-1 ring-white/30 shrink-0"
+                style={{ backgroundColor: manifest?.colors?.[cls] ?? CLASS_COLORS[cls] ?? '#cccccc' }}
+              />
+              <span>{classLabels?.[cls] ?? cls}</span>
+            </div>
+          );
+        })}
+        {manifest && manifest.available_classes.length === 0 && !error && (
+          <div className="text-slate-300">No foreground surfaces predicted</div>
+        )}
         {!manifest && !error && (
-          <div className="text-slate-300">Loading meshes…</div>
+          <div className="text-slate-300">Loading 3D meshes…</div>
         )}
         {error && (
           <div className="text-amber-300 max-w-xs">{error}</div>
         )}
       </div>
 
-      <div className="absolute bottom-3 left-3 text-[10px] text-slate-300/80 pointer-events-none">
+      <div className="absolute bottom-3 left-3 bg-slate-950/60 backdrop-blur-sm border border-white/10 rounded px-2 py-1 text-[10px] text-slate-300 pointer-events-none">
         Drag to rotate · Scroll to zoom · Right-click to pan
       </div>
       {correctedCaseKey && loadedJob !== jobId && (
-        <div role="status" className="absolute inset-0 grid place-items-center bg-slate-800 text-sm text-slate-200">
-          Loading native-space surfaces…
+        <div
+          role="status"
+          className="absolute inset-0 grid place-items-center bg-slate-950/75 backdrop-blur-[2px] text-sm text-slate-100"
+        >
+          <span className="px-4 py-2 rounded-lg bg-slate-900/90 border border-white/15 shadow-lg">
+            Loading native-space 3D surfaces…
+          </span>
         </div>
       )}
     </div>

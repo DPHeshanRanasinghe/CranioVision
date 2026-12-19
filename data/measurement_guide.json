@@ -1,24 +1,24 @@
 {
   "regions": {
-    "ET": ["Enhancing tissue", "Tissue that appears brighter after contrast on the T1 MRI."],
-    "TC": ["Tumor core", "The combined enhancing tissue and non-enhancing core. Excludes the surgical cavity."],
-    "WT": ["Whole tumor region", "The combined core and surrounding FLAIR signal change. Excludes the surgical cavity."],
-    "RC": ["Resection cavity", "The space left after tissue was surgically removed."],
-    "NETC": ["Non-enhancing tumor core", "The part of the core that does not brighten after contrast."],
-    "SNFH": ["Surrounding non-enhancing FLAIR hyperintensity", "Bright signal around the core or cavity on FLAIR MRI. It can include swelling, infiltrating tissue, or treatment-related change."]
+    "ET": ["Enhancing tissue", "Tissue that appears brighter after contrast on the post-contrast T1 (T1c) MRI."],
+    "TC": ["Tumor core", "Combined enhancing tissue and non-enhancing tumor core (NETC + ET). Excludes the resection cavity."],
+    "WT": ["Whole tumor region", "Combined tumor core and surrounding FLAIR signal change (NETC + SNFH + ET). Excludes the resection cavity."],
+    "RC": ["Resection cavity", "Space left after tissue was surgically removed."],
+    "NETC": ["Non-enhancing tumor core", "Part of the tumor core (necrotic or cystic tissue) that does not brighten after contrast."],
+    "SNFH": ["Surrounding non-enhancing FLAIR hyperintensity", "Bright signal around the core or cavity on FLAIR MRI; can include swelling, infiltrating tissue, or treatment-related change."]
   },
   "terms": {
-    "MRI": "Magnetic resonance imaging. T1n is the pre-contrast T1 scan, T1c is the post-contrast T1 scan, and T2w is the T2-weighted scan.",
-    "FLAIR": "Fluid-attenuated inversion recovery, an MRI sequence that suppresses free fluid to make nearby signal changes easier to see.",
-    "Segmentation and reference mask": "A segmentation labels the tiny 3D blocks of the scan. A reference mask is an annotation used for comparison.",
-    "Voxel and native MRI space": "A voxel is a tiny 3D block. Native space is the original scan's grid and orientation.",
-    "mL and mm": "Millilitres measure volume (1 mL equals 1 cubic centimetre). Millimetres measure length, voxel spacing, or boundary distance.",
-    "Dice overlap": "A score from 0 to 1 comparing a prediction with the reference annotation. When both are empty, All-State Dice records 1.",
-    "Macro-4 All-State": "The equal average of ET, TC, WT and RC Dice for this scan, including empty regions.",
-    "HD95 boundary distance": "The 95th percentile of distances between prediction and reference surfaces, in millimetres. It requires both surfaces.",
-    "Foreground agreement": "The percentage of matching labels among voxels marked by either model. It compares predictions with each other.",
-    "Radiological display": "The usual viewing convention shows the patient's right on the viewer's left in a frontal view. L and R mark patient sides as the 3D view rotates.",
-    "NIfTI": "A medical image file format. The mask download contains the predicted voxel labels and the original scan geometry.",
-    "Checkpoint": "The saved model weights used to predict the segmentation."
+    "MRI": "Magnetic resonance imaging. T1n is pre-contrast T1, T1c is post-contrast T1, and T2w is T2-weighted imaging.",
+    "FLAIR": "Fluid-attenuated inversion recovery, an MRI sequence that suppresses free fluid to highlight surrounding signal changes.",
+    "Segmentation and reference annotation": "A segmentation assigns a tissue label to every 3D voxel. A reference annotation (ground-truth mask) is an external label map required to compute Dice and HD95.",
+    "Voxel and native MRI space": "A voxel is a 3D image element. Native MRI space preserves the original scan grid, voxel spacing, and patient orientation.",
+    "mL and mm": "Millilitres (mL) measure volume (1 mL = 1 cm³). Millimetres (mm) measure physical length, voxel spacing, or surface boundary distance.",
+    "Dice overlap and both-empty 1.000": "A 0 to 1 overlap score requiring a reference annotation. Under BraTS All-State scoring, if neither the reference annotation nor the model marks a region, correctly predicting absence scores Dice 1.000.",
+    "Macro-4 All-State Dice": "Equal average of ET, TC, WT, and RC Dice for this scan (including both-empty regions). Requires a reference annotation and describes this case only.",
+    "HD95 boundary distance (mm)": "95th-percentile surface distance in millimetres between predicted and reference boundaries. Requires a reference annotation and is unavailable (—) when either mask is empty.",
+    "Foreground agreement": "Percentage of matching labels across voxels marked by any completed model. Measures cross-model consistency, not diagnostic accuracy.",
+    "Radiological display": "Standard clinical orientation showing the patient's right side on the viewer's left in a frontal view. Color-coded R and L markers rotate with the 3D brain.",
+    "NIfTI": "Neuroimaging Informatics Technology Initiative file format (.nii.gz). The exported mask stores raw integer labels (0–4) on the scan's native grid.",
+    "Checkpoint": "Frozen model weights from Fold 0 development training used to produce a prediction without modification."
   }
 }

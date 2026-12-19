@@ -1,5 +1,8 @@
 """Regression coverage for the case-wide comparison and its reference isolation."""
+import base64
 import importlib
+import re
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,6 +10,27 @@ import nibabel as nib
 import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
+
+def _extract_pdf_stream_text(pdf_bytes: bytes) -> str:
+    """Decode ReportLab ASCII85+Flate or Flate PDF streams to inspect rendered text."""
+    chunks = []
+    for match in re.finditer(rb"stream\r?\n(.*?)endstream", pdf_bytes, flags=re.DOTALL):
+        raw = match.group(1).strip()
+        for candidate in (raw,):
+            decoded = None
+            try:
+                decoded = zlib.decompress(base64.a85decode(candidate, adobe=True))
+            except Exception:
+                try:
+                    decoded = zlib.decompress(candidate)
+                except Exception:
+                    decoded = candidate
+            chunks.append(decoded.decode("latin-1", errors="ignore"))
+    # Collapse ReportLab PDF string operators: (text) Tj / [(te) -10 (xt)] TJ
+    combined = "\n".join(chunks)
+    tokens = re.findall(r"\(([^()]*)\)", combined)
+    return " ".join(tokens) + "\n" + combined
 
 
 def test_dashboard_comparison_upload_reports_and_locked_case(tmp_path, monkeypatch):
@@ -67,10 +91,48 @@ def test_dashboard_comparison_upload_reports_and_locked_case(tmp_path, monkeypat
         assert result["reference_dice"]["ET"] == 1
         assert result["reference_regions"]["ET"] == {"hd95_mm": 0.0, "pred_present": True, "ref_present": True}
         assert result["reference_regions"]["NETC"] == {"hd95_mm": None, "pred_present": False, "ref_present": False}
-        assert set(client.get("/measurement-guide").json()["regions"]) == set(result["reference_dice"])
+        guide = client.get("/measurement-guide").json()
+        assert set(guide["regions"]) == set(result["reference_dice"])
+        assert guide["regions"]["RC"][0] == "Resection cavity"
+        assert "surgically removed" in guide["regions"]["RC"][1].lower()
+        assert any("1.000" in text for text in guide["terms"].values())
+
         report = client.get(f"/jobs/{chosen}/report")
         assert report.headers["content-type"] == "application/pdf"
+        assert report.headers["content-disposition"].startswith("attachment;")
         assert report.content.startswith(b"%PDF-")
+        pdf_text = _extract_pdf_stream_text(report.content)
+        for expected in (
+            "RESEARCH USE ONLY",
+            "Fixture",
+            "Attention U-Net",
+            "mL",
+            "mm",
+            "NETC + ET",
+            "NETC + SNFH + ET",
+            "Both empty",
+            "1.000",
+            "Cross-Model Agreement",
+            "b" * 16,
+        ):
+            assert expected in pdf_text, f"Missing {expected!r} in generated research PDF"
+        reference_pages = [
+            _extract_pdf_stream_text(stream.group(0))
+            for stream in re.finditer(rb"stream\r?\n.*?endstream", report.content, re.DOTALL)
+        ]
+        sections = [page for page in reference_pages if "Comparison with Reference Annotation" in page]
+        assert len(sections) == 1
+        assert "Macro-4 All-State Dice" in sections[0]
+        assert "Both empty" in sections[0]
+
+        inline_report = client.get(f"/jobs/{chosen}/report", params={"inline": True})
+        assert inline_report.headers["content-type"] == "application/pdf"
+        assert inline_report.headers["content-disposition"].startswith("inline;")
+
+        nnunet_id = next(item["id"] for item in batch["jobs"] if item["model"] == "nnunet")
+        nnunet_pdf_text = _extract_pdf_stream_text(client.get(f"/jobs/{nnunet_id}/report").content)
+        assert "nnU-Net v2" in nnunet_pdf_text
+        assert "Reference empty" in nnunet_pdf_text
         prediction = client.get(f"/jobs/{chosen}/prediction")
         assert prediction.content.startswith(b"\x1f\x8b")
         image = client.get(f"/jobs/{chosen}/slice", params={"axis": 2, "index": 4, "opacity": 0.5})

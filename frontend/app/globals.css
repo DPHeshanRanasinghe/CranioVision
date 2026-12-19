@@ -65,6 +65,20 @@ html, body {
   font-variant-numeric: tabular-nums;
 }
 
+/* Accessible high-contrast keyboard focus rings (WCAG 2.1.1 / 1.4.11) */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 2px;
+}
+
+/* Smooth anchor scrolling for quick jump to glossary */
+html {
+  scroll-behavior: smooth;
+}
+
 /* Scrollbar styling for dark canvas areas (3D viewer panels). */
 .viewer-scroll::-webkit-scrollbar       { width: 8px; }
 .viewer-scroll::-webkit-scrollbar-track { background: #1a1a1a; }
