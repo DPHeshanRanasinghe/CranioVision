@@ -1,0 +1,24 @@
+{
+  "regions": {
+    "ET": ["Enhancing tissue", "Tissue that appears brighter after contrast on the T1 MRI."],
+    "TC": ["Tumor core", "The combined enhancing tissue and non-enhancing core. Excludes the surgical cavity."],
+    "WT": ["Whole tumor region", "The combined core and surrounding FLAIR signal change. Excludes the surgical cavity."],
+    "RC": ["Resection cavity", "The space left after tissue was surgically removed."],
+    "NETC": ["Non-enhancing tumor core", "The part of the core that does not brighten after contrast."],
+    "SNFH": ["Surrounding non-enhancing FLAIR hyperintensity", "Bright signal around the core or cavity on FLAIR MRI. It can include swelling, infiltrating tissue, or treatment-related change."]
+  },
+  "terms": {
+    "MRI": "Magnetic resonance imaging. T1n is the pre-contrast T1 scan, T1c is the post-contrast T1 scan, and T2w is the T2-weighted scan.",
+    "FLAIR": "Fluid-attenuated inversion recovery, an MRI sequence that suppresses free fluid to make nearby signal changes easier to see.",
+    "Segmentation and reference mask": "A segmentation labels the tiny 3D blocks of the scan. A reference mask is an annotation used for comparison.",
+    "Voxel and native MRI space": "A voxel is a tiny 3D block. Native space is the original scan's grid and orientation.",
+    "mL and mm": "Millilitres measure volume (1 mL equals 1 cubic centimetre). Millimetres measure length, voxel spacing, or boundary distance.",
+    "Dice overlap": "A score from 0 to 1 comparing a prediction with the reference annotation. When both are empty, All-State Dice records 1.",
+    "Macro-4 All-State": "The equal average of ET, TC, WT and RC Dice for this scan, including empty regions.",
+    "HD95 boundary distance": "The 95th percentile of distances between prediction and reference surfaces, in millimetres. It requires both surfaces.",
+    "Foreground agreement": "The percentage of matching labels among voxels marked by either model. It compares predictions with each other.",
+    "Radiological display": "The usual viewing convention shows the patient's right on the viewer's left in a frontal view. L and R mark patient sides as the 3D view rotates.",
+    "NIfTI": "A medical image file format. The mask download contains the predicted voxel labels and the original scan geometry.",
+    "Checkpoint": "The saved model weights used to predict the segmentation."
+  }
+}

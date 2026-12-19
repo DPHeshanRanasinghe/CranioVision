@@ -129,6 +129,7 @@ def predict(model_id: str, paths: dict[str, Path], case_id: str, output: Path) -
         })
     return {
         "shape": list(saved.shape),
+        "spacing_mm": nib.affines.voxel_sizes(saved.affine).tolist(),
         "orientation": list(nib.aff2axcodes(saved.affine)),
         "device": str(device),
         "checkpoint_sha256": next(iter(files.values())),

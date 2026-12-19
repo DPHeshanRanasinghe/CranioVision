@@ -65,6 +65,9 @@ def test_dashboard_comparison_upload_reports_and_locked_case(tmp_path, monkeypat
         result = client.get(f"/jobs/{chosen}").json()["result"]
         assert result["macro4_dice"] == 1
         assert result["reference_dice"]["ET"] == 1
+        assert result["reference_regions"]["ET"] == {"hd95_mm": 0.0, "pred_present": True, "ref_present": True}
+        assert result["reference_regions"]["NETC"] == {"hd95_mm": None, "pred_present": False, "ref_present": False}
+        assert set(client.get("/measurement-guide").json()["regions"]) == set(result["reference_dice"])
         report = client.get(f"/jobs/{chosen}/report")
         assert report.headers["content-type"] == "application/pdf"
         assert report.content.startswith(b"%PDF-")

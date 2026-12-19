@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import re
@@ -25,6 +26,7 @@ from src.cranovision.data.preprocessing_v2 import (
 router = APIRouter()
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[2]
+GUIDE = json.loads((ROOT / "data/measurement_guide.json").read_text(encoding="utf-8"))
 DATA = Path(os.getenv("CRANIOVISION_DATA_DIR", str(ROOT / "data/raw/BraTS2024_small_dataset")))
 OUTPUT = Path(os.getenv("CRANIOVISION_JOB_DIR", str(ROOT / "outputs/prototype_jobs")))
 FOLD = load_verified_manifest_v2()["folds"][0]
@@ -47,6 +49,11 @@ def models():
         {"id": key, "name": name, "checkpoint": checkpoint, "available": available(key)}
         for key, (name, checkpoint, _, _) in MODELS.items()
     ]
+
+
+@router.get("/measurement-guide")
+def measurement_guide():
+    return GUIDE
 
 
 def demo_paths(case_id: str) -> dict[str, Path]:
@@ -78,6 +85,31 @@ def check_model(model: str) -> None:
         raise HTTPException(503, "The selected checkpoint is unavailable.")
 
 
+def reference_measurements(target: Path, reference: Path, case_id: str) -> dict:
+    from src.cranovision.training.metrics_v2 import evaluate_case_v2
+
+    pred, ref = nib.load(target), nib.load(reference)
+    if pred.shape != ref.shape or not np.allclose(pred.affine, ref.affine, atol=1e-5, rtol=0):
+        raise ValueError("Reference mask geometry differs from the MRI.")
+    metrics = evaluate_case_v2(
+        np.asarray(pred.dataobj), np.asarray(ref.dataobj), case_id=case_id,
+        spacing_mm=nib.affines.voxel_sizes(pred.affine),
+    )
+    regions = {**metrics["primary_regions"], **metrics["auxiliary_regions"]}
+    return {
+        "reference_dice": {code: row["dice"] for code, row in regions.items()},
+        "macro4_dice": metrics["primary_macro_4"]["dice_all"],
+        "reference_regions": {
+            code: {
+                "hd95_mm": row["hd95_mm"],
+                "pred_present": row["pred_voxels"] > 0,
+                "ref_present": row["ref_voxels"] > 0,
+            }
+            for code, row in regions.items()
+        },
+    }
+
+
 def execute(job_id: str, model: str, case_id: str, paths: dict[str, Path], reference: Path | None) -> None:
     with lock:
         jobs[job_id]["status"] = "running"
@@ -92,21 +124,7 @@ def execute(job_id: str, model: str, case_id: str, paths: dict[str, Path], refer
     else:
         if reference is not None:
             try:
-                from src.cranovision.training.metrics_v2 import evaluate_case_v2
-
-                pred = nib.load(target)
-                ref = nib.load(reference)
-                if pred.shape != ref.shape or not np.allclose(pred.affine, ref.affine, atol=1e-5, rtol=0):
-                    raise ValueError("Reference mask geometry differs from the MRI.")
-                metrics = evaluate_case_v2(
-                    np.asarray(pred.dataobj), np.asarray(ref.dataobj), case_id=case_id,
-                    spacing_mm=nib.affines.voxel_sizes(pred.affine),
-                )
-                result["reference_dice"] = {
-                    region: values["dice"]
-                    for region, values in {**metrics["primary_regions"], **metrics["auxiliary_regions"]}.items()
-                }
-                result["macro4_dice"] = metrics["primary_macro_4"]["dice_all"]
+                result.update(reference_measurements(target, reference, case_id))
             except Exception:
                 log.exception("Reference scoring failed for job %s", job_id)
                 result["reference_error"] = "The reference mask could not be scored. Check its geometry and labels."
@@ -252,41 +270,90 @@ def download(job_id: str):
 
 @router.get("/jobs/{job_id}/report")
 def report(job_id: str):
+    from xml.sax.saxutils import escape
+
+    from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
-    from reportlab.lib.utils import simpleSplit
-    from reportlab.pdfgen import canvas
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Table, TableStyle
 
     job = get_job(job_id, completed=True)
     result = job["result"]
     name, checkpoint, _, _ = MODELS[job["model"]]
+    mri = nib.load(job["paths"]["t1n"])
+    spacing = " × ".join(f"{value:.3f}" for value in nib.affines.voxel_sizes(mri.affine))
     buffer = io.BytesIO()
-    page = canvas.Canvas(buffer, pagesize=A4)
-    page.setTitle("CranioVision research segmentation summary")
-    page.setFont("Helvetica-Bold", 19)
-    page.drawString(56, 780, "CranioVision segmentation summary")
-    page.setFont("Helvetica", 11)
-    text = page.beginText(56, 752)
-    for line in (
-        "Research use only",
-        f"Case: {job['case_id']}",
-        f"Model: {name} ({checkpoint.replace('·', '-')})",
-        f"Native grid: {' x '.join(map(str, result['shape']))} voxels",
-        "",
-        "Predicted compartments",
-        *(f"{item['code']}  {item['name']}: {item['volume_ml']:.2f} mL" for item in result["classes"]),
-        "",
-        f"Checkpoint SHA-256: {result['checkpoint_sha256'][:32]}",
-        f"                                    {result['checkpoint_sha256'][32:]}",
-    ):
-        for part in simpleSplit(line, "Helvetica", 11, A4[0] - 112) or [""]:
-            text.textLine(part)
+    document = SimpleDocTemplate(buffer, pagesize=A4, topMargin=46, bottomMargin=46,
+                                 title="CranioVision | Research segmentation report")
+    styles = getSampleStyleSheet()
+    story = []
+
+    def paragraph(text, style="BodyText"):
+        return Paragraph(escape(text), styles[style])
+
+    def table(headers, rows, widths):
+        grid = Table([headers, *rows], colWidths=widths, repeatRows=1, hAlign="LEFT")
+        grid.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eaf1fb")),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+            ("LINEBELOW", (0, 0), (-1, -1), 0.35, colors.HexColor("#d9e3f0")),
+        ]))
+        return grid
+
+    volumes = {item["code"]: item["volume_ml"] for item in result["classes"]}
+    volumes["TC"] = volumes.get("ET", 0) + volumes.get("NETC", 0)
+    volumes["WT"] = volumes["TC"] + volumes.get("SNFH", 0)
+    story.extend([
+        paragraph("CranioVision", "Title"),
+        paragraph("Post-treatment glioma MRI | Research segmentation report", "Heading2"),
+        paragraph(f"Case: {job['case_id']}"),
+        paragraph(f"Model: {name} | {checkpoint} | Device: {result['device'].upper()}"),
+        paragraph(f"Original scan grid: {' × '.join(map(str, result['shape']))} voxels | Voxel spacing: {spacing} mm"),
+        paragraph("Predicted volume breakdown", "Heading2"),
+        paragraph("Four separately colored compartments and two combined regions. Whole tumor region and tumor core exclude the surgical cavity. Combined regions overlap their component labels and should not be added again."),
+        table(["Region", "Predicted volume (mL)"],
+              [[paragraph(f"{code} · {GUIDE['regions'][code][0]}"), f"{volumes[code]:.2f}"]
+               for code in ("WT", "TC", *[item["code"] for item in result["classes"]])], [272, 145]),
+        paragraph("Comparison with the reference annotation", "Heading2"),
+    ])
     if "reference_dice" in result:
-        text.textLine("")
-        text.textLine("Single-case reference Dice (" + f"Macro-4: {result['macro4_dice']:.3f})")
-        for region, value in result["reference_dice"].items():
-            text.textLine(f"{region}: {value:.3f}")
-    page.drawText(text)
-    page.save()
+        rows = []
+        for code, score in result["reference_dice"].items():
+            detail = result.get("reference_regions", {}).get(code, {})
+            distance = detail.get("hd95_mm")
+            state = "—"
+            if detail:
+                state = {(True, True): "Both present", (False, False): "Both empty",
+                         (False, True): "Prediction empty", (True, False): "Reference empty"}[
+                             detail["pred_present"], detail["ref_present"]]
+            rows.append([f"{code} ({GUIDE['regions'][code][0]})", f"{score:.3f}",
+                         f"{distance:.2f}" if distance is not None else "—", state])
+        rows = [[paragraph(row[0]), *row[1:]] for row in rows]
+        story.extend([
+            paragraph(f"Macro-4 All-State Dice: {result['macro4_dice']:.3f}. This is a single-scan overlap score."),
+            table(["Region", "Dice", "HD95 (mm)", "Region status"], rows, [217, 43, 75, 90]),
+            paragraph("A dash indicates an unavailable distance. Both-empty Dice is counted as 1 and has no boundary distance."),
+        ])
+    else:
+        story.append(paragraph(result.get("reference_error") or "No reference annotation was available for this case."))
+    story.extend([
+        paragraph("How to read this report", "Heading2"),
+        *(paragraph(f"{code} ({term}): {meaning}") for code, (term, meaning) in GUIDE["regions"].items()),
+        *(paragraph(f"{term}: {meaning}") for term, meaning in GUIDE["terms"].items()),
+        paragraph("Provenance and scope", "Heading2"),
+        paragraph(f"Checkpoint SHA-256 (file fingerprint): {result['checkpoint_sha256']}"),
+        paragraph("Research use only. Values describe an automated mask. Clinical interpretation and surgical-risk assessment are outside the scope of this report."),
+    ])
+
+    def footer(page, doc):
+        page.setFont("Helvetica", 9)
+        page.setFillColor(colors.HexColor("#49617e"))
+        page.drawString(doc.leftMargin, 25, "CranioVision • Research use only")
+        page.drawRightString(A4[0] - doc.rightMargin, 25, str(doc.page))
+
+    document.build(story, onFirstPage=footer, onLaterPages=footer)
     return Response(buffer.getvalue(), media_type="application/pdf", headers={
         "Content-Disposition": f'attachment; filename="{job["case_id"]}-{job["model"]}-research.pdf"',
     })

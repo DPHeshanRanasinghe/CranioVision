@@ -20,8 +20,11 @@ type Model = { id: CorrectedModel; name: string; checkpoint: string; available: 
 type Label = { value: number; code: string; name: string; color: string; volume_ml: number };
 type Result = {
   shape: number[]; orientation: string[]; classes: Label[]; device: string;
+  spacing_mm?: number[];
   reference_dice?: Record<string, number>; macro4_dice?: number; reference_error?: string;
+  reference_regions?: Record<string, { hd95_mm: number | null; pred_present: boolean; ref_present: boolean }>;
 };
+type Guide = { regions: Record<string, [string, string]>; terms: Record<string, string> };
 type Job = {
   status: 'queued' | 'running' | 'completed' | 'failed';
   case_id: string; model: CorrectedModel; error?: string; result?: Result;
@@ -59,6 +62,7 @@ async function folderFiles(entry: FileSystemEntry): Promise<File[]> {
 
 export default function HomePage() {
   const [models, setModels] = useState<Model[]>([]);
+  const [guide, setGuide] = useState<Guide>();
   const [demoCases, setDemoCases] = useState<string[]>([]);
   const [compare, setCompare] = useState(true);
   const [batch, setBatch] = useState<Batch | null>(null);
@@ -72,6 +76,8 @@ export default function HomePage() {
 
   useEffect(() => {
     let active = true;
+    api<Guide>('/measurement-guide').then(value => { if (active) setGuide(value); })
+      .catch(() => { /* Measurements remain available if the guide request fails. */ });
     Promise.all([api<Model[]>('/models'), api<string[]>('/demo-cases')]).then(([inventory, cases]) => {
       if (!active) return;
       setModels(inventory);
@@ -291,11 +297,13 @@ export default function HomePage() {
             <div className="lg:col-span-2">
               <ViewerPanel jobId={currentId} caseKey={batch.id} model={currentModel} result={current.result} />
             </div>
-            <MetricsPanel result={current.result} model={currentModel} caseId={current.case_id} />
+            <MetricsPanel result={current.result} model={currentModel} caseId={current.case_id} guide={guide} />
           </div>
+          <ReferencePanel result={current.result} guide={guide} />
           <ResearchActions key={currentId} jobId={currentId} completed={jobsList.filter(({ id }) => jobs[id]?.status === 'completed').length}
             models={models} />
         </>}
+        {guide && <MeasurementGuide guide={guide} />}
       </div>
       <footer className="border-t border-border-subtle mt-16 py-8">
         <div className="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-text-tertiary">
@@ -413,8 +421,8 @@ function ViewerPanel({ jobId, caseKey, model, result }: {
     </div>
     <div className="px-5 py-2.5 border-b border-border-subtle bg-surface-card-hover flex flex-wrap items-center justify-between gap-3">
       <div className="flex flex-wrap items-center gap-3 text-xs text-text-secondary">
-        {result.classes.map(label => <span key={label.code} title={label.name} className="flex items-center gap-1.5">
-          <i className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: label.color }} />{label.code}
+        {result.classes.map(label => <span key={label.code} className="flex items-center gap-1.5">
+          <i className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: label.color }} />{label.name} ({label.code})
         </span>)}
       </div>
       <span className="text-xs text-text-tertiary">Native MRI space</span>
@@ -439,34 +447,78 @@ function ViewerPanel({ jobId, caseKey, model, result }: {
   </section>;
 }
 
-function MetricsPanel({ result, model, caseId }: { result: Result; model: Model; caseId: string }) {
+function MetricsPanel({ result, model, caseId, guide }: { result: Result; model: Model; caseId: string; guide?: Guide }) {
+  const volume = (code: string) => result.classes.find(label => label.code === code)?.volume_ml ?? 0;
+  const core = volume('ET') + volume('NETC');
   return <section className={CARD + ' p-5 space-y-4'} aria-label="Segmentation metrics">
     <div className="flex items-center gap-2.5">
       <div className="w-8 h-8 rounded-lg bg-brand-50 grid place-items-center">
         <Activity className="w-4 h-4 text-brand-600" />
       </div>
-      <h2 className="font-semibold text-base tracking-tight">Segmentation Metrics</h2>
+      <h2 className="font-semibold text-base tracking-tight">Volume Breakdown</h2>
     </div>
     <div className="text-sm"><strong>{model.name}</strong>
       <p className="mt-1 text-xs text-text-tertiary break-words">{caseId} · {model.checkpoint} · {result.device.toUpperCase()}</p>
     </div>
+    <dl className="rounded-lg bg-brand-50 px-3 py-2 space-y-2">
+      {[['Whole tumor region (WT)', core + volume('SNFH')], ['Tumor core (TC)', core]].map(([label, ml]) =>
+        <div key={label} className="flex justify-between gap-2 text-sm">
+          <dt className="font-semibold">{label}</dt>
+          <dd className="font-mono whitespace-nowrap">{Number(ml).toFixed(2)} mL</dd>
+        </div>)}
+    </dl>
+    <p className="text-xs text-text-tertiary">Combined regions exclude the resection cavity. 1 mL equals 1 cm³.</p>
     <dl className="divide-y divide-border-subtle">
       {result.classes.map(label => <div key={label.code} className="flex items-start justify-between gap-2 py-2.5">
-        <dt className="text-xs"><span className="font-semibold">{label.code}</span>
-          <span className="block mt-0.5 text-text-tertiary">{label.name}</span>
+        <dt className="text-xs"><span className="font-semibold">{label.name} ({label.code})</span>
+          {guide?.regions[label.code] && <span className="block mt-1 text-text-tertiary">{guide.regions[label.code][1]}</span>}
         </dt>
         <dd className="text-sm font-mono tabular-nums whitespace-nowrap">{label.volume_ml.toFixed(2)} mL</dd>
       </div>)}
     </dl>
-    {result.reference_dice ? <div className="border-t border-border-subtle pt-3">
-      <h3 className="text-sm font-semibold">Reference Dice for this scan</h3>
-      <p className="text-xs text-text-secondary mt-1">Macro-4 All-State · {result.macro4_dice?.toFixed(3)}</p>
-      <dl className="grid grid-cols-3 gap-2 mt-2">
-        {Object.entries(result.reference_dice).map(([region, value]) => <div key={region} className="bg-surface-muted rounded-lg px-2 py-1">
-          <dt className="text-xs text-text-tertiary">{region}</dt><dd className="text-sm font-mono">{value.toFixed(3)}</dd>
-        </div>)}
-      </dl>
-    </div> : <p className="text-xs text-text-tertiary">{result.reference_error || 'Reference Dice is available when a reference mask is supplied.'}</p>}
+    {result.spacing_mm && <p className="text-xs text-text-tertiary">Voxel spacing (size of each 3D pixel) · {result.spacing_mm.map(value => value.toFixed(2)).join(' × ')} mm</p>}
+  </section>;
+}
+
+function ReferencePanel({ result, guide }: { result: Result; guide?: Guide }) {
+  return <section className={CARD + ' p-5'} aria-label="Reference comparison">
+    <h2 className="font-semibold">Reference Comparison</h2>
+    {!result.reference_dice ? <p className="text-sm text-text-tertiary mt-2">
+      {result.reference_error || 'Supply a reference mask (a labeled annotation) to measure overlap and boundary distance.'}
+    </p> : <>
+      <p className="text-sm text-text-secondary mt-1">Macro-4 All-State Dice · <strong>{result.macro4_dice?.toFixed(3)}</strong> · Mean overlap across ET, TC, WT and RC for this scan.</p>
+      <div className="overflow-x-auto mt-3"><table className="w-full text-sm text-left">
+        <thead className="bg-surface-muted"><tr>
+          <th scope="col" className="p-2">Region</th><th scope="col" className="p-2 whitespace-nowrap">Dice overlap</th>
+          <th scope="col" className="p-2 whitespace-nowrap">HD95 (mm)</th><th scope="col" className="p-2">Region status</th>
+        </tr></thead>
+        <tbody>{Object.entries(result.reference_dice).map(([code, dice]) => {
+          const detail = result.reference_regions?.[code];
+          const status = !detail ? '—' : detail.pred_present
+            ? detail.ref_present ? 'Both present' : 'Reference empty'
+            : detail.ref_present ? 'Prediction empty' : 'Both empty';
+          return <tr key={code} className="border-b border-border-subtle">
+            <th scope="row" className="p-2 font-medium">{guide?.regions[code]?.[0] ?? code} {guide?.regions[code] && `(${code})`}</th>
+            <td className="p-2 font-mono">{dice.toFixed(3)}</td>
+            <td className="p-2 font-mono">{detail?.hd95_mm?.toFixed(2) ?? '—'}</td>
+            <td className="p-2 text-text-secondary">{status}</td>
+          </tr>;
+        })}</tbody>
+      </table></div>
+      <p className="mt-2 text-xs text-text-tertiary">Both-empty regions count as Dice 1.000. HD95 is a boundary distance in millimetres and is unavailable when either region is empty.</p>
+    </>}
+  </section>;
+}
+
+function MeasurementGuide({ guide }: { guide: Guide }) {
+  return <section className={CARD + ' p-5'} id="measurement-guide">
+    <h2 className="font-semibold">Measurement &amp; MRI Terms</h2>
+    <div className="grid gap-6 md:grid-cols-2 mt-3">
+      <dl className="space-y-3">{Object.entries(guide.regions).map(([code, [name, meaning]]) =>
+        <div key={code}><dt className="text-sm font-semibold">{name} ({code})</dt><dd className="text-sm text-text-secondary">{meaning}</dd></div>)}</dl>
+      <dl className="space-y-3">{Object.entries(guide.terms).map(([term, meaning]) =>
+        <div key={term}><dt className="text-sm font-semibold">{term}</dt><dd className="text-sm text-text-secondary">{meaning}</dd></div>)}</dl>
+    </div>
   </section>;
 }
 
@@ -499,7 +551,7 @@ function ResearchActions({ jobId, completed, models }: { jobId: string; complete
     </div>
     <div className="flex flex-wrap items-center gap-2">
       <a className="bg-white text-brand-navy rounded-lg px-3 py-2 flex items-center gap-1.5 text-sm font-semibold"
-        href={`/api/jobs/${jobId}/prediction`}><Download className="w-4 h-4" /> Download NIfTI</a>
+        href={`/api/jobs/${jobId}/prediction`}><Download className="w-4 h-4" /> Download NIfTI mask</a>
       <a className="bg-white text-brand-navy rounded-lg px-3 py-2 flex items-center gap-1.5 text-sm font-semibold"
         href={`/api/jobs/${jobId}/report`}><FileText className="w-4 h-4" /> Download Research PDF</a>
     </div>
@@ -575,7 +627,7 @@ function UploadCard({
           Drop a BraTS case folder here
         </p>
         <p className="text-xs text-text-tertiary mt-1">
-          4 modalities + optional GT mask · .nii or .nii.gz
+          Four MRI sequences + optional reference annotation · .nii or .nii.gz
         </p>
         <p className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-brand-600 group-hover:text-brand-700">
           or click to browse files
