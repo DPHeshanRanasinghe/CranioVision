@@ -50,7 +50,7 @@ export const CLINICAL_REGIONS: Record<RegionCode, RegionDescriptor> = {
     code: 'SNFH',
     kind: 'compartment',
     labelValue: 2,
-    clinicalName: 'Surrounding FLAIR hyperintensity',
+    clinicalName: 'Surrounding non-enhancing FLAIR hyperintensity',
     shortName: 'FLAIR hyperintensity',
     plainDescription: 'Bright signal around the core or cavity on FLAIR MRI; can include swelling, infiltrating tissue, or treatment change.',
     color: '#FFD700',

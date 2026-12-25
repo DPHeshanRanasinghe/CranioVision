@@ -4,13 +4,26 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, Eye, X } from 'lucide-react';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 
-export default function ResearchPdfPreview({ reportUrl, model }: { reportUrl: string; model: string }) {
+export default function ResearchPdfPreview({
+  reportUrl,
+  model,
+  buttonLabel = 'Preview PDF',
+  buttonClassName,
+}: {
+  reportUrl: string;
+  model: string;
+  buttonLabel?: string;
+  buttonClassName?: string;
+}) {
   const [open, setOpen] = useState(false);
   return <>
     <button type="button"
-      className="inline-flex items-center justify-center gap-1.5 bg-white/15 hover:bg-white/25 border border-white/30 text-white rounded-lg px-3 py-2.5 text-sm font-medium transition-colors"
+      className={
+        buttonClassName ??
+        'inline-flex items-center justify-center gap-1.5 bg-white/15 hover:bg-white/25 border border-white/30 text-white rounded-lg px-3 py-2.5 text-sm font-medium transition-colors'
+      }
       onClick={() => setOpen(true)}>
-      <Eye className="w-4 h-4 shrink-0" /> Preview PDF
+      <Eye className="w-4 h-4 shrink-0" /> {buttonLabel}
     </button>
     {open && <ReportDialog reportUrl={reportUrl} model={model} onClose={() => setOpen(false)} />}
   </>;
@@ -25,6 +38,8 @@ function ReportDialog({ reportUrl, model, onClose }: {
   const [page, setPage] = useState(1);
   const [readyPage, setReadyPage] = useState(0);
   const [error, setError] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [reportTitle, setReportTitle] = useState(model);
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -33,22 +48,36 @@ function ReportDialog({ reportUrl, model, onClose }: {
   useEffect(() => {
     let active = true;
     let destroy: (() => Promise<void>) | undefined;
+    setPdf(undefined);
+    setPage(1);
+    setReadyPage(0);
+    setError(false);
+    // Keep the coverage label tied to this report load while other models finish.
+    setReportTitle(model);
     async function loadReport() {
       try {
         const renderer = await import('pdfjs-dist');
         if (!active) return;
         renderer.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
-        const task = renderer.getDocument({ url: reportUrl, isEvalSupported: false });
+        const task = renderer.getDocument({
+          url: reportUrl,
+          isEvalSupported: false,
+          disableRange: true,
+          disableStream: true,
+        });
         destroy = () => task.destroy();
         const document = await task.promise;
         if (active) setPdf(document);
-      } catch {
-        if (active) setError(true);
+      } catch (cause) {
+        if (active) {
+          console.error('Could not load PDF preview', cause instanceof Error ? cause.message : String(cause));
+          setError(true);
+        }
       }
     }
     void loadReport();
     return () => { active = false; void destroy?.().catch(() => {}); };
-  }, [reportUrl]);
+  }, [reportUrl, loadAttempt]);
 
   useEffect(() => {
     if (!pdf) return;
@@ -67,8 +96,11 @@ function ReportDialog({ reportUrl, model, onClose }: {
         rendering = sheet.render({ canvasContext: context, viewport });
         await rendering.promise;
         if (active) setReadyPage(page);
-      } catch {
-        if (active) setError(true);
+      } catch (cause) {
+        if (active) {
+          console.error('Could not render PDF preview page', cause instanceof Error ? cause.message : String(cause));
+          setError(true);
+        }
       }
     }
     void draw(pdf);
@@ -80,7 +112,7 @@ function ReportDialog({ reportUrl, model, onClose }: {
     <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 border-b bg-white px-4 py-3">
       <div>
         <h2 className="font-semibold">Research PDF preview</h2>
-        <p className="text-xs text-slate-600">{model}</p>
+        <p className="text-xs text-slate-600">{reportTitle}</p>
       </div>
       <div className="flex flex-wrap items-center gap-3 text-sm">
         <button type="button" aria-label="Previous PDF page" disabled={page <= 1 || readyPage !== page}
@@ -96,9 +128,13 @@ function ReportDialog({ reportUrl, model, onClose }: {
       </div>
     </div>
     <div className="p-3 sm:p-5">
-      {error ? <p role="alert" className="rounded border border-red-200 bg-red-50 p-3 text-sm text-red-900">
-        The report could not be previewed. Use Download PDF to open it separately.
-      </p> : readyPage !== page && <p role="status" className="p-4 text-center text-sm">Rendering report page…</p>}
+      {error ? <div role="alert" className="rounded border border-red-200 bg-red-50 p-3 text-sm text-red-900">
+        <p>The report could not be previewed. Retry loading it or use Download PDF to open it separately.</p>
+        <button type="button" onClick={() => setLoadAttempt(attempt => attempt + 1)}
+          className="mt-3 rounded border border-red-300 bg-white px-3 py-2 font-medium">
+          Retry PDF preview
+        </button>
+      </div> : readyPage !== page && <p role="status" className="p-4 text-center text-sm">{pdf ? 'Rendering report page…' : 'Loading report…'}</p>}
       <canvas ref={canvas} role="img" aria-label={`Research report page ${page}`}
         className={readyPage === page && !error ? 'mx-auto block h-auto w-full max-w-[680px] bg-white shadow-sm' : 'hidden'} />
     </div>

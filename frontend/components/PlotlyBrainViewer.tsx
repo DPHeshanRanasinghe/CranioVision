@@ -1,9 +1,6 @@
 'use client';
 
-// Plotly-Mesh3d-backed 3D viewer.
-// Replaces the Three.js Brain3DViewer because the user explicitly wanted the
-// "rotatable plotly mesh3d viewer from Phase 1" (see CLAUDE.md TL;DR).
-//
+// Plotly-Mesh3d-backed interactive 3D viewer.
 // Each backend mesh ships as a JSON sidecar in Plotly-Mesh3d shape:
 //   { x[], y[], z[], i[], j[], k[], intensity?[] }
 // We hand those arrays directly to a `mesh3d` trace.
@@ -37,6 +34,18 @@ const Plot = dynamic(
 // PROPS — kept identical to the Three.js viewer so swapping is a 1-line edit
 // ---------------------------------------------------------------------------
 
+export interface Gradcam3dSurface {
+  level: number;
+  label: string;
+  color: string;
+  opacity_scale: number;
+  vertices: [number[], number[], number[]];
+  faces: [number[], number[], number[]];
+  bounds?: number[][];
+  n_vertices?: number;
+  n_faces?: number;
+}
+
 interface ViewerProps {
   jobId: string;
   correctedCaseKey?: string;
@@ -45,23 +54,30 @@ interface ViewerProps {
   showHeatmap: boolean;
   segmentationOpacity: number;
   heatmapOpacity: number;
-  // Heatmap mesh is only fetched once XAI has been generated for the job.
-  // XAI is shared (Attention U-Net explains all predictions), so this is a
-  // single boolean rather than a per-model flag.
+  // Legacy prototype flag (unused when correctedCaseKey is set).
   xaiAvailable?: boolean;
   // 'radiological' (default) shows patient's R on viewer's L (clinical
-  // convention). 'anatomical' mirrors x so patient's R appears on viewer's R
-  // (intuitive for non-clinical users). Implemented as a Plotly axis reverse
-  // — purely a camera/rendering flip, no data transformation.
+  // convention). 'anatomical' mirrors x so patient's R appears on viewer's R.
   viewMode?: 'radiological' | 'anatomical';
-  // 'atlas' (default) = standardized MNI152 space, shared shape across every
-  // patient. 'native' = the patient's own brain shape/size and real tumor
-  // mass-effect. Backed by entirely separate mesh sets — see lib/api.ts.
+  // 'atlas' = verified MNI152NLin6Asym standard-brain space.
+  // 'native' = the patient's own native MRI shape and physical RAS coordinates.
   viewSpace?: MeshSpace;
   /** Optional clinical display names for segmentation codes (e.g., { ET: 'Enhancing tissue (ET)' }). */
   classLabels?: Record<string, string>;
   /** Optional per-compartment visibility map (true = hidden) so radiologists can isolate regions in 3D. */
   hiddenClasses?: Record<string, boolean>;
+  /** Verified patient-native 3D scalar Grad-CAM isosurfaces (never colored segmentation meshes). */
+  gradcamSurfaces?: Gradcam3dSurface[];
+  /** Physical RAS+ world coordinates (mm) of the saved Grad-CAM peak voxel. */
+  gradcamPeakWorldMm?: number[] | null;
+  /** Whether to render the 3D Grad-CAM isosurfaces (patient-native space only). */
+  showGradcam3d?: boolean;
+  /** Global opacity multiplier [0, 1] for 3D Grad-CAM shells. */
+  gradcam3dOpacity?: number;
+  /** Context label for the active 3D Grad-CAM attribution (model + class + layer). */
+  gradcam3dLabel?: string;
+  /** Current primary relative positive-evidence threshold. */
+  gradcam3dThreshold?: number;
 }
 
 // Color tokens for L / R labels — match Tailwind red-500 / blue-500 used in
@@ -143,13 +159,20 @@ export function PlotlyBrainViewer({
   viewSpace = 'atlas',
   classLabels,
   hiddenClasses,
+  gradcamSurfaces,
+  gradcamPeakWorldMm,
+  showGradcam3d = false,
+  gradcam3dOpacity = 0.85,
+  gradcam3dLabel,
+  gradcam3dThreshold,
 }: ViewerProps) {
   const [manifest, setManifest] = useState<MeshManifest | null>(null);
   const [brainMesh, setBrainMesh] = useState<MeshJson | null>(null);
   const [classMeshes, setClassMeshes] = useState<Record<string, MeshJson>>({});
   const [heatmapMesh, setHeatmapMesh] = useState<MeshJson | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [loadedJob, setLoadedJob] = useState<string | null>(null);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const expectedLoadKey = `${jobId}:${viewSpace}`;
 
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -220,7 +243,7 @@ export function PlotlyBrainViewer({
       if (el?.removeListener) el.removeListener('plotly_relayout', onRelayout);
       if (gdRef.current === el) gdRef.current = null;
     };
-  }, [loadedJob]);
+  }, [loadedKey]);
 
   // Brain shells keyed by space — avoids refetching a ~1MB mesh every time
   // the user switches model tabs or toggles back to a space already seen.
@@ -245,9 +268,17 @@ export function PlotlyBrainViewer({
 
     (async () => {
       if (correctedCaseKey) {
+        const spaceParam = viewSpace === 'atlas' ? 'template' : 'patient';
         try {
-          const res = await fetch(`/api/jobs/${jobId}/surfaces`);
-          if (!res.ok) throw new Error('The 3D surfaces could not be loaded.');
+          const res = await fetch(`/api/jobs/${jobId}/surfaces?space=${spaceParam}`, { cache: 'no-store' });
+          if (!res.ok) {
+            const detail = await res.json().catch(() => null);
+            throw new Error(
+              typeof detail?.detail === 'string'
+                ? detail.detail
+                : 'The 3D surfaces could not be loaded.',
+            );
+          }
           const items: {
             name: string; color: string; bounds: number[][];
             vertices: [number[], number[], number[]]; faces: [number[], number[], number[]];
@@ -282,7 +313,7 @@ export function PlotlyBrainViewer({
             setError((error as Error).message);
           }
         } finally {
-          if (!cancelled) setLoadedJob(jobId);
+          if (!cancelled) setLoadedKey(expectedLoadKey);
         }
         return;
       }
@@ -333,15 +364,10 @@ export function PlotlyBrainViewer({
     };
   }, [jobId, modelName, viewSpace, correctedCaseKey]);
 
-  // Heatmap fetched once per job/space: XAI uses Attention U-Net as the
-  // shared explainer for all predictions (validated in Phase 3 Week 2 — see
-  // CLAUDE.md), so the heatmap mesh is always built against the ensemble
-  // and overlaid regardless of which model the user is viewing.
-  //
-  // Both spaces have their own heatmap mesh — the native one is mapped back
-  // through the preprocessing inverse so it lands inside the patient shell.
+  // Legacy prototype heatmap fetch — strictly disabled for correctedCaseKey runs
+  // which render model-specific scalar Grad-CAM isosurfaces via gradcamSurfaces.
   useEffect(() => {
-    if (!jobId || !xaiAvailable) {
+    if (correctedCaseKey || !jobId || !xaiAvailable) {
       setHeatmapMesh(null);
       return;
     }
@@ -352,7 +378,7 @@ export function PlotlyBrainViewer({
     return () => {
       cancelled = true;
     };
-  }, [jobId, xaiAvailable, viewSpace]);
+  }, [correctedCaseKey, jobId, xaiAvailable, viewSpace]);
 
   // ------------------------------------------------------------------------
   // PLOTLY TRACE ASSEMBLY
@@ -401,7 +427,54 @@ export function PlotlyBrainViewer({
       }
     }
 
-    const heatmapVisible = showHeatmap && xaiAvailable && heatmapMesh;
+    const gradcam3dVisible =
+      Boolean(correctedCaseKey) &&
+      viewSpace === 'native' &&
+      showGradcam3d &&
+      Array.isArray(gradcamSurfaces) &&
+      gradcamSurfaces.length > 0;
+
+    if (gradcam3dVisible && gradcamSurfaces) {
+      for (const shell of gradcamSurfaces) {
+        const [x, y, z] = shell.vertices;
+        const [i, j, k] = shell.faces;
+        const effectiveOpacity = Math.min(0.95, Math.max(0.06, shell.opacity_scale * gradcam3dOpacity));
+        out.push({
+          type: 'mesh3d',
+          x, y, z,
+          i, j, k,
+          color: shell.color,
+          opacity: effectiveOpacity,
+          flatshading: false,
+          lighting: { ambient: 0.78, diffuse: 0.58, specular: 0.14, roughness: 0.42 },
+          lightposition: { x: 200, y: 250, z: 300 },
+          showscale: false,
+          name: `Grad-CAM ${shell.label}`,
+          hovertemplate: `<b>Grad-CAM ${shell.label}</b><br>Relative positive evidence \u2265 ${shell.level.toFixed(2)}<extra></extra>`,
+        });
+      }
+
+      if (gradcamPeakWorldMm && gradcamPeakWorldMm.length === 3) {
+        out.push({
+          type: 'scatter3d',
+          mode: 'markers',
+          x: [gradcamPeakWorldMm[0]],
+          y: [gradcamPeakWorldMm[1]],
+          z: [gradcamPeakWorldMm[2]],
+          marker: {
+            size: 5.5,
+            color: '#FFFBEB',
+            line: { color: '#DC2626', width: 2 },
+            symbol: 'diamond',
+          },
+          name: 'Grad-CAM Peak',
+          hovertemplate:
+            `<b>Grad-CAM Peak</b><br>RAS: (${gradcamPeakWorldMm[0].toFixed(1)}, ${gradcamPeakWorldMm[1].toFixed(1)}, ${gradcamPeakWorldMm[2].toFixed(1)}) mm<extra></extra>`,
+        });
+      }
+    }
+
+    const heatmapVisible = !correctedCaseKey && showHeatmap && xaiAvailable && heatmapMesh;
     if (heatmapVisible) {
       out.push({
         type: 'mesh3d',
@@ -431,10 +504,11 @@ export function PlotlyBrainViewer({
 
     return out;
   }, [
-    brainMesh, classMeshes, heatmapMesh,
+    correctedCaseKey, brainMesh, classMeshes, heatmapMesh,
     showSegmentation, showHeatmap, xaiAvailable,
     segmentationOpacity, heatmapOpacity, manifest,
-    classLabels, hiddenClasses,
+    classLabels, hiddenClasses, viewSpace,
+    gradcamSurfaces, gradcamPeakWorldMm, showGradcam3d, gradcam3dOpacity,
   ]);
 
   // Camera target = brain centre (from manifest bounds), so the user opens
@@ -527,7 +601,7 @@ export function PlotlyBrainViewer({
     const P = plotlyRef.current;
     if (!el?.isConnected || !P?.relayout || !cameraRef.current) return;
     P.relayout(el, { 'scene.camera': cameraRef.current });
-  }, [brainMesh, classMeshes, heatmapMesh, viewSpace, modelName, viewMode]);
+  }, [brainMesh, classMeshes, heatmapMesh, gradcamSurfaces, showGradcam3d, viewSpace, modelName, viewMode]);
 
   const config = useMemo(
     () => ({
@@ -538,6 +612,13 @@ export function PlotlyBrainViewer({
     [],
   );
 
+  const activeGradcamHud =
+    Boolean(correctedCaseKey) &&
+    viewSpace === 'native' &&
+    showGradcam3d &&
+    Array.isArray(gradcamSurfaces) &&
+    gradcamSurfaces.length > 0;
+
   return (
     <div
       ref={containerRef}
@@ -547,7 +628,7 @@ export function PlotlyBrainViewer({
       }}
     >
       <Plot
-        key={correctedCaseKey ? loadedJob ?? 'loading' : undefined}
+        key={correctedCaseKey ? loadedKey ?? 'loading' : undefined}
         data={traces}
         layout={layout}
         config={config}
@@ -556,25 +637,59 @@ export function PlotlyBrainViewer({
       />
 
       {/* In-canvas 3D surface HUD legend — top-left */}
-      <div className="absolute top-3 left-3 bg-slate-950/75 backdrop-blur-md border border-white/15 rounded-lg px-3 py-2 text-[11px] text-slate-100 space-y-1 pointer-events-none shadow-lg">
-        <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
-          3D Compartments
+      <div className="absolute top-3 left-3 bg-slate-950/80 backdrop-blur-md border border-white/15 rounded-lg px-3 py-2 text-[11px] text-slate-100 space-y-1.5 pointer-events-none shadow-lg max-w-[260px]">
+        <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+          <span>{viewSpace === 'atlas' ? 'Standard Brain (MNI)' : 'Patient Native 3D'}</span>
         </div>
-        {manifest?.available_classes.map((cls) => {
-          const isHidden = Boolean(hiddenClasses?.[cls]);
-          return (
-            <div key={cls} className={`flex items-center gap-2 ${isHidden ? 'opacity-40 line-through' : ''}`}>
-              <span
-                className="inline-block w-2.5 h-2.5 rounded-sm ring-1 ring-white/30 shrink-0"
-                style={{ backgroundColor: manifest?.colors?.[cls] ?? CLASS_COLORS[cls] ?? '#cccccc' }}
-              />
-              <span>{classLabels?.[cls] ?? cls}</span>
+
+        {activeGradcamHud && gradcamSurfaces && (
+          <div className="space-y-1 pb-1.5 border-b border-white/15">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+              3D Grad-CAM Isosurfaces (Exp.)
             </div>
-          );
-        })}
-        {manifest && manifest.available_classes.length === 0 && !error && (
-          <div className="text-slate-300">No foreground surfaces predicted</div>
+            {gradcam3dLabel && (
+              <div className="text-[10px] text-amber-100/90 leading-snug">{gradcam3dLabel}</div>
+            )}
+            {gradcamSurfaces.map((shell) => (
+              <div key={shell.level} className="flex items-center gap-2">
+                <span
+                  className="inline-block w-2.5 h-2.5 rounded-full ring-1 ring-white/40 shrink-0"
+                  style={{ backgroundColor: shell.color }}
+                />
+                <span>{shell.label}</span>
+              </div>
+            ))}
+            {gradcam3dThreshold !== undefined && (
+              <div className="text-[10px] text-slate-300">
+                Relative positive evidence (thr {gradcam3dThreshold.toFixed(2)})
+              </div>
+            )}
+          </div>
         )}
+
+        {showSegmentation && (
+          <div className="space-y-1">
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+              {activeGradcamHud ? 'Segmentation Backdrop' : '3D Compartments'}
+            </div>
+            {manifest?.available_classes.map((cls) => {
+              const isHidden = Boolean(hiddenClasses?.[cls]);
+              return (
+                <div key={cls} className={`flex items-center gap-2 ${isHidden ? 'opacity-40 line-through' : ''}`}>
+                  <span
+                    className="inline-block w-2.5 h-2.5 rounded-sm ring-1 ring-white/30 shrink-0"
+                    style={{ backgroundColor: manifest?.colors?.[cls] ?? CLASS_COLORS[cls] ?? '#cccccc' }}
+                  />
+                  <span>{classLabels?.[cls] ?? cls}</span>
+                </div>
+              );
+            })}
+            {manifest && manifest.available_classes.length === 0 && !error && (
+              <div className="text-slate-300">No foreground surfaces predicted</div>
+            )}
+          </div>
+        )}
+
         {!manifest && !error && (
           <div className="text-slate-300">Loading 3D meshes…</div>
         )}
@@ -586,13 +701,15 @@ export function PlotlyBrainViewer({
       <div className="absolute bottom-3 left-3 bg-slate-950/60 backdrop-blur-sm border border-white/10 rounded px-2 py-1 text-[10px] text-slate-300 pointer-events-none">
         Drag to rotate · Scroll to zoom · Right-click to pan
       </div>
-      {correctedCaseKey && loadedJob !== jobId && (
+      {correctedCaseKey && loadedKey !== expectedLoadKey && (
         <div
           role="status"
           className="absolute inset-0 grid place-items-center bg-slate-950/75 backdrop-blur-[2px] text-sm text-slate-100"
         >
           <span className="px-4 py-2 rounded-lg bg-slate-900/90 border border-white/15 shadow-lg">
-            Loading native-space 3D surfaces…
+            {viewSpace === 'atlas'
+              ? 'Loading standard-brain (MNI152NLin6Asym) 3D surfaces…'
+              : 'Loading native-space 3D surfaces…'}
           </span>
         </div>
       )}

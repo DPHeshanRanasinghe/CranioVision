@@ -34,7 +34,7 @@ app = FastAPI(
     description=(
         "Local research prototype for five-label post-treatment glioma MRI segmentation."
     ),
-    version="2.1.0",
+    version="2.2.0",
 )
 
 # CORS — allow the Next.js frontend running on localhost:3000 (dev)

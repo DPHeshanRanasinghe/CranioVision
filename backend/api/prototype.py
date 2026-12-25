@@ -18,7 +18,14 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response
 from PIL import Image, ImageColor
 
-from services.corrected_inference import MODELS, model_files, predict
+from services.case_report_pdf import build_case_comparison_pdf_from_run
+from services.corrected_inference import (
+    GRADCAM_MODELS,
+    MODELS,
+    compute_model_gradcam,
+    model_files,
+    predict,
+)
 from src.cranovision.data.preprocessing_v2 import (
     MODALITY_ORDER_V2, load_verified_manifest_v2, resolve_case_paths_v2,
 )
@@ -29,6 +36,12 @@ ROOT = Path(__file__).resolve().parents[2]
 GUIDE = json.loads((ROOT / "data/measurement_guide.json").read_text(encoding="utf-8"))
 DATA = Path(os.getenv("CRANIOVISION_DATA_DIR", str(ROOT / "data/raw/BraTS2024_small_dataset")))
 OUTPUT = Path(os.getenv("CRANIOVISION_JOB_DIR", str(ROOT / "outputs/prototype_jobs")))
+ATLAS_TEMPLATE_DIR = Path(
+    os.getenv("CRANIOVISION_ATLAS_TEMPLATE_DIR", str(ROOT / "outputs/atlas_registration_feasibility/templates"))
+)
+ATLAS_CACHE_DIR = Path(
+    os.getenv("CRANIOVISION_ATLAS_CACHE_DIR", str(ROOT / "outputs/atlas_registration_feasibility/cache"))
+)
 FOLD = load_verified_manifest_v2()["folds"][0]
 LOCKED_GROUPS = {case.rsplit("-", 1)[0].casefold() for case in FOLD["test_cases"]}
 UPLOAD_NAME = re.compile(r"([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})-(t1n|t1c|t2w|t2f|seg)(\.nii(?:\.gz)?)", re.I)
@@ -36,6 +49,10 @@ UPLOAD_LIMIT = 128 * 1024**2
 worker = ThreadPoolExecutor(max_workers=1)
 lock = Lock()
 jobs: dict[str, dict] = {}
+run_atlas: dict[str, dict] = {}
+_mni6_brain_shell_cache: dict[str, object] = {}
+VALID_GRADCAM_CLASSES = (1, 2, 3, 4)
+VALID_VIEW_SPACES = ("patient", "template")
 
 
 def available(model_id: str) -> bool:
@@ -46,7 +63,15 @@ def available(model_id: str) -> bool:
 @router.get("/models")
 def models():
     return [
-        {"id": key, "name": name, "checkpoint": checkpoint, "available": available(key)}
+        {
+            "id": key,
+            "name": name,
+            "checkpoint": checkpoint,
+            "available": available(key),
+            "gradcam_supported": key in GRADCAM_MODELS,
+            "gradcam_target_layer": GRADCAM_MODELS[key]["target_layer"] if key in GRADCAM_MODELS else None,
+            "gradcam_approx_cpu_seconds": GRADCAM_MODELS[key]["approx_cpu_seconds"] if key in GRADCAM_MODELS else None,
+        }
         for key, (name, checkpoint, _, _) in MODELS.items()
     ]
 
@@ -220,7 +245,7 @@ def get_job(job_id: str, *, completed: bool = False) -> dict:
 @router.get("/jobs/{job_id}")
 def job_status(job_id: str):
     job = get_job(job_id)
-    return {key: value for key, value in job.items() if key not in {"paths", "reference"}}
+    return {key: value for key, value in job.items() if key not in {"paths", "reference", "gradcam", "atlas_context"}}
 
 
 @router.get("/runs/{run_id}")
@@ -268,403 +293,305 @@ def download(job_id: str):
     return FileResponse(OUTPUT / job_id / "prediction.nii.gz", filename=f"{job['case_id']}-{job['model']}-seg.nii.gz")
 
 
-def _build_axial_preview_png(t1c_path: Path, mask_path: Path, classes: list[dict]) -> tuple[bytes, int, int]:
-    """Render a crisp side-by-side T1c & segmentation overlay axial preview (PNG bytes, 1-based slice, total slices)."""
-    t1c_nii = nib.load(t1c_path)
-    mask_nii = nib.load(mask_path)
-    mask_vol = np.asarray(mask_nii.dataobj)
-    n_slices = int(mask_vol.shape[2])
-    fg_per_slice = np.count_nonzero(mask_vol > 0, axis=(0, 1))
-    z_idx = int(np.argmax(fg_per_slice)) if int(fg_per_slice.max()) > 0 else (n_slices // 2)
+def _build_pdf_atlas_context(run_id: str, run_jobs: dict[str, dict]) -> dict | None:
+    """Build read-only atlas summary for the case PDF strictly from already-completed QC-verified state."""
+    with lock:
+        entry = run_atlas.get(run_id)
+        entry_copy = entry.copy() if entry is not None else None
+    if entry_copy is None:
+        return None
+    state = entry_copy.get("state")
+    if state == "failed":
+        return {"verified": False, "reason": entry_copy.get("error") or "Standard-brain registration failed"}
+    if state != "completed":
+        return None
+    reg_res = entry_copy.get("result") or {}
+    qc = reg_res.get("qc") or {}
+    if not qc.get("qc_passed"):
+        reasons = qc.get("failure_reasons") or ["Registration QC failed"]
+        return {"verified": False, "reason": "; ".join(str(r) for r in reasons)}
 
-    plane = np.rot90(np.asarray(t1c_nii.dataobj[:, :, z_idx], dtype=np.float32))
-    fg_vals = plane[plane != 0]
-    low, high = np.percentile(fg_vals, (1, 99)) if fg_vals.size else (0.0, 1.0)
-    gray = np.clip((plane - low) / max(high - low, 1e-6), 0, 1) * 255.0
-    gray[plane == 0] = 0.0
-    base_rgb = np.repeat(gray[..., None], 3, axis=2)
+    metrics = qc.get("metrics") or {}
+    jac = metrics.get("jacobian") or {}
+    qc_summary: dict[str, str] = {}
+    if metrics.get("whole_brain_dice") is not None:
+        qc_summary["Whole-brain Dice"] = f"{float(metrics['whole_brain_dice']):.3f}"
+    if metrics.get("healthy_brain_dice") is not None:
+        qc_summary["Healthy Dice"] = f"{float(metrics['healthy_brain_dice']):.3f}"
+    if metrics.get("healthy_ncc") is not None:
+        qc_summary["Healthy NCC"] = f"{float(metrics['healthy_ncc']):.3f}"
+    if metrics.get("brain_centroid_shift_mm") is not None:
+        qc_summary["Centroid shift"] = f"{float(metrics['brain_centroid_shift_mm']):.2f} mm"
+    if jac.get("pct_nonpositive_healthy") is not None:
+        qc_summary["Non-pos det(J)"] = f"{float(jac['pct_nonpositive_healthy']):.3f}%"
+    if jac.get("min_det_j_healthy") is not None:
+        qc_summary["Min det(J)"] = f"{float(jac['min_det_j_healthy']):.3f}"
 
-    overlay_rgb = base_rgb.copy()
-    labels_2d = np.rot90(mask_vol[:, :, z_idx])
-    alpha = 0.62
-    for entry in classes:
-        region = labels_2d == entry["value"]
-        if region.any():
-            rgb = np.asarray(ImageColor.getrgb(entry["color"]), dtype=np.float32)
-            overlay_rgb[region] = overlay_rgb[region] * (1.0 - alpha) + rgb * alpha
+    regions_rows: list[dict[str, str]] = []
+    # Prefer already-cached per-job atlas_context (nnU-Net first, then others) — pure read-only
+    preferred_jobs = sorted(
+        run_jobs.values(),
+        key=lambda j: (0 if j.get("model") == "nnunet" else 1 if j.get("model") == "attention_unet" else 2),
+    )
+    for j in preferred_jobs:
+        ctx = j.get("atlas_context")
+        if not isinstance(ctx, dict) or not ctx.get("atlas_available"):
+            continue
+        model_label = MODELS.get(str(j.get("model")), (str(j.get("model")),))[0]
+        comp_map = ctx.get("compartments") or {}
+        for comp_code in ("ET", "NETC", "SNFH", "RC"):
+            comp = comp_map.get(comp_code)
+            if not isinstance(comp, dict) or not comp.get("present"):
+                continue
+            lat = str((comp.get("hemisphere") or {}).get("lateralization") or "—").replace("_", " ").title()
+            for bucket in ("top_cortical_regions", "top_subcortical_regions"):
+                for hit in (comp.get(bucket) or [])[:2]:
+                    regions_rows.append({
+                        "region": str(hit.get("region_name") or "—"),
+                        "hemisphere": lat,
+                        "compartment": f"{comp_code} ({model_label})",
+                        "overlap_summary": f"{float(hit.get('pct_of_compartment', 0.0)):.1f}% of {comp_code}",
+                    })
+        if regions_rows:
+            break
 
-    # Preserve physical in-plane aspect ratio and compose clean side-by-side canvas
-    spacing = nib.affines.voxel_sizes(t1c_nii.affine)[:2]
-    panel_h = 230
-    scale_x = float(spacing[0] / max(float(spacing.min()), 1e-6))
-    scale_y = float(spacing[1] / max(float(spacing.min()), 1e-6))
-    raw_h, raw_w = base_rgb.shape[:2]
-    aspect = (raw_w * scale_x) / max(raw_h * scale_y, 1e-6)
-    panel_w = max(80, min(260, int(round(panel_h * aspect))))
+    return {
+        "verified": True,
+        "template_edition": "MNI152NLin6Asym (1 mm LAS)",
+        "atlas_name": "FSL Harvard-Oxford Cortical & Subcortical",
+        "threshold": "maxprob-thr25 (25%)",
+        "method": "Lesion/Cavity-Masked ANTs SyN (cached)",
+        "qc_metrics": qc_summary,
+        "regions": regions_rows[:8],
+    }
 
-    left_img = Image.fromarray(base_rgb.astype(np.uint8)).resize((panel_w, panel_h), Image.Resampling.BILINEAR)
-    right_img = Image.fromarray(overlay_rgb.astype(np.uint8)).resize((panel_w, panel_h), Image.Resampling.NEAREST)
 
-    pad = 12
-    canvas = Image.new("RGB", (panel_w * 2 + pad * 3, panel_h + pad * 2), color=(13, 20, 32))
-    canvas.paste(left_img, (pad, pad))
-    canvas.paste(right_img, (panel_w + pad * 2, pad))
+def _run_report_response(run_id: str, *, inline: bool = False) -> Response:
+    with lock:
+        matching: dict[str, dict] = {}
+        for key, item in jobs.items():
+            if item.get("batch_id") == run_id or key == run_id:
+                snap = item.copy()
+                if "gradcam" in item and isinstance(item["gradcam"], dict):
+                    snap["gradcam"] = {k: v.copy() for k, v in item["gradcam"].items()}
+                matching[key] = snap
+    if not matching:
+        raise HTTPException(404, "This run is unavailable. Start a new case if the local server restarted.")
 
-    buf = io.BytesIO()
-    canvas.save(buf, format="PNG")
-    return buf.getvalue(), z_idx + 1, n_slices
+    first_job = next(iter(matching.values()))
+    case_id = str(first_job["case_id"])
+    atlas_ctx = _build_pdf_atlas_context(run_id, matching)
+    availability = {model_id: available(model_id) for model_id in MODELS}
+
+    pdf_bytes = build_case_comparison_pdf_from_run(
+        run_id=run_id,
+        run_jobs=matching,
+        output_dir=OUTPUT,
+        guide=GUIDE,
+        atlas_context=atlas_ctx,
+        model_availability=availability,
+    )
+    disposition = "inline" if inline else "attachment"
+    return Response(
+        pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{case_id}-case-comparison-research.pdf"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/runs/{run_id}/report")
+def run_report(run_id: str, inline: bool = False):
+    """Standalone comprehensive case-level comparison PDF covering all 3 models (or explicit partial status)."""
+    return _run_report_response(run_id, inline=inline)
 
 
 @router.get("/jobs/{job_id}/report")
 def report(job_id: str, inline: bool = False):
-    from xml.sax.saxutils import escape
+    """Unified case-level comparison PDF for the run containing ``job_id``."""
+    job = get_job(job_id, completed=True)
+    return _run_report_response(job["batch_id"], inline=inline)
 
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-    from reportlab.lib.units import mm
-    from reportlab.platypus import Image as RLImage, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+def _serialize_atlas_state(entry: dict | None) -> dict:
+    if entry is None:
+        return {"state": "idle"}
+    state = entry.get("state", "idle")
+    payload: dict = {"state": state, "method": entry.get("method", "syn_masked")}
+    if state == "failed":
+        payload["error"] = entry.get("error", "Standard-brain registration failed.")
+        return payload
+    if state != "completed":
+        return payload
+
+    res = entry.get("result") or {}
+    qc = res.get("qc") or {}
+    meta = res.get("metadata") or {}
+    prov = meta.get("template_and_atlas_provenance") or {}
+    grid = prov.get("canonical_grid") or {}
+    payload.update({
+        "case_id": res.get("case_id"),
+        "from_cache": bool(res.get("from_cache", False)),
+        "elapsed_seconds": meta.get("elapsed_seconds"),
+        "qc_passed": bool(qc.get("qc_passed", False)),
+        "suppress_atlas_interpretation": bool(qc.get("suppress_atlas_interpretation", True)),
+        "qc": qc,
+        "template_shape": list(grid.get("shape", [182, 218, 182])),
+        "template_orientation": list(grid.get("axcodes", "LAS")),
+        "template_edition": prov.get("template_edition", "MNI152NLin6Asym (1 mm LAS)"),
+        "atlas_edition": prov.get("atlas_edition", "FSL Harvard-Oxford Cortical & Subcortical maxprob-thr25-1mm"),
+        "probability_threshold_pct": prov.get("atlas_probability_threshold_pct", 25),
+        "atlas_license": prov.get("atlas_license", "FSL Academic / Non-Commercial License"),
+        "disclaimer": prov.get("exploratory_disclaimer", "Exploratory anatomical context only; not for clinical localization or surgical risk assessment."),
+    })
+    return payload
+
+
+def _execute_atlas_registration(run_id: str, case_id: str, t1n_path: Path, lesion_mask_path: Path | None) -> None:
+    os.environ.setdefault("ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS", "4")
+    from src.cranovision.atlas.registration_v2 import register_patient_to_mni_v2
+
+    with lock:
+        run_atlas[run_id] = {"state": "running", "method": "syn_masked", "case_id": case_id}
+    try:
+        res = register_patient_to_mni_v2(
+            case_id=case_id,
+            t1_path=t1n_path,
+            lesion_mask_path=lesion_mask_path,
+            method="syn_masked",
+            cache_dir=ATLAS_CACHE_DIR,
+            template_dir=ATLAS_TEMPLATE_DIR,
+            use_cache=True,
+            enforce_outer_test_lock=True,
+        )
+    except Exception as exc:
+        log.exception("Standard-brain registration failed for run %s", run_id)
+        message = str(exc) if isinstance(exc, (ValueError, PermissionError, FileNotFoundError)) else (
+            "Standard-brain registration failed. Check the local server log."
+        )
+        with lock:
+            run_atlas[run_id] = {"state": "failed", "method": "syn_masked", "case_id": case_id, "error": message}
+    else:
+        with lock:
+            run_atlas[run_id] = {"state": "completed", "method": "syn_masked", "case_id": case_id, "result": res}
+
+
+@router.post("/runs/{run_id}/atlas")
+def start_run_atlas(run_id: str, response: Response):
+    """Opt-in asynchronous lesion/cavity-masked SyN registration to MNI152NLin6Asym with QC gate."""
+    with lock:
+        initial = jobs.get(run_id)
+        if initial is None or initial["batch_id"] != run_id:
+            raise HTTPException(404, "This run is unavailable. Start a new case if the local server restarted.")
+        case_id = str(initial["case_id"])
+        t1n_path = initial["paths"]["t1n"]
+        # Use an already-completed model prediction for lesion/cavity cost-function masking (never ground truth)
+        completed_for_run = [
+            (key, item["model"]) for key, item in jobs.items()
+            if item["batch_id"] == run_id and item["status"] == "completed"
+        ]
+        existing = run_atlas.get(run_id)
+        if existing and existing.get("state") == "completed":
+            response.status_code = 200
+            return _serialize_atlas_state(existing)
+        if existing and existing.get("state") in ("queued", "running"):
+            response.status_code = 202
+            return _serialize_atlas_state(existing)
+        entry = {"state": "queued", "method": "syn_masked", "case_id": case_id}
+        run_atlas[run_id] = entry
+
+    if case_id.casefold() in LOCKED_GROUPS or case_id.rsplit("-", 1)[0].casefold() in LOCKED_GROUPS:
+        with lock:
+            run_atlas.pop(run_id, None)
+        raise HTTPException(403, "This case belongs to a locked Fold 0 outer-test group.")
+
+    lesion_mask_path: Path | None = None
+    if completed_for_run:
+        priority = {"nnunet": 0, "attention_unet": 1, "swin_unetr": 2}
+        best_jid = min(completed_for_run, key=lambda pair: priority.get(pair[1], 9))[0]
+        candidate = OUTPUT / best_jid / "prediction.nii.gz"
+        if candidate.is_file():
+            lesion_mask_path = candidate
+
+    worker.submit(_execute_atlas_registration, run_id, case_id, t1n_path, lesion_mask_path)
+    with lock:
+        current = run_atlas.get(run_id, entry).copy()
+    response.status_code = 200 if current.get("state") == "completed" else 202
+    return _serialize_atlas_state(current)
+
+
+@router.get("/runs/{run_id}/atlas")
+def get_run_atlas(run_id: str):
+    """Return standard-brain registration & QC status for ``run_id``."""
+    with lock:
+        initial = jobs.get(run_id)
+        if initial is None or initial["batch_id"] != run_id:
+            raise HTTPException(404, "This run is unavailable. Start a new case if the local server restarted.")
+        entry = run_atlas.get(run_id)
+        entry_copy = entry.copy() if entry is not None else None
+    return _serialize_atlas_state(entry_copy)
+
+
+def _require_verified_atlas(run_id: str) -> dict:
+    with lock:
+        entry = run_atlas.get(run_id)
+        entry_copy = entry.copy() if entry is not None else None
+    if not entry_copy or entry_copy.get("state") != "completed":
+        raise HTTPException(409, "Run standard-brain registration for this scan before opening Standard Brain view.")
+    reg_res = entry_copy.get("result") or {}
+    if not (reg_res.get("qc") or {}).get("qc_passed", False):
+        raise HTTPException(
+            409,
+            "Standard-brain registration did not pass independent alignment QC; template view and atlas context are suppressed.",
+        )
+    return reg_res
+
+
+def _ensure_template_prediction_path(job_id: str, reg_result: dict) -> Path:
+    import ants
+    from src.cranovision.atlas.registration_v2 import apply_cached_registration_v2
+
+    out_path = OUTPUT / job_id / "prediction_mni6.nii.gz"
+    if out_path.is_file():
+        return out_path
+    warped = apply_cached_registration_v2(
+        reg_result,
+        OUTPUT / job_id / "prediction.nii.gz",
+        volume_type="discrete_mask",
+        direction="forward",
+        template_dir=ATLAS_TEMPLATE_DIR,
+    )
+    tmp_path = OUTPUT / job_id / f".prediction_mni6.{uuid4().hex}.nii.gz"
+    ants.image_write(warped, str(tmp_path))
+    os.replace(tmp_path, out_path)
+    return out_path
+
+
+@router.get("/jobs/{job_id}/atlas-context")
+def job_atlas_context(job_id: str):
+    """Return QC-gated exploratory Harvard-Oxford anatomical context for one completed model prediction."""
+    from src.cranovision.atlas.registration_v2 import compute_exploratory_atlas_context_v2
 
     job = get_job(job_id, completed=True)
-    result = job["result"]
-    name, checkpoint, _, _ = MODELS[job["model"]]
-    mri = nib.load(job["paths"]["t1n"])
-    spacing = " × ".join(f"{value:.2f}" for value in nib.affines.voxel_sizes(mri.affine))
-    orientation = "".join(result.get("orientation", [])) or "Native"
+    with lock:
+        atlas_entry = run_atlas.get(job["batch_id"])
+        atlas_copy = atlas_entry.copy() if atlas_entry is not None else None
+    if not atlas_copy or atlas_copy.get("state") != "completed":
+        raise HTTPException(409, "Run standard-brain registration for this scan before requesting atlas context.")
 
-    buffer = io.BytesIO()
-    page_w, _ = A4
-    margin = 16 * mm
-    usable_w = page_w - 2 * margin
-    document = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        leftMargin=margin,
-        rightMargin=margin,
-        topMargin=16 * mm,
-        bottomMargin=18 * mm,
-        title=f"CranioVision Research Report — {job['case_id']} ({name})",
+    reg_result = atlas_copy["result"]
+    ctx = compute_exploratory_atlas_context_v2(
+        native_mask_path=OUTPUT / job_id / "prediction.nii.gz",
+        registration_result=reg_result,
     )
-
-    base_styles = getSampleStyleSheet()
-    navy = colors.HexColor("#0B2545")
-    slate_900 = colors.HexColor("#111827")
-    slate_600 = colors.HexColor("#4B5563")
-    slate_200 = colors.HexColor("#E5E7EB")
-    ice_bg = colors.HexColor("#F1F5F9")
-    brand_bg = colors.HexColor("#EFF6FF")
-    amber_bg = colors.HexColor("#FFFBEB")
-    amber_border = colors.HexColor("#F59E0B")
-    sky_bg = colors.HexColor("#F0F9FF")
-    sky_border = colors.HexColor("#7DD3FC")
-
-    s_title = ParagraphStyle("CVTitle", parent=base_styles["Title"], fontName="Helvetica-Bold", fontSize=18, leading=22, textColor=colors.white, alignment=0, spaceAfter=2)
-    s_subtitle = ParagraphStyle("CVSub", parent=base_styles["BodyText"], fontName="Helvetica", fontSize=9.5, leading=13, textColor=colors.HexColor("#DBEAFE"), spaceAfter=0)
-    s_h2 = ParagraphStyle("CVH2", parent=base_styles["Heading2"], fontName="Helvetica-Bold", fontSize=11.5, leading=15, textColor=navy, spaceBefore=10, spaceAfter=4)
-    s_h3 = ParagraphStyle("CVH3", parent=base_styles["Heading3"], fontName="Helvetica-Bold", fontSize=9.5, leading=13, textColor=slate_900, spaceBefore=6, spaceAfter=3)
-    s_body = ParagraphStyle("CVBody", parent=base_styles["BodyText"], fontName="Helvetica", fontSize=8.8, leading=12.5, textColor=slate_900, spaceAfter=4)
-    s_small = ParagraphStyle("CVSmall", parent=base_styles["BodyText"], fontName="Helvetica", fontSize=8.0, leading=11.2, textColor=slate_600, spaceAfter=3)
-    s_cell = ParagraphStyle("CVCell", parent=base_styles["BodyText"], fontName="Helvetica", fontSize=8.3, leading=11.2, textColor=slate_900, spaceAfter=0)
-    s_cell_bold = ParagraphStyle("CVCellBold", parent=s_cell, fontName="Helvetica-Bold")
-    s_mono = ParagraphStyle("CVMono", parent=s_cell, fontName="Courier", fontSize=8.2)
-    s_warn = ParagraphStyle("CVWarn", parent=s_small, fontName="Helvetica-Bold", textColor=colors.HexColor("#92400E"), spaceAfter=0)
-
-    def p(text: str, style=s_body) -> Paragraph:
-        return Paragraph(escape(text), style)
-
-    def styled_table(headers, rows, widths, right_cols=()):
-        grid = Table([headers, *rows], colWidths=widths, repeatRows=1, hAlign="LEFT")
-        cmds = [
-            ("BACKGROUND", (0, 0), (-1, 0), navy),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, 0), 8.4),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-            ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
-            ("LINEBELOW", (0, 0), (-1, -1), 0.4, slate_200),
-            ("BOX", (0, 0), (-1, -1), 0.5, slate_200),
-        ]
-        for col in right_cols:
-            cmds.append(("ALIGN", (col, 0), (col, -1), "RIGHT"))
-        grid.setStyle(TableStyle(cmds))
-        return grid
-
-    story = []
-
-    # 1. Navy Header Banner
-    banner = Table(
-        [[
-            Paragraph("<b>CranioVision</b>", s_title),
-            Paragraph("Post-Treatment Glioma MRI · Research Segmentation Report", s_subtitle),
-        ]],
-        colWidths=[usable_w * 0.34, usable_w * 0.66],
-    )
-    banner.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), navy),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING", (0, 0), (-1, -1), 10),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
-        ("LEFTPADDING", (0, 0), (-1, -1), 12),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 12),
-    ]))
-    story.append(banner)
-
-    scope_bar = Table(
-        [[Paragraph("RESEARCH USE ONLY — Automated Fold 0 development segmentation. Not cleared for clinical diagnosis or surgical planning.", s_warn)]],
-        colWidths=[usable_w],
-    )
-    scope_bar.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), amber_bg),
-        ("BOX", (0, 0), (-1, -1), 0.75, amber_border),
-        ("TOPPADDING", (0, 0), (-1, -1), 5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-        ("LEFTPADDING", (0, 0), (-1, -1), 8),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-    ]))
-    story.extend([Spacer(1, 5), scope_bar, Spacer(1, 8)])
-
-    # 2. Scan & Model Metadata Summary Card
-    ref_status = "Supplied (single-scan scores in Section 2)" if "reference_dice" in result else "Not supplied"
-    meta_rows = [
-        [p("Case ID", s_cell_bold), p(job["case_id"], s_mono), p("Selected Model", s_cell_bold), p(f"{name} ({checkpoint})", s_cell)],
-        [p("Native Grid", s_cell_bold), p(f"{' × '.join(map(str, result['shape']))} voxels ({orientation})", s_mono), p("Compute Device", s_cell_bold), p(result["device"].upper(), s_mono)],
-        [p("Voxel Spacing", s_cell_bold), p(f"{spacing} mm", s_mono), p("Reference Annotation", s_cell_bold), p(ref_status, s_cell)],
-    ]
-    meta_tbl = Table(meta_rows, colWidths=[usable_w * 0.16, usable_w * 0.34, usable_w * 0.19, usable_w * 0.31])
-    meta_tbl.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), ice_bg),
-        ("BOX", (0, 0), (-1, -1), 0.5, slate_200),
-        ("INNERGRID", (0, 0), (-1, -1), 0.35, slate_200),
-        ("TOPPADDING", (0, 0), (-1, -1), 4.5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4.5),
-        ("LEFTPADDING", (0, 0), (-1, -1), 6),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-    ]))
-    story.append(meta_tbl)
-
-    # 3. Embedded Axial T1c vs. Segmentation Preview Strip
-    try:
-        png_bytes, z_one, z_total = _build_axial_preview_png(
-            job["paths"]["t1c"], OUTPUT / job_id / "prediction.nii.gz", result["classes"],
-        )
-        preview_im = RLImage(io.BytesIO(png_bytes))
-        max_w = usable_w
-        max_h = 56 * mm
-        ratio = min(max_w / max(preview_im.imageWidth, 1), max_h / max(preview_im.imageHeight, 1))
-        preview_im.drawWidth = preview_im.imageWidth * ratio
-        preview_im.drawHeight = preview_im.imageHeight * ratio
-        preview_im.hAlign = "CENTER"
-        story.extend([
-            Spacer(1, 7),
-            preview_im,
-            p(
-                f"Native T1c MRI (left) and {name} 5-label overlay (right) — axial slice {z_one} of {z_total} "
-                "(automatically centered on peak predicted foreground; native MRI space).",
-                s_small,
-            ),
-        ])
-    except Exception:
-        log.debug("Skipping embedded PDF preview for job %s", job_id, exc_info=True)
-
-    # 4. Section 1: Predicted Volume Breakdown (4 Colored Compartments distinct from 2 Combined Regions)
-    volumes = {item["code"]: item["volume_ml"] for item in result["classes"]}
-    volumes["TC"] = volumes.get("ET", 0.0) + volumes.get("NETC", 0.0)
-    volumes["WT"] = volumes["TC"] + volumes.get("SNFH", 0.0)
-
-    story.append(p("1. Predicted Volume Breakdown (mL)", s_h2))
-    story.append(p("All volumes are reported in millilitres (1 mL = 1 cm³) on the scan's native voxel grid. Four mutually exclusive colored compartments are separated from the two derived combined tumor regions.", s_small))
-
-    story.append(p("A. Four Colored Compartments (Mutually Exclusive — Shown in Viewer)", s_h3))
-    comp_order = ["ET", "NETC", "SNFH", "RC"]
-    ordered_classes = [
-        next((item for item in result["classes"] if item["code"] == code), None)
-        for code in comp_order
-    ]
-    display_classes = [item for item in ordered_classes if item is not None] or list(result["classes"])
-    comp_rows = []
-    comp_style_extra = []
-    for row_idx, item in enumerate(display_classes, start=1):
-        code = item["code"]
-        term, meaning = GUIDE["regions"].get(code, (item["name"], ""))
-        comp_rows.append([
-            "",
-            p(f"{term} ({code})", s_cell_bold),
-            p(meaning, s_cell),
-            p(f"{item['volume_ml']:.2f} mL", s_mono),
-        ])
-        comp_style_extra.append(("BACKGROUND", (0, row_idx), (0, row_idx), colors.HexColor(item["color"])))
-
-    comp_tbl = styled_table(
-        ["Color", "Compartment", "Plain-language meaning", "Volume (mL)"],
-        comp_rows,
-        [usable_w * 0.07, usable_w * 0.27, usable_w * 0.50, usable_w * 0.16],
-        right_cols=(3,),
-    )
-    if comp_style_extra:
-        comp_tbl.setStyle(TableStyle(comp_style_extra))
-    story.append(comp_tbl)
-
-    story.append(p("B. Combined Tumor Regions (Derived Sums — Exclude Resection Cavity; Do Not Add Again)", s_h3))
-    combo_defs = [
-        ("TC", "NETC + ET", volumes["TC"]),
-        ("WT", "NETC + SNFH + ET", volumes["WT"]),
-    ]
-    combo_rows = []
-    for code, formula, val in combo_defs:
-        term, meaning = GUIDE["regions"].get(code, (code, ""))
-        combo_rows.append([
-            p(f"{term} ({code})", s_cell_bold),
-            p(formula, s_mono),
-            p(meaning, s_cell),
-            p(f"{val:.2f} mL", s_mono),
-        ])
-    story.append(styled_table(
-        ["Combined Region", "Formula", "Plain-language meaning", "Volume (mL)"],
-        combo_rows,
-        [usable_w * 0.24, usable_w * 0.17, usable_w * 0.43, usable_w * 0.16],
-        right_cols=(3,),
-    ))
-
-    # 5. Section 2: Reference Annotation Comparison (explicitly labeled as requiring reference mask)
-    reference_start = len(story)
-    story.append(p("2. Comparison with Reference Annotation (Requires Reference Mask)", s_h2))
-    if "reference_dice" in result:
-        story.append(p(
-            f"Macro-4 All-State Dice (this scan): {result['macro4_dice']:.3f} — equal average of ET, TC, WT, and RC Dice against the supplied reference annotation. Single-scan scores do not represent expected accuracy on unseen patients.",
-            s_body,
-        ))
-        region_groups = [("ET", "Macro-4"), ("TC", "Macro-4 (NETC+ET)"), ("WT", "Macro-4 (NETC+SNFH+ET)"),
-                         ("RC", "Macro-4"), ("NETC", "Component"), ("SNFH", "Component")]
-        ref_rows = []
-        for code, group_label in region_groups:
-            if code not in result["reference_dice"]:
-                continue
-            score = result["reference_dice"][code]
-            detail = result.get("reference_regions", {}).get(code, {})
-            distance = detail.get("hd95_mm")
-            state = "—"
-            if detail:
-                state = {
-                    (True, True): "Both present",
-                    (False, False): "Both empty",
-                    (False, True): "Prediction empty (FN)",
-                    (True, False): "Reference empty (FP)",
-                }[detail["pred_present"], detail["ref_present"]]
-            term = GUIDE["regions"].get(code, (code, ""))[0]
-            ref_rows.append([
-                p(f"{term} ({code})", s_cell_bold),
-                p(group_label, s_small),
-                p(f"{score:.3f}", s_mono),
-                p(f"{distance:.2f} mm" if distance is not None else "—", s_mono),
-                p(state, s_cell),
-            ])
-        story.append(styled_table(
-            ["Region", "Group", "Dice", "HD95 (mm)", "Region status"],
-            ref_rows,
-            [usable_w * 0.33, usable_w * 0.21, usable_w * 0.10, usable_w * 0.15, usable_w * 0.21],
-            right_cols=(2, 3),
-        ))
-        empty_note = Table(
-            [[p(
-                "Empty-region rule: Under BraTS All-State scoring, when neither the reference annotation nor the model marks a region (Both empty), correctly predicting absence earns Dice 1.000. Boundary distance (HD95 in mm) requires surfaces in both masks and is unavailable (—) whenever either mask is empty.",
-                s_small,
-            )]],
-            colWidths=[usable_w],
-        )
-        empty_note.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), sky_bg),
-            ("BOX", (0, 0), (-1, -1), 0.6, sky_border),
-            ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-            ("LEFTPADDING", (0, 0), (-1, -1), 7),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-        ]))
-        story.extend([Spacer(1, 5), empty_note])
-    else:
-        story.append(p(
-            result.get("reference_error")
-            or "No reference annotation was supplied for this scan, so overlap (Dice) and boundary distance (HD95 in mm) cannot be computed.",
-            s_body,
-        ))
-
-    story[reference_start:] = [KeepTogether(story[reference_start:])]
-
-    # 6. Section 3: Cross-Model Agreement (when >= 2 completed predictions exist for the same run)
-    peers = completed_predictions(job["batch_id"])
-    if len(peers) >= 2:
-        story.append(p("3. Cross-Model Agreement Summary (Same Scan)", s_h2))
-        try:
-            agg = run_agreement(job["batch_id"])
-            pairs = agreement(job_id)
-            fg_str = "All masks empty" if agg["foreground_agreement"] is None else f"{agg['foreground_agreement'] * 100:.1f}%"
-            story.append(p(
-                f"Across all {agg['model_count']} completed models on {job['case_id']}: predicted-region foreground consensus is {fg_str} (whole-scan agreement including background: {agg['whole_volume_agreement'] * 100:.2f}%). Agreement measures model consistency, not accuracy.",
-                s_body,
-            ))
-            pair_rows = [
-                [
-                    p(f"{name} vs. {MODELS[row['model']][0]}", s_cell),
-                    p("Both masks empty" if row["foreground_agreement"] is None else f"{row['foreground_agreement'] * 100:.1f}%", s_mono),
-                ]
-                for row in pairs
-            ]
-            story.append(styled_table(
-                ["Model pair", "Foreground label agreement"],
-                pair_rows,
-                [usable_w * 0.65, usable_w * 0.35],
-                right_cols=(1,),
-            ))
-        except Exception:
-            log.debug("Skipping agreement section in PDF for job %s", job_id, exc_info=True)
-
-    # Put provenance with the scan and volume summary, before the reference section.
-    sec_num = "4" if len(peers) >= 2 else "3"
-    story.append(p(f"{sec_num}. Plain-Language Glossary", s_h2))
-    for term, meaning in GUIDE["terms"].items():
-        story.append(Paragraph(f"<b>{escape(term)}:</b> {escape(meaning)}", s_small))
-
-    prov_box = Table(
-        [[
-            Paragraph(
-                f"<b>Checkpoint SHA-256:</b> <font name='Courier'>{escape(result['checkpoint_sha256'])}</font><br/>"
-                "<b>Scope:</b> Research use only. Measurements describe an automated Fold 0 development mask in native MRI space. "
-                "Clinical diagnosis, Grad-CAM/XAI explanations, model ensembling, and atlas-based surgical-risk assessment are outside the scope of this report.",
-                s_small,
-            )
-        ]],
-        colWidths=[usable_w],
-    )
-    prov_box.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), brand_bg),
-        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#BFDBFE")),
-        ("TOPPADDING", (0, 0), (-1, -1), 6),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-        ("LEFTPADDING", (0, 0), (-1, -1), 8),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
-    ]))
-    story[reference_start:reference_start] = [Spacer(1, 5), prov_box]
-
-    def footer(page, doc):
-        page.saveState()
-        page.setStrokeColor(slate_200)
-        page.setLineWidth(0.5)
-        page.line(doc.leftMargin, 12 * mm, page_w - doc.rightMargin, 12 * mm)
-        page.setFont("Helvetica", 8)
-        page.setFillColor(colors.HexColor("#49617E"))
-        page.drawString(doc.leftMargin, 8.2 * mm, f"CranioVision · Research use only — not for clinical diagnosis · {job['case_id']} ({name})")
-        page.drawRightString(page_w - doc.rightMargin, 8.2 * mm, f"Page {doc.page}")
-        page.restoreState()
-
-    document.build(story, onFirstPage=footer, onLaterPages=footer)
-    disposition = "inline" if inline else "attachment"
-    return Response(buffer.getvalue(), media_type="application/pdf", headers={
-        "Content-Disposition": f'{disposition}; filename="{job["case_id"]}-{job["model"]}-research.pdf"',
-    })
+    ctx["model"] = job["model"]
+    ctx["model_name"] = MODELS[job["model"]][0]
+    with lock:
+        if job_id in jobs:
+            jobs[job_id]["atlas_context"] = ctx
+    return ctx
 
 
 def completed_predictions(run_id: str):
@@ -712,29 +639,190 @@ def agreement(job_id: str):
     return rows
 
 
-@router.get("/jobs/{job_id}/slice")
-def slice_png(job_id: str, axis: int, index: int, overlay: bool = True, opacity: float = 0.65,
-              disagreement: bool = False):
+def _gradcam_colormap_rgb(values: np.ndarray) -> np.ndarray:
+    """Map normalized [0, 1] heatmap values to a perceptual dark-red -> orange -> yellow RGB palette."""
+    v = np.clip(values, 0.0, 1.0)[..., None]
+    # Piecewise linear stops: 0.0->(120,10,40), 0.35->(220,50,32), 0.7->(250,155,20), 1.0->(255,250,165)
+    r = np.where(v < 0.35, 120 + (100 / 0.35) * v, np.where(v < 0.70, 220 + (30 / 0.35) * (v - 0.35), 250 + (5 / 0.30) * (v - 0.70)))
+    g = np.where(v < 0.35, 10 + (40 / 0.35) * v, np.where(v < 0.70, 50 + (105 / 0.35) * (v - 0.35), 155 + (95 / 0.30) * (v - 0.70)))
+    b = np.where(v < 0.35, 40 - (8 / 0.35) * v, np.where(v < 0.70, 32 - (12 / 0.35) * (v - 0.35), 20 + (145 / 0.30) * (v - 0.70)))
+    return np.concatenate([r, g, b], axis=-1)
+
+
+def _check_gradcam_request(job: dict, target_class: int) -> None:
+    if job["model"] not in GRADCAM_MODELS:
+        model_label = MODELS.get(job["model"], (job["model"],))[0]
+        raise HTTPException(
+            422,
+            f"Experimental Grad-CAM is enabled only for Attention U-Net M3E and nnU-Net v2. "
+            f"It is withheld for {model_label} and is never shared across models.",
+        )
+    if target_class not in VALID_GRADCAM_CLASSES:
+        raise HTTPException(422, "target_class must be one of 1 (NETC), 2 (SNFH), 3 (ET), or 4 (RC).")
+
+
+def _execute_gradcam(job_id: str, target_class: int) -> None:
+    with lock:
+        job = jobs.get(job_id)
+        if job is None:
+            return
+        gc_store = job.setdefault("gradcam", {})
+        gc_store[target_class] = {"state": "running", "target_class": target_class}
+        paths = job["paths"]
+        case_id = job["case_id"]
+        model_id = job["model"]
+    pred_path = OUTPUT / job_id / "prediction.nii.gz"
+    out_path = OUTPUT / job_id / f"gradcam_cls{target_class}.nii.gz"
+    try:
+        result = compute_model_gradcam(model_id, paths, pred_path, case_id, target_class, out_path)
+    except Exception as exc:
+        log.exception("Grad-CAM failed for job %s class %s", job_id, target_class)
+        message = str(exc) if isinstance(exc, ValueError) else "Grad-CAM computation failed. Check the local server log."
+        with lock:
+            if job_id in jobs:
+                jobs[job_id].setdefault("gradcam", {})[target_class] = {
+                    "state": "failed", "target_class": target_class, "error": message,
+                }
+    else:
+        with lock:
+            if job_id in jobs:
+                jobs[job_id].setdefault("gradcam", {})[target_class] = {
+                    "state": "completed", "target_class": target_class, "result": result,
+                }
+
+
+@router.post("/jobs/{job_id}/gradcam")
+def start_gradcam(job_id: str, target_class: int, response: Response):
     job = get_job(job_id, completed=True)
-    if axis not in (0, 1, 2) or not 0 <= index < job["result"]["shape"][axis]:
-        raise HTTPException(422, "Slice index is outside the source grid.")
+    _check_gradcam_request(job, target_class)
+    with lock:
+        gc_store = jobs[job_id].setdefault("gradcam", {})
+        existing = gc_store.get(target_class)
+        if existing and existing["state"] == "completed":
+            response.status_code = 200
+            return existing.copy()
+        if existing and existing["state"] in ("queued", "running"):
+            response.status_code = 202
+            return existing.copy()
+        entry = {"state": "queued", "target_class": target_class}
+        gc_store[target_class] = entry
+    worker.submit(_execute_gradcam, job_id, target_class)
+    with lock:
+        current = jobs[job_id].get("gradcam", {}).get(target_class, entry).copy()
+    response.status_code = 200 if current["state"] == "completed" else 202
+    return current
+
+
+@router.get("/jobs/{job_id}/gradcam/{target_class}")
+def gradcam_status(job_id: str, target_class: int):
+    job = get_job(job_id, completed=True)
+    _check_gradcam_request(job, target_class)
+    with lock:
+        entry = jobs[job_id].get("gradcam", {}).get(target_class)
+        if entry is None:
+            return {"state": "idle", "target_class": target_class}
+        return entry.copy()
+
+
+@router.get("/jobs/{job_id}/gradcam/{target_class}/surfaces")
+def gradcam_surfaces(job_id: str, target_class: int, threshold: float = 0.35):
+    """Extract Plotly-ready nested 3D scalar Grad-CAM isosurfaces directly from saved native float32 NIfTI."""
+    from src.cranovision.inference.gradcam_3d_v2 import extract_gradcam_3d_isosurfaces_v2
+
+    job = get_job(job_id, completed=True)
+    _check_gradcam_request(job, target_class)
+    if not (0.05 <= threshold <= 0.95):
+        raise HTTPException(422, "threshold must be between 0.05 and 0.95.")
+    with lock:
+        gc_entry = jobs[job_id].get("gradcam", {}).get(target_class)
+        gc_copy = gc_entry.copy() if gc_entry is not None else None
+    if not gc_copy or gc_copy.get("state") != "completed":
+        raise HTTPException(409, "Generate Grad-CAM for this class before requesting 3D attribution surfaces.")
+
+    gc_result = gc_copy.get("result") or {}
+    hm_path = OUTPUT / job_id / f"gradcam_cls{target_class}.nii.gz"
+    return extract_gradcam_3d_isosurfaces_v2(
+        heatmap_nifti_path=hm_path,
+        threshold=float(threshold),
+        target_class=target_class,
+        model_id=job["model"],
+        target_layer=str(gc_result.get("target_layer") or GRADCAM_MODELS[job["model"]]["target_layer"]),
+        status=str(gc_result.get("status") or "ok"),
+        status_reason=str(gc_result.get("status_reason") or ""),
+    )
+
+
+@router.get("/jobs/{job_id}/slice")
+def slice_png(
+    job_id: str,
+    axis: int,
+    index: int,
+    overlay: bool = True,
+    opacity: float = 0.65,
+    disagreement: bool = False,
+    gradcam_class: int | None = None,
+    space: str = "patient",
+):
+    job = get_job(job_id, completed=True)
+    if space not in VALID_VIEW_SPACES:
+        raise HTTPException(422, "space must be 'patient' or 'template'.")
+    if axis not in (0, 1, 2):
+        raise HTTPException(422, "Axis must be 0, 1, or 2.")
     if not 0 <= opacity <= 1:
         raise HTTPException(422, "Overlay opacity must be between 0 and 1.")
+    if disagreement and gradcam_class is not None:
+        raise HTTPException(422, "Cannot combine disagreement and Grad-CAM overlays in one slice.")
+
+    if space == "template":
+        if gradcam_class is not None:
+            raise HTTPException(
+                422,
+                "Standard-template Grad-CAM is not yet verified. Switch to Patient Native space to inspect Grad-CAM.",
+            )
+        if disagreement:
+            raise HTTPException(
+                422,
+                "Cross-model disagreement is shown in Patient Native space to preserve exact native voxel alignment.",
+            )
+        reg_result = _require_verified_atlas(job["batch_id"])
+        source = nib.load(reg_result["paths"]["warped_t1"])
+        mask_path = _ensure_template_prediction_path(job_id, reg_result)
+    else:
+        source = nib.load(job["paths"]["t1c"])
+        mask_path = OUTPUT / job_id / "prediction.nii.gz"
+
+    if not 0 <= index < source.shape[axis]:
+        raise HTTPException(422, "Slice index is outside the source grid.")
+
     selection = [slice(None)] * 3
     selection[axis] = index
     selection = tuple(selection)
-    source = nib.load(job["paths"]["t1c"])
     plane = np.rot90(np.asarray(source.dataobj[selection], dtype=np.float32))
     foreground = plane[plane != 0]
     low, high = np.percentile(foreground, (1, 99)) if foreground.size else (0.0, 1.0)
     gray = np.clip((plane - low) / max(high - low, 1e-6), 0, 1) * 255
     gray[plane == 0] = 0
     pixels = np.repeat(gray[..., None], 3, axis=2)
-    if disagreement:
+    if gradcam_class is not None:
+        _check_gradcam_request(job, gradcam_class)
+        with lock:
+            gc_entry = jobs[job_id].get("gradcam", {}).get(gradcam_class)
+        if not gc_entry or gc_entry.get("state") != "completed":
+            raise HTTPException(409, "Generate Grad-CAM for this class before requesting its overlay.")
+        if gc_entry.get("result", {}).get("status") == "ok":
+            hm_path = OUTPUT / job_id / f"gradcam_cls{gradcam_class}.nii.gz"
+            hm_slice = np.rot90(np.asarray(nib.load(hm_path).dataobj[selection], dtype=np.float32))
+            hm_slice = np.clip(np.nan_to_num(hm_slice, nan=0.0, posinf=0.0, neginf=0.0), 0.0, 1.0)
+            active = hm_slice >= 0.05
+            if active.any():
+                heat_rgb = _gradcam_colormap_rgb(hm_slice)
+                alpha = (hm_slice * opacity)[..., None]
+                pixels[active] = pixels[active] * (1.0 - alpha[active]) + heat_rgb[active] * alpha[active]
+    elif disagreement:
         peers = completed_predictions(job["batch_id"])
         if len(peers) < 2:
             raise HTTPException(409, "At least two predictions must finish.")
-        labels = np.asarray(nib.load(OUTPUT / job_id / "prediction.nii.gz").dataobj[selection])
+        labels = np.asarray(nib.load(mask_path).dataobj[selection])
         difference = np.zeros(labels.shape, dtype=bool)
         for peer, _ in peers:
             if peer != job_id:
@@ -743,8 +831,8 @@ def slice_png(job_id: str, axis: int, index: int, overlay: bool = True, opacity:
         region = np.rot90(difference)
         pixels[region] = pixels[region] * (1 - opacity) + np.array([244, 114, 182]) * opacity
     elif overlay:
-        mask = nib.load(OUTPUT / job_id / "prediction.nii.gz")
-        labels = np.rot90(np.asarray(mask.dataobj[selection]))
+        mask = nib.load(mask_path)
+        labels = np.rot90(np.rint(np.asarray(mask.dataobj[selection])).astype(np.int16))
         for entry in job["result"]["classes"]:
             region = labels == entry["value"]
             color = np.asarray(ImageColor.getrgb(entry["color"]))
@@ -760,18 +848,37 @@ def slice_png(job_id: str, axis: int, index: int, overlay: bool = True, opacity:
 
 
 @router.get("/jobs/{job_id}/surfaces")
-def surfaces(job_id: str):
+def surfaces(job_id: str, space: str = "patient"):
     from services.mesh_extractor import extract_class_mesh, extract_patient_brain_shell_mesh
 
     job = get_job(job_id, completed=True)
-    prediction = nib.load(OUTPUT / job_id / "prediction.nii.gz")
-    labels = np.asarray(prediction.dataobj)
-    brain, _ = extract_patient_brain_shell_mesh(job["paths"]["t1c"])
+    if space not in VALID_VIEW_SPACES:
+        raise HTTPException(422, "space must be 'patient' or 'template'.")
+
+    if space == "template":
+        from src.cranovision.atlas.registration_v2 import resolve_template_and_atlas_paths_v2
+
+        reg_result = _require_verified_atlas(job["batch_id"])
+        pred_path = _ensure_template_prediction_path(job_id, reg_result)
+        prediction = nib.load(pred_path)
+        labels = np.rint(np.asarray(prediction.dataobj)).astype(np.int16)
+        tpl_t1 = resolve_template_and_atlas_paths_v2(template_dir=ATLAS_TEMPLATE_DIR)["mni6_t1_las"]
+        tpl_key = str(tpl_t1)
+        brain = _mni6_brain_shell_cache.get(tpl_key)
+        if brain is None:
+            brain, _ = extract_patient_brain_shell_mesh(tpl_t1)
+            _mni6_brain_shell_cache[tpl_key] = brain
+    else:
+        prediction = nib.load(OUTPUT / job_id / "prediction.nii.gz")
+        labels = np.asarray(prediction.dataobj)
+        brain, _ = extract_patient_brain_shell_mesh(job["paths"]["t1c"])
+
     meshes = [
         (brain, "Brain outline", "#a8bad5", 0.13),
         *[
             (extract_class_mesh(labels, entry["value"], prediction.affine), entry["code"], entry["color"], 0.85)
-            for entry in job["result"]["classes"] if entry["volume_ml"] > 0
+            for entry in job["result"]["classes"]
+            if entry["volume_ml"] > 0 and np.any(labels == entry["value"])
         ],
     ]
     return [
