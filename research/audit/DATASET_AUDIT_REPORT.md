@@ -114,7 +114,7 @@ All visual outputs were regenerated under `outputs/audit/figures/` from the v1.1
 
 ## 5. Reproducibility, Commands & Verification Record
 
-All commands executed from `D:\2_ML PROJECTS\30. Brainstorm\CranioVision` using `C:\Users\hrana\anaconda3\envs\ml_env_fixed\python.exe`:
+All commands executed from the repository root using the configured Python 3.11 environment:
 
 | Step | Command | Result |
 |---|---|---|

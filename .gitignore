@@ -180,15 +180,21 @@ coverage.xml
 secrets.json
 
 # ---------------------------------------------------------------------------
-# Temporary / scratch files
+# Temporary / scratch files & local archives
 # ---------------------------------------------------------------------------
 tmp/
 temp/
+scratch/
 *.tmp
 *.tmp.npz
 *.v2.npz
 *.bak
 *.log
+*.bundle
+*.pdf
+*.zip
+*.tar.gz
+kaggle.json
 uploads/
 _report_*.pdf
 _v*check.pdf
