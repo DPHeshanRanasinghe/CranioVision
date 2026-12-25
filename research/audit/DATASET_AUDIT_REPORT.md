@@ -10,7 +10,7 @@
 
 ## 1. Measured Facts
 
-All measurements below are generated directly by `src/cranovision/analysis/dataset_audit.py` (`outputs/audit/dataset_audit_summary.json`, `case_inventory.csv`, `patient_summary.csv`) and `src/cranovision/analysis/dataset_audit_viz.py` (`outputs/audit/selected_examples.json`, `outputs/audit/figures/*`) under `C:\Users\hrana\anaconda3\envs\ml_env_fixed\python.exe`, and independently cross-checked by a read-only reviewer.
+All measurements below are generated directly by `src/cranovision/analysis/dataset_audit.py` (`outputs/audit/dataset_audit_summary.json`, `case_inventory.csv`, `patient_summary.csv`) and `src/cranovision/analysis/dataset_audit_viz.py` (`outputs/audit/selected_examples.json`, `outputs/audit/figures/*`) in the configured Python 3.11 environment, and independently cross-checked.
 
 ### 1.1 Dataset Completeness, File Bytes, Integrity & Geometry
 - **Explicit audit status (`audit_status`):** `ok = true`, `exit_code = 0`, `failure_reasons = []` (`0` unreadable/corrupt dataset files, `0` empty 0-byte files, `0` incomplete cases, `0` unexpected files inside case folders, `0` top-level non-directory entries, `0` production spatial transform errors, `0` auxiliary artifact read errors).
